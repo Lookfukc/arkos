@@ -1,0 +1,41 @@
+system:
+  env: local
+
+# 线上配置文件和本地的密码数据库都是一致不需要添加，除非不一致情况在写入覆盖
+postgres:
+  host: 127.0.0.1
+  port: 5432
+  db: arkos
+  username: admin
+  password: 123
+  ssl_mode: disable
+
+# mysql
+mysql:
+  host: 127.0.0.1
+#  password: 12345678
+  password: admin
+
+# redis
+redis:
+  address: 127.0.0.1:6379
+  password:
+
+# minio
+minio:
+  endpoint: localhost:9000
+  # 给客户端的预签名 URL 用对外地址，本地调试按需要改宿主机局域网 IP，留空与 endpoint 一致
+  public_endpoint:
+  secure: false # 使用是否https，false为http，true为https，前提部署的minio是https的
+  public_secure: false # 本地 MinIO 跑 HTTP，基础配置的 true 只适用于生产 nginx HTTPS
+
+# es
+elasticsearch:
+  host: 127.0.0.1
+
+# rabbitmq
+rabbitmq:
+  host: 127.0.0.1
+
+jwt:
+  secret: "change-me-to-a-long-random-string-arkos"  # 开发环境临时密钥

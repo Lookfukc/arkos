@@ -1,0 +1,220 @@
+# 系统配置
+system:
+  host: "0.0.0.0"
+  port: 7960
+  env: dev
+  timezone: "Asia/Shanghai"
+  node_id: 1 # 雪花节点ID，多实例部署时每实例不同
+
+# logger 日志配置
+logger:
+  level: debug
+  prefix: "[arkos]"
+  director: logger
+  show_line: true
+  log_in_console: true
+
+# PostgreSQL 数据库配置（预留，需要时在 core 里启用初始化）
+postgres:
+  host: postgres
+  port: 5432
+  db: arkos
+  username: admin
+  password: 123
+  ssl_mode: disable
+  log_level: dev
+  max_idle: 10
+  max_open: 100
+
+# mysql，容器内走 docker-compose 服务名
+mysql:
+  host: mysql
+  port: 3306
+  db: arkos # 数据库名称，不存在时启动自动创建
+  username: root
+  password: xfl123
+  log_level: dev
+  charset: utf8mb4
+  maxIdle: 50
+  maxOpen: 150
+
+# redis
+redis:
+  address: redis:6379
+  password: jiajia7788
+  db: 2
+
+# minio，容器间走 HTTP；HTTPS 在 nginx 层终结
+minio:
+  endpoint: minio:9000
+  access_key: minio
+  secret_key: minio123
+  secure: false # 容器间走 HTTP；HTTPS 在 nginx 层终结
+  bucket: arkos
+  public_endpoint: files.example.com:443   # 客户端 → MinIO 走 nginx 公网入口
+  public_secure: true # 对外是 HTTPS，必须加
+
+# elasticsearch（预留，需要时在 core 里启用初始化）
+elasticsearch:
+  scheme: http
+  host: elasticsearch
+  port: 9200
+  username: ""
+  password: ""
+
+# 阿里云配置（短信与号码认证），密钥为占位值，用真实短信前先替换
+aliyun:
+  sms:
+    access_key_id: "ak_placeholder"
+    access_key_secret: "sk_placeholder"
+    sign_name: ""
+    template_code: ""
+    endpoint: "dysmsapi.aliyuncs.com"
+  sms_auth:
+    access_key_id: "ak_placeholder"
+    access_key_secret: "sk_placeholder"
+    sign_name: ""
+    template_code: ""
+    endpoint: "dypnsapi.aliyuncs.com"
+    api_version: "2017-05-25"
+
+# 连接webRTC通信
+turn:
+  secret: 3f4c8a7e95d1a3c89baf64e92c5f4f2a   # 和 coturn static-auth-secret 一致
+  realm: "turn.sban.top"                     # 和 /etc/coturn/turnserver.conf 的 realm 一致（你现在就写 IP）
+  host: "turn.sban.top"                     # 客户端要连接的主机/IP
+  ttl: 1800                                  # 30 分钟
+  uris: # 也可以直接写死；留空就用 host 自动拼
+    - "turns:turn.sban.top:5349?transport=tcp"
+    - "turns:turn.sban.top:5349?transport=udp"
+    - "turn:106.53.64.176:3478?transport=udp"
+    - "turn:106.53.64.176:3478?transport=tcp"
+    - "stun:stun.l.google.com:19302"
+
+# app 应用配置
+app:
+  share_base_url: "https://mobile.sban.top"  # H5 公开分享页所在域（后端会拼成 {base}/s/{shortCode}）
+  chrome_ws_url: "ws://106.53.64.176:9222"    # headless Chrome WebSocket 地址
+
+# 自动语音识别
+whisper-asr:
+  address: 106.53.64.176:9000
+
+ai-chat:
+  #  address: http://106.53.64.176:11434/v1 # 本地模型地址 1.5b 不支持 tool
+  address: "https://api.deepseek.com"# deepseek api base URL（不需要 /chat/completions）
+  request_address: "/chat/completions"
+  #  whisper_asr_ollama_address: "http://106.53.64.176:11434/v1/chat/completions"
+  whisper_asr_ollama_address: "https://api.deepseek.com/v1/chat/completions"
+  whisper_asr_ollama_model: "deepseek-chat"
+  #  whisper_asr_ollama_model: "deepseek-r1:1.5b"
+  #  address: "https://open.bigmodel.cn/api/paas/v4" # GLM-4.7-Flash api接口地址 /chat/completions
+  #  model_name: "deepseek-r1:1.5b" # 本地模型
+  #  model_name: "glm-4.7-flash"
+  #  model_name: "glm-4.7"
+  model_name: "deepseek-chat"
+  api_key: "sk-b4554fd2493e42c391767f11bcd9873b" # deepSeek api_key
+  #  api_key: "0266162154b0464db0b57518f866a1ab.ubZe9paN9y5MruHN" # deepSeek api_key
+  #  api_key_gml: "0266162154b0464db0b57518f866a1ab.ubZe9paN9y5MruHN" # 智普gml api_key
+  is_local: false # 是否本地ollama模型 false为否，true为是，默认为false
+
+# embedding 向量模型
+ai-embedding:
+  address: "http://106.53.64.176:11434"
+  model_name: "nomic-embed-text"
+  api_key: "ollama"
+
+# 微信二维码扫码
+wechat:
+  #  app_id: wx14ae4c4ddb4b0423 # 正式号
+  app_id: wxd7a4789a544cc395 # 测试号
+  app_secret: 95c59eb07a0f44a76a9c3818d6f82a48  # 测试号
+  #  app_secret: 068933c2bb64cf910033311a620552f3 # 正式
+  token: sbanConferenceToken2026
+  encoding_aes_key: ""
+
+# 高德天气API-Key
+weather:
+  android_api_key: "9a03aa9af206d85e3fc53ce92fdaf900"
+  ios_api_key: "6dc1415b81de1bd401f867b8ae5f6d1f"
+
+# apple 苹果登录
+apple:
+  bundle_id: ""    # App 的 BundleID，有开发者账号后填写，空则验签跳过受众校验
+
+# 图片识别提取文字
+paddle-ocr:
+  request_url: "http://139.9.5.228:8868/ocr"
+
+# 邮件配置
+email:
+  default_sender: "qq.com"  # 默认发件邮箱域名
+  senders:
+    - domain: "qq.com"
+      smtp_host: "smtp.qq.com"
+      smtp_port: 465
+      username: "3302159027@qq.com"
+      password: "qcbveuzrkyikcihj"
+    - domain: "163.com"
+      smtp_host: "smtp.163.com"
+      smtp_port: 465
+      username: "15625506398@163.com"
+      password: "PV6mDppBzUa6G9Zf"
+    - domain: "gmail.com"
+      smtp_host: "smtp.gmail.com"
+      smtp_port: 465
+      username: "xiefnalei7@gmail.com"
+      password: "lqremtwoebyagfyz"
+
+
+# 群机器人webhook地址
+webhook:
+  # 企业微信群机器人
+  enterprise_wechat: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=5e77209a-1a34-459d-b5d5-a423ad3514d4"
+  # 钉钉群机器人
+  dingding: "https://oapi.dingtalk.com/robot/send?access_token=32d7033c031c6a0da7d6d30a4092a4955f3c16e554e69213d14cbe6a40918182"
+  # 飞书群机器人
+  feishu: "https://open.feishu.cn/open-apis/bot/v2/hook/f47483bd-9394-41cf-90c8-33ebd9ba7fd9"
+
+# rabbitmq，容器内走 docker-compose 服务名
+rabbitmq:
+  host: rabbitmq
+  port: 5672
+  username: admin
+  password: admin123
+  vhost: /
+
+# notify 告警通知（DLQ 治理）
+notify:
+  dlq_alert_enabled: false        # 死信入 DLQ 时是否向系统级 webhook 告警
+  max_replay: 5                   # 自动重投上限，超过该次数标记为最终失败
+  replay_base_delay_minute: 1     # 自动重投退避基数（分钟），公式 next = now + base * 2^n
+
+# jwt 双 token 配置
+jwt:
+  secret: "hJ3KTdyaHRAVFYoYK5s+WZm6wnlmdjX+NtbqSTq3pGbwfIN4scqUoDvP6STXWjj8"  # 生产必须替换为随机长串，切勿用此默认值
+  issuer: "arkos"
+  audience: "arkos-client"
+  algorithm: "HS256"
+  access_expire_minutes: 120        # access token 2 小时
+  refresh_expire_days: 30           # refresh token 30 天
+  blacklist_prefix: "arkos:jwt:blacklist:"    # 单 token 黑名单 key 前缀（按 jti 吊销）
+  whilelist_prefix: "arkos:jwt:whilelist:"    # 单 token 白名单/会话
+  user_ver_prefix: "arkos:jwt:uver:"   # 用户 token 版本号 key 前缀（改密/踢人整体失效）
+
+# 敏感数据加密密钥
+security:
+  aes_key: "2ia9Zm0YPVGPr+zUQmc40BeBzsjTKed/04SfozG290U="        # 生成: openssl rand -base64 32
+  hmac_key: "1f73d57dc1294797faf3b593dfba7dec51e1eb3c1a3951588a05813be423d2c8"  # 生成: openssl rand -hex 32
+
+user:
+  bootstrap_username: admin
+  bootstrap_password: 123
+  bootstrap_nickname: 管理员
+
+# 其他项目api接口调用
+openapi:
+  base_url: http://apisix:9080
+  auth_header: apikey
+  # 与微服务 deploy/.env 里 APISIX_OPEN_KEY_DRESSUP 同值
+  auth_key: 6w9YvuBiSg2Z74hXn0fnSltdlEbKCvS+PR7+KXxuFEc=
