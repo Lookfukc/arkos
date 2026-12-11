@@ -1,0 +1,615 @@
+$blue: #1e9af5;
+$blue-deep: #0a6fb8;
+$dark: #060d1a;
+$panel: rgba(13, 26, 46, 0.72);
+$border: rgba(30, 154, 245, 0.18);
+$text-1: #eaf1fe;
+$text-2: rgba(234, 241, 254, 0.55);
+$text-3: rgba(234, 241, 254, 0.3);
+$font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+  "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+@keyframes fadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(18px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes drift1 {
+  from {
+    transform: translate(0, 0) scale(1);
+  }
+  to {
+    transform: translate(70px, -50px) scale(1.15);
+  }
+}
+
+@keyframes drift2 {
+  from {
+    transform: translate(0, 0) scale(1.1);
+  }
+  to {
+    transform: translate(-60px, 40px) scale(0.95);
+  }
+}
+
+@keyframes glowPulse {
+  0%,
+  100% {
+    box-shadow: 0 10px 30px rgba(30, 154, 245, 0.35);
+  }
+  50% {
+    box-shadow: 0 10px 44px rgba(30, 154, 245, 0.6);
+  }
+}
+
+.login-page {
+  position: relative;
+  display: flex;
+  min-height: 100vh;
+  min-height: 100svh;
+  // 更深邃的底：顶部近黑 底部泛出深蓝
+  background:
+    radial-gradient(ellipse 120% 90% at 50% 110%, rgba(13, 46, 84, 0.55), transparent 60%),
+    linear-gradient(180deg, #04070f 0%, $dark 55%, #071224 100%);
+  font-family: $font;
+  overflow: hidden;
+}
+
+// 浩瀚星空 canvas 最底层
+.starfield {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.login-aurora {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+
+  .aurora {
+    position: absolute;
+    border-radius: 50%;
+    filter: blur(90px);
+    will-change: transform;
+  }
+
+  .a1 {
+    width: 560px;
+    height: 560px;
+    top: -160px;
+    right: -120px;
+    background: radial-gradient(circle, rgba(30, 154, 245, 0.16), transparent 70%);
+    animation: drift1 22s ease-in-out infinite alternate;
+  }
+
+  .a2 {
+    width: 460px;
+    height: 460px;
+    bottom: -140px;
+    left: -100px;
+    background: radial-gradient(circle, rgba(30, 154, 245, 0.1), transparent 70%);
+    animation: drift2 26s ease-in-out infinite alternate;
+  }
+}
+
+.login-grid {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image:
+    linear-gradient(rgba(30, 154, 245, 0.06) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(30, 154, 245, 0.06) 1px, transparent 1px);
+  background-size: 48px 48px;
+  mask-image: radial-gradient(ellipse 80% 70% at 50% 40%, #000 30%, transparent 100%);
+  -webkit-mask-image: radial-gradient(ellipse 80% 70% at 50% 40%, #000 30%, transparent 100%);
+}
+
+// ===== 粒子星网 canvas =====
+.particle-net {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+// ===== 太阳：左上暖金色恒星 呼吸脉动 =====
+.login-sun {
+  position: absolute;
+  top: 9%;
+  left: 10%;
+  width: 120px;
+  height: 120px;
+  pointer-events: none;
+  animation: sunPulse 6s ease-in-out infinite;
+
+  .sun-core {
+    position: absolute;
+    inset: 18px;
+    border-radius: 50%;
+    background: radial-gradient(circle at 40% 38%, #fff8e0 0%, #ffd968 45%, #ff9f2e 100%);
+    box-shadow:
+      0 0 30px rgba(255, 190, 80, 0.85),
+      0 0 70px rgba(255, 160, 50, 0.45),
+      0 0 140px rgba(255, 140, 40, 0.22);
+  }
+
+  // 大光晕 比核心大得多 模糊弥散
+  .sun-halo {
+    position: absolute;
+    inset: -60px;
+    border-radius: 50%;
+    background: radial-gradient(circle, rgba(255, 200, 100, 0.3), rgba(255, 170, 70, 0.1) 42%, transparent 68%);
+    filter: blur(8px);
+    animation: sunPulse 6s ease-in-out infinite reverse;
+  }
+
+  // 十字光芒 两道旋转的细光带
+  .sun-flare {
+    position: absolute;
+    inset: -34px;
+    background: conic-gradient(
+      from 0deg,
+      transparent 0deg,
+      rgba(255, 215, 130, 0.22) 3deg,
+      transparent 6deg,
+      transparent 177deg,
+      rgba(255, 215, 130, 0.22) 180deg,
+      transparent 183deg,
+      transparent 357deg,
+      rgba(255, 215, 130, 0.22) 360deg
+    );
+    border-radius: 50%;
+    mask-image: radial-gradient(circle, transparent 30%, #000 45%, transparent 72%);
+    -webkit-mask-image: radial-gradient(circle, transparent 30%, #000 45%, transparent 72%);
+
+    &.f1 { animation: sunRotate 40s linear infinite; }
+    &.f2 {
+      animation: sunRotate 40s linear infinite reverse;
+      inset: -50px;
+      opacity: 0.6;
+    }
+  }
+}
+
+@keyframes sunPulse {
+  0%,
+  100% {
+    transform: scale(1);
+    filter: brightness(1);
+  }
+  50% {
+    transform: scale(1.06);
+    filter: brightness(1.15);
+  }
+}
+
+@keyframes sunRotate {
+  to { transform: rotate(360deg); }
+}
+
+// ===== 星球：地球（海洋底 + 旋转大陆 + 大气辉光 + 月亮） =====
+.login-planet {
+  position: absolute;
+  top: 8%;
+  right: 9%;
+  width: 200px;
+  height: 200px;
+  pointer-events: none;
+  animation: planetFloat 14s ease-in-out infinite;
+
+  .planet-main {
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    overflow: hidden;
+    // 海洋球体 + 极地冰盖（固定不随自转平移）
+    background:
+      radial-gradient(ellipse 46% 9% at 50% 2%, rgba(255, 255, 255, 0.8), transparent 72%),
+      radial-gradient(ellipse 46% 8% at 50% 99%, rgba(255, 255, 255, 0.65), transparent 72%),
+      radial-gradient(circle at 32% 30%, #8fd0ff 0%, #2f8fdd 38%, #0d4d8f 70%, #062c56 100%);
+    box-shadow:
+      inset -18px -14px 40px rgba(2, 10, 24, 0.55),
+      inset 6px 6px 24px rgba(255, 255, 255, 0.16),
+      0 0 46px rgba(90, 170, 255, 0.4),
+      0 0 110px rgba(60, 140, 255, 0.18);
+  }
+
+  // 大陆层：宽 200% 左右两半相同 平移 50% 循环 模拟自转
+  .planet-land {
+    position: absolute;
+    inset: 0;
+    width: 200%;
+    height: 100%;
+    background-image:
+      // 左半（可见半）大陆与云
+      radial-gradient(ellipse 13% 9% at 10% 26%, rgba(76, 175, 80, 0.92), transparent 72%),
+      radial-gradient(ellipse 9% 12% at 20% 44%, rgba(102, 187, 106, 0.88), transparent 72%),
+      radial-gradient(ellipse 14% 8% at 33% 20%, rgba(141, 110, 99, 0.8), transparent 72%),
+      radial-gradient(ellipse 10% 9% at 41% 56%, rgba(76, 175, 80, 0.85), transparent 72%),
+      radial-gradient(ellipse 12% 7% at 26% 72%, rgba(102, 187, 106, 0.78), transparent 72%),
+      radial-gradient(ellipse 8% 6% at 46% 36%, rgba(139, 195, 74, 0.72), transparent 72%),
+      radial-gradient(ellipse 16% 4% at 18% 60%, rgba(255, 255, 255, 0.16), transparent 75%),
+      radial-gradient(ellipse 13% 3% at 38% 46%, rgba(255, 255, 255, 0.14), transparent 75%),
+      // 右半（进入视野的下一幅）
+      radial-gradient(ellipse 13% 9% at 60% 26%, rgba(76, 175, 80, 0.92), transparent 72%),
+      radial-gradient(ellipse 9% 12% at 70% 44%, rgba(102, 187, 106, 0.88), transparent 72%),
+      radial-gradient(ellipse 14% 8% at 83% 20%, rgba(141, 110, 99, 0.8), transparent 72%),
+      radial-gradient(ellipse 10% 9% at 91% 56%, rgba(76, 175, 80, 0.85), transparent 72%),
+      radial-gradient(ellipse 12% 7% at 76% 72%, rgba(102, 187, 106, 0.78), transparent 72%),
+      radial-gradient(ellipse 8% 6% at 96% 36%, rgba(139, 195, 74, 0.72), transparent 72%),
+      radial-gradient(ellipse 16% 4% at 68% 60%, rgba(255, 255, 255, 0.16), transparent 75%),
+      radial-gradient(ellipse 13% 3% at 88% 46%, rgba(255, 255, 255, 0.14), transparent 75%);
+    animation: earthSpin 40s linear infinite;
+  }
+
+  // 昼夜层：晨昏线绕球旋转 明暗面周期交替（白天↔黑夜 60s 一圈）
+  .planet-night {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 200%;
+    height: 200%;
+    transform: translate(-50%, -50%);
+    border-radius: 50%;
+    background: linear-gradient(
+      90deg,
+      transparent 26%,
+      rgba(2, 6, 16, 0.35) 42%,
+      rgba(2, 6, 16, 0.82) 58%,
+      rgba(2, 6, 16, 0.94) 100%
+    );
+    animation: terminator 60s linear infinite;
+  }
+
+  // 大气层：贴球辉光环
+  .planet-atmo {
+    position: absolute;
+    inset: -7px;
+    border-radius: 50%;
+    border: 2px solid rgba(140, 200, 255, 0.22);
+    box-shadow:
+      0 0 22px rgba(90, 170, 255, 0.3),
+      inset 0 0 22px rgba(90, 170, 255, 0.2);
+  }
+
+  // 左上高光点（太阳照射）
+  .planet-shine {
+    position: absolute;
+    top: 18%;
+    left: 22%;
+    width: 46px;
+    height: 26px;
+    border-radius: 50%;
+    background: radial-gradient(ellipse, rgba(255, 255, 255, 0.45), transparent 70%);
+    filter: blur(4px);
+  }
+
+  // 月亮：左下方向灰色小球 带陨石坑
+  .planet-moon {
+    position: absolute;
+    bottom: -36px;
+    left: -54px;
+    width: 42px;
+    height: 42px;
+    border-radius: 50%;
+    background: radial-gradient(circle at 30% 28%, #e8edf4, #b9c4d4 55%, #7e8ba0 100%);
+    box-shadow:
+      inset -6px -5px 12px rgba(20, 28, 44, 0.55),
+      0 0 18px rgba(180, 200, 235, 0.25);
+
+    &::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: 50%;
+      background-image:
+        radial-gradient(circle 3px at 62% 34%, rgba(90, 100, 120, 0.5), transparent 100%),
+        radial-gradient(circle 2px at 38% 60%, rgba(90, 100, 120, 0.45), transparent 100%),
+        radial-gradient(circle 2.5px at 58% 68%, rgba(90, 100, 120, 0.4), transparent 100%);
+    }
+
+    animation: moonFloat 11s ease-in-out infinite;
+  }
+}
+
+@keyframes earthSpin {
+  from { transform: translateX(0); }
+  to { transform: translateX(-50%); }
+}
+
+@keyframes terminator {
+  from { transform: translate(-50%, -50%) rotate(0deg); }
+  to { transform: translate(-50%, -50%) rotate(360deg); }
+}
+
+@keyframes moonFloat {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-8px);
+  }
+}
+
+@keyframes planetFloat {
+  0%,
+  100% {
+    transform: translateY(0) rotate(0deg);
+  }
+  50% {
+    transform: translateY(-14px) rotate(2deg);
+  }
+}
+
+// ===== 星星：闪烁的小光点 =====
+.star {
+  position: absolute;
+  border-radius: 50%;
+  background: #cfe9ff;
+  pointer-events: none;
+  animation: twinkle 3s ease-in-out infinite;
+  box-shadow: 0 0 6px rgba(180, 225, 255, 0.8);
+}
+
+.star.s1 { top: 18%; left: 14%; width: 3px; height: 3px; animation-delay: 0s; }
+.star.s2 { top: 30%; left: 78%; width: 2px; height: 2px; animation-delay: 0.6s; }
+.star.s3 { top: 66%; left: 12%; width: 2.5px; height: 2.5px; animation-delay: 1.2s; }
+.star.s4 { top: 76%; left: 82%; width: 2px; height: 2px; animation-delay: 1.8s; }
+.star.s5 { top: 12%; left: 45%; width: 2.5px; height: 2.5px; animation-delay: 2.4s; }
+
+@keyframes twinkle {
+  0%,
+  100% {
+    opacity: 0.2;
+    transform: scale(0.8);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.25);
+  }
+}
+
+.login-main {
+  position: relative;
+  z-index: 1;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 40px 20px;
+}
+
+.login-brand {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 32px;
+}
+
+.brand-mark {
+  width: 60px;
+  height: 60px;
+  border-radius: 16px;
+  background: linear-gradient(135deg, $blue, $blue-deep);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  font-size: 24px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  animation: glowPulse 4.5s ease-in-out infinite;
+}
+
+.brand-name {
+  font-size: 20px;
+  font-weight: 600;
+  color: $text-1;
+  letter-spacing: 0.08em;
+}
+
+.login-card {
+  position: relative;
+  width: min(380px, 100%);
+  padding: 40px 36px 28px;
+  background: $panel;
+  backdrop-filter: blur(20px);
+  border: 1px solid $border;
+  border-radius: 20px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.4);
+
+  &::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 62%;
+    height: 1px;
+    background: linear-gradient(90deg, transparent, $blue, transparent);
+  }
+}
+
+.field-1 { animation: fadeUp 0.7s cubic-bezier(0.22, 0.61, 0.36, 1) 0.25s both; }
+.field-2 { animation: fadeUp 0.7s cubic-bezier(0.22, 0.61, 0.36, 1) 0.35s both; }
+.field-3 { animation: fadeUp 0.7s cubic-bezier(0.22, 0.61, 0.36, 1) 0.45s both; }
+
+.anim {
+  animation: fadeUp 0.7s cubic-bezier(0.22, 0.61, 0.36, 1) both;
+}
+
+.anim-1 { animation-delay: 0.05s; }
+.anim-2 { animation-delay: 0.15s; }
+
+.login-card {
+  .ant-input-affix-wrapper,
+  .ant-input {
+    background: rgba(255, 255, 255, 0.04) !important;
+    border-color: $border !important;
+    color: $text-1 !important;
+
+    &::placeholder {
+      color: rgba(234, 241, 254, 0.28) !important;
+    }
+
+    &:focus,
+    &:focus-within {
+      border-color: $blue !important;
+      background: rgba(30, 154, 245, 0.06) !important;
+      box-shadow: 0 0 0 3px rgba(30, 154, 245, 0.15) !important;
+    }
+  }
+
+  .ant-input-affix-wrapper {
+    height: 46px;
+    display: inline-flex;
+    align-items: center;
+
+    > input.ant-input {
+      height: auto !important;
+      min-height: 0 !important;
+      line-height: 1.5;
+    }
+
+    .ant-input-prefix {
+      color: $text-2;
+      margin-inline-end: 10px;
+      line-height: 1;
+    }
+  }
+
+  .ant-input-affix-wrapper .ant-input {
+    background: transparent !important;
+  }
+
+  .ant-input-affix-wrapper .ant-input:-webkit-autofill,
+  .ant-input-affix-wrapper .ant-input:-webkit-autofill:hover,
+  .ant-input-affix-wrapper .ant-input:-webkit-autofill:focus,
+  .ant-input:-webkit-autofill,
+  .ant-input:-webkit-autofill:hover,
+  .ant-input:-webkit-autofill:focus {
+    -webkit-text-fill-color: $text-1 !important;
+    caret-color: $text-1 !important;
+    transition: background-color 5000s ease-in-out 0s;
+  }
+
+  .ant-input-password-icon {
+    color: $text-2 !important;
+
+    &:hover {
+      color: $text-1 !important;
+    }
+  }
+
+  .ant-form-item-explain-error {
+    color: #ff7875;
+  }
+
+  button[type="submit"],
+  .ant-btn-primary {
+    height: 46px !important;
+    border-radius: 10px !important;
+    border: none !important;
+    font-size: 15px !important;
+    font-family: $font !important;
+    letter-spacing: 0.2em;
+    color: #fff !important;
+    background: linear-gradient(135deg, $blue, $blue-deep) !important;
+    box-shadow: 0 10px 26px rgba(30, 154, 245, 0.32);
+    transition: transform 0.15s, box-shadow 0.2s, filter 0.2s !important;
+
+    &:hover {
+      transform: translateY(-1px);
+      filter: brightness(1.08);
+      box-shadow: 0 14px 34px rgba(30, 154, 245, 0.45) !important;
+      background: linear-gradient(135deg, $blue, $blue-deep) !important;
+    }
+
+    &:active {
+      transform: translateY(0) !important;
+    }
+  }
+}
+
+// ===== 小屏 =====
+@media (max-width: 480px) {
+  .login-card {
+    padding: 32px 24px 20px;
+  }
+
+  .brand-mark {
+    width: 52px;
+    height: 52px;
+    font-size: 20px;
+  }
+
+  .brand-name {
+    font-size: 18px;
+  }
+
+  // 星球缩小移到角落 不挡表单 月亮同步缩小
+  .login-planet {
+    top: 4%;
+    right: -30px;
+    width: 110px;
+    height: 110px;
+
+    .planet-moon {
+      width: 24px;
+      height: 24px;
+      bottom: -18px;
+      left: -26px;
+    }
+
+    .planet-atmo {
+      inset: -4px;
+      border-width: 1.5px;
+    }
+  }
+
+  // 太阳缩小
+  .login-sun {
+    top: 3%;
+    left: -20px;
+    width: 72px;
+    height: 72px;
+
+    .sun-halo { inset: -36px; }
+    .sun-flare { inset: -20px; }
+  }
+}
+
+// ===== 减少动态偏好 =====
+@media (prefers-reduced-motion: reduce) {
+  .anim,
+  .field-1,
+  .field-2,
+  .field-3,
+  .brand-mark,
+  .aurora,
+  .login-sun,
+  .sun-halo,
+  .sun-flare,
+  .login-planet,
+  .planet-land,
+  .planet-night,
+  .planet-moon,
+  .star {
+    animation: none !important;
+  }
+}

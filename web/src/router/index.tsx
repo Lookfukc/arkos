@@ -1,0 +1,54 @@
+import { lazy } from "react";
+import { createBrowserRouter, Navigate } from "react-router-dom";
+import AuthRoute from "@/components/AuthRoute";
+import Container from "@/container/container";
+import Login from "@/pages/Login";
+import NotFound from "@/pages/NotFound";
+
+// 页面懒加载，只有打开时才下载对应的那一块
+const Overview = lazy(() => import("@/pages/Overview"));
+const Buckets = lazy(() => import("@/pages/Buckets"));
+// 某个桶里的文件浏览：/buckets/:name
+const Browser = lazy(() => import("@/pages/Browser"));
+const Keys = lazy(() => import("@/pages/Keys"));
+const Admins = lazy(() => import("@/pages/Admins"));
+const LoginLogs = lazy(() => import("@/pages/LoginLogs"));
+const OpLogs = lazy(() => import("@/pages/OpLogs"));
+// 个人中心不挂菜单，从顶栏头像下拉进入
+const Account = lazy(() => import("@/pages/Account"));
+const ChangePassword = lazy(() => import("@/pages/ChangePassword"));
+
+const router = createBrowserRouter([
+  {
+    path: "/",
+    element: (
+      <AuthRoute>
+        <Container />
+      </AuthRoute>
+    ),
+    children: [
+      { index: true, element: <Navigate to="/overview" replace /> },
+      { path: "overview", element: <Overview /> },
+      { path: "buckets", element: <Buckets /> },
+      { path: "buckets/:name", element: <Browser /> },
+      { path: "keys", element: <Keys /> },
+      { path: "admins", element: <Admins /> },
+      { path: "logins", element: <LoginLogs /> },
+      { path: "ops", element: <OpLogs /> },
+      { path: "account", element: <Account /> },
+    ],
+  },
+  // 改密码要登录之后才能进；被强制改密的人在这里改完再回控制台
+  {
+    path: "/change-password",
+    element: (
+      <AuthRoute>
+        <ChangePassword />
+      </AuthRoute>
+    ),
+  },
+  { path: "/login", element: <Login /> },
+  { path: "*", element: <NotFound /> },
+]);
+
+export default router;

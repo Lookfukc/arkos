@@ -1,0 +1,620 @@
+// 双主题：深空极光蓝（dark）/ 云白极光蓝（light）
+// 通过 html 上的 light-theme / dark-theme 类切换 CSS 变量
+// ThemeContext 负责切类 App.tsx 的 antd 算法同步切换
+
+// ===== 浅色主题变量（默认 root） =====
+:root,
+html.light-theme {
+  --tl-bg-layout: #f5f7fb;
+  --tl-bg-sider: #ffffff;
+  --tl-bg-header: linear-gradient(90deg, #ffffff, #f3f8fd);
+  --tl-bg-content: #f5f7fb;
+  --tl-card-bg: #ffffff;
+  --tl-elevated-bg: #ffffff;
+  --tl-input-bg: #ffffff;
+  --tl-soft-bg: #f2f5f9;
+  --tl-hover-bg: rgba(30, 154, 245, 0.06);
+  --tl-selected-bg: rgba(30, 154, 245, 0.1);
+  --tl-selected-bg-strong: rgba(30, 154, 245, 0.16);
+  --tl-border: #e6eaf0;
+  --tl-border-strong: #c9d4e0;
+  --tl-blue: #1e9af5;
+  --tl-text-1: #26303e;
+  --tl-text-2: #6b7686;
+  --tl-text-faint: #b4bcc7;
+  --tl-on-accent: #ffffff;
+  --tl-thead-bg: #f7f9fc;
+  --tl-tag-color: #1677d2;
+  --tl-code-bg: #f4f6fa;
+  --tl-header-shadow: 0 2px 8px rgba(15, 30, 60, 0.06);
+  --tl-card-shadow: none;
+  --tl-logo-glow: none;
+  --tl-tab-bg: rgba(255, 255, 255, 0.9);
+  --tl-tab-active-bg: linear-gradient(135deg, rgba(30, 154, 245, 0.16), rgba(30, 154, 245, 0.08));
+  --tl-tab-active-text: #065cb3;
+  --tl-menu-selected-bg: linear-gradient(90deg, rgba(30, 154, 245, 0.28), rgba(30, 154, 245, 0.1));
+  --tl-menu-selected-text: #065cb3;
+  --tl-submenu-bg: rgba(30, 154, 245, 0.04);
+  --tl-panel-gradient: linear-gradient(165deg, rgba(30, 154, 245, 0.05), #ffffff);
+  --tl-tile-bg: #f8fafd;
+  --tl-stamp-green: #389e0d;
+  --tl-stamp-red: #cf1322;
+}
+
+// ===== 深色主题变量 =====
+html.dark-theme {
+  --tl-bg-layout: #060d1a;
+  --tl-bg-sider: #0a1526;
+  --tl-bg-header: linear-gradient(90deg, #0d1a30, rgba(13, 42, 74, 0.9));
+  --tl-bg-content:
+    radial-gradient(ellipse 90% 60% at 50% 115%, rgba(13, 46, 84, 0.5), transparent 60%),
+    linear-gradient(180deg, #081020 0%, #060d1a 100%);
+  --tl-card-bg: rgba(13, 26, 46, 0.6);
+  --tl-elevated-bg: rgba(10, 21, 38, 0.95);
+  --tl-input-bg: rgba(255, 255, 255, 0.04);
+  --tl-soft-bg: rgba(255, 255, 255, 0.05);
+  --tl-hover-bg: rgba(30, 154, 245, 0.08);
+  --tl-selected-bg: rgba(30, 154, 245, 0.18);
+  --tl-selected-bg-strong: rgba(30, 154, 245, 0.24);
+  --tl-border: rgba(30, 154, 245, 0.16);
+  --tl-border-strong: rgba(30, 154, 245, 0.3);
+  --tl-blue: #1e9af5;
+  --tl-text-1: #eaf1fe;
+  --tl-text-2: rgba(234, 241, 254, 0.6);
+  --tl-text-faint: rgba(234, 241, 254, 0.3);
+  --tl-on-accent: #ffffff;
+  --tl-thead-bg: rgba(20, 38, 66, 0.8);
+  --tl-tag-color: #9fd0ff;
+  --tl-code-bg: rgba(6, 13, 26, 0.8);
+  --tl-header-shadow: 0 2px 16px rgba(2, 8, 20, 0.5);
+  --tl-card-shadow: none;
+  --tl-logo-glow: 0 0 18px rgba(30, 154, 245, 0.45);
+  --tl-tab-bg: rgba(10, 21, 38, 0.6);
+  --tl-tab-active-bg: linear-gradient(135deg, rgba(30, 154, 245, 0.35), rgba(30, 154, 245, 0.18));
+  --tl-tab-active-text: #ffffff;
+  --tl-menu-selected-bg: linear-gradient(90deg, rgba(30, 154, 245, 0.45), rgba(30, 154, 245, 0.15));
+  --tl-menu-selected-text: #ffffff;
+  --tl-submenu-bg: rgba(4, 10, 22, 0.45);
+  --tl-panel-gradient: linear-gradient(165deg, rgba(30, 154, 245, 0.06), rgba(10, 21, 38, 0.55));
+  --tl-tile-bg: rgba(13, 26, 46, 0.5);
+  --tl-stamp-green: #52c41a;
+  --tl-stamp-red: #ff4d4f;
+}
+
+.container-layout {
+  min-height: 100vh;
+  background: var(--tl-bg-layout) !important;
+
+  > .ant-layout {
+    flex: 1;
+    min-height: 0;
+    background: transparent !important;
+  }
+}
+
+// ===== 顶栏 =====
+.container-header {
+  background: var(--tl-bg-header) !important;
+  padding: 0 24px !important;
+  height: 64px;
+  line-height: 64px;
+  border-bottom: 1px solid var(--tl-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  box-shadow: var(--tl-header-shadow);
+  position: relative;
+  z-index: 10;
+
+  .header-left {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .logo-text {
+    color: var(--tl-text-1);
+    font-weight: 700;
+    font-size: 18px;
+    letter-spacing: 0.06em;
+    white-space: nowrap;
+    text-shadow: var(--tl-logo-glow);
+  }
+}
+
+.header-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+// 主题切换按钮
+.theme-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  border: 1px solid var(--tl-border);
+  background: var(--tl-soft-bg);
+  color: var(--tl-text-2);
+  cursor: pointer;
+  font-size: 16px;
+  transition: all 0.25s ease;
+
+  &:hover {
+    color: var(--tl-blue);
+    border-color: var(--tl-border-strong);
+    transform: rotate(15deg);
+  }
+}
+
+.header-user {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px;
+  border-radius: 8px;
+  cursor: pointer;
+  color: var(--tl-text-1);
+  transition: background 0.2s;
+
+  &:hover {
+    background: var(--tl-hover-bg);
+  }
+}
+
+// ===== 侧边栏 =====
+.container-sider {
+  background: var(--tl-bg-sider) !important;
+  border-right: 1px solid var(--tl-border);
+
+  .ant-layout-sider-children {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .ant-menu {
+    flex: 1;
+    border-inline-end: none !important;
+    background: transparent !important;
+  }
+
+  // 菜单文字与选中态
+  .ant-menu-item,
+  .ant-menu-submenu-title {
+    color: var(--tl-text-2) !important;
+
+    a { color: inherit; }
+
+    &:hover {
+      color: var(--tl-text-1) !important;
+      background: var(--tl-hover-bg) !important;
+    }
+  }
+
+  .ant-menu-item-selected {
+    color: var(--tl-menu-selected-text) !important;
+    background: var(--tl-menu-selected-bg) !important;
+    box-shadow: inset 2px 0 0 var(--tl-blue);
+  }
+
+  // 展开的子菜单容器
+  .ant-menu-sub {
+    background: var(--tl-submenu-bg) !important;
+  }
+
+  .ant-layout-sider-trigger {
+    background: var(--tl-bg-sider);
+    color: var(--tl-text-2);
+    border-top: 1px solid var(--tl-border);
+
+    &:hover {
+      color: var(--tl-blue);
+      background: var(--tl-hover-bg);
+    }
+  }
+}
+
+// ===== 内容区 =====
+.container-content {
+  position: relative;
+  padding: 20px;
+  overflow-y: auto;
+  min-height: 0;
+  background: var(--tl-bg-content);
+}
+
+// ===== 标签栏 =====
+.tab-header {
+  margin-bottom: 16px;
+  padding: 6px 12px;
+  background: var(--tl-tab-bg);
+  border: 1px solid var(--tl-border);
+  border-radius: 10px;
+  backdrop-filter: blur(10px);
+
+  .ant-tabs {
+    background: transparent;
+
+    .ant-tabs-nav {
+      margin: 0 !important;
+
+      &::before {
+        border-bottom: none !important;
+      }
+    }
+
+    .ant-tabs-tab {
+      background: var(--tl-hover-bg) !important;
+      border: 1px solid transparent !important;
+      color: var(--tl-text-2) !important;
+      border-radius: 8px !important;
+      transition: all 0.2s;
+
+      &:hover {
+        color: var(--tl-text-1) !important;
+        background: var(--tl-selected-bg) !important;
+      }
+
+      .ant-tabs-tab-btn {
+        color: inherit !important;
+      }
+
+      .ant-tabs-tab-remove {
+        color: var(--tl-text-2) !important;
+
+        &:hover { color: var(--tl-text-1) !important; }
+      }
+    }
+
+    .ant-tabs-tab-active {
+      background: var(--tl-tab-active-bg) !important;
+      border-color: var(--tl-border-strong) !important;
+
+      .ant-tabs-tab-btn {
+        color: var(--tl-tab-active-text) !important;
+      }
+    }
+  }
+}
+
+// ===== 主题下的通用 antd 组件微调 =====
+// 卡片玻璃化（浅色为白卡）
+.container-content {
+  .ant-card {
+    background: var(--tl-card-bg);
+    border: 1px solid var(--tl-border);
+    border-radius: 12px;
+    backdrop-filter: blur(12px);
+    color: var(--tl-text-1);
+
+    .ant-card-head {
+      color: var(--tl-text-1);
+      border-bottom-color: var(--tl-border);
+
+      .ant-card-head-title { color: var(--tl-text-1); }
+    }
+
+    .ant-card-body { color: var(--tl-text-1); }
+  }
+
+  // 表格
+  .ant-table {
+    background: transparent !important;
+    color: var(--tl-text-1);
+
+    .ant-table-thead > tr > th {
+      background: var(--tl-thead-bg) !important;
+      color: var(--tl-text-1) !important;
+      border-bottom: 1px solid var(--tl-border) !important;
+    }
+
+    .ant-table-tbody > tr > td {
+      border-bottom: 1px solid var(--tl-border) !important;
+      color: var(--tl-text-1);
+    }
+
+    .ant-table-tbody > tr.ant-table-row:hover > td {
+      background: var(--tl-hover-bg) !important;
+    }
+
+    // 行选中态（rowSelection / 字典当前类型）
+    .ant-table-tbody > tr.ant-table-row-selected > td {
+      background: var(--tl-selected-bg) !important;
+
+      &:hover { background: var(--tl-selected-bg-strong) !important; }
+    }
+
+    // 单元格勾选框
+    .ant-checkbox-inner {
+      background: transparent;
+      border-color: var(--tl-border-strong);
+    }
+
+    .ant-checkbox-checked .ant-checkbox-inner {
+      background: var(--tl-blue);
+      border-color: var(--tl-blue);
+    }
+
+    .ant-table-tbody > tr.ant-table-placeholder:hover > td {
+      background: transparent !important;
+    }
+
+    .ant-table-cell-fix-left,
+    .ant-table-cell-fix-right {
+      background: inherit;
+    }
+  }
+
+  // 分页
+  .ant-pagination {
+    .ant-pagination-item {
+      background: transparent;
+      border-color: var(--tl-border);
+
+      a { color: var(--tl-text-2); }
+
+      &:hover {
+        border-color: var(--tl-blue);
+
+        a { color: var(--tl-blue); }
+      }
+    }
+
+    .ant-pagination-item-active {
+      background: var(--tl-selected-bg);
+      border-color: var(--tl-blue);
+
+      a { color: var(--tl-on-accent); }
+    }
+
+    .ant-pagination-prev,
+    .ant-pagination-next {
+      background: transparent;
+      color: var(--tl-text-2);
+
+      button { color: var(--tl-text-2); }
+    }
+  }
+
+  // 输入与选择器
+  .ant-input,
+  .ant-input-affix-wrapper,
+  .ant-select-selector,
+  .ant-picker {
+    background: var(--tl-input-bg) !important;
+    border-color: var(--tl-border) !important;
+    color: var(--tl-text-1) !important;
+
+    &::placeholder { color: var(--tl-text-faint) !important; }
+  }
+
+  .ant-select-selection-placeholder {
+    color: var(--tl-text-faint) !important;
+  }
+
+  .ant-select-arrow,
+  .ant-picker-suffix,
+  .ant-input-password-icon {
+    color: var(--tl-text-2) !important;
+  }
+
+  .ant-picker-input > input { color: var(--tl-text-1) !important; }
+
+  // 按钮
+  .ant-btn-default {
+    background: var(--tl-soft-bg);
+    border-color: var(--tl-border);
+    color: var(--tl-text-1);
+
+    &:hover {
+      border-color: var(--tl-blue) !important;
+      color: var(--tl-blue) !important;
+    }
+  }
+
+  // 弹窗
+  .ant-modal-content,
+  .ant-drawer-content {
+    background: var(--tl-elevated-bg) !important;
+    border: 1px solid var(--tl-border);
+    backdrop-filter: blur(16px);
+
+    .ant-modal-title,
+    .ant-drawer-title { color: var(--tl-text-1) !important; }
+
+    .ant-modal-close,
+    .ant-drawer-close {
+      color: var(--tl-text-2) !important;
+    }
+  }
+
+  .ant-form-item-label > label { color: var(--tl-text-2) !important; }
+
+  // 标签
+  .ant-tag {
+    background: var(--tl-hover-bg);
+    border-color: var(--tl-border-strong);
+    color: var(--tl-tag-color);
+  }
+
+  // Radio 单选组
+  .ant-radio-wrapper {
+    color: var(--tl-text-1) !important;
+
+    .ant-radio-inner {
+      background: transparent;
+      border-color: var(--tl-border-strong);
+    }
+
+    .ant-radio-checked .ant-radio-inner {
+      background: var(--tl-blue);
+      border-color: var(--tl-blue);
+    }
+  }
+
+  // Segmented 分段器
+  .ant-segmented {
+    background: var(--tl-soft-bg) !important;
+    color: var(--tl-text-2);
+
+    .ant-segmented-item {
+      color: var(--tl-text-2) !important;
+
+      &:hover { color: var(--tl-text-1) !important; }
+    }
+
+    .ant-segmented-item-selected {
+      color: var(--tl-tab-active-text) !important;
+    }
+
+    .ant-segmented-thumb {
+      background: var(--tl-selected-bg-strong) !important;
+    }
+  }
+
+  // Statistic 统计
+  .ant-statistic {
+    .ant-statistic-title { color: var(--tl-text-2) !important; }
+    .ant-statistic-content { color: var(--tl-text-1) !important; }
+  }
+
+  // Tree 树（角色菜单勾选）
+  .ant-tree {
+    background: transparent;
+    color: var(--tl-text-2);
+
+    .ant-tree-node-content-wrapper {
+      color: var(--tl-text-2);
+
+      &:hover { background: var(--tl-hover-bg); color: var(--tl-text-1); }
+    }
+
+    .ant-tree-node-selected {
+      background: var(--tl-selected-bg) !important;
+      color: var(--tl-on-accent) !important;
+    }
+
+    .ant-tree-checkbox-inner {
+      background-color: transparent;
+      border-color: var(--tl-border-strong);
+    }
+
+    .ant-tree-checkbox-checked .ant-tree-checkbox-inner {
+      background-color: var(--tl-blue);
+      border-color: var(--tl-blue);
+    }
+  }
+
+  // TreeSelect 弹层（挂 body）
+  .ant-tree-select-dropdown .ant-tree {
+    background: transparent;
+  }
+
+  // Descriptions 描述列表（敏感信息抽屉）
+  .ant-descriptions {
+    .ant-descriptions-item-label {
+      background: var(--tl-thead-bg) !important;
+      color: var(--tl-text-2) !important;
+    }
+
+    .ant-descriptions-item-content {
+      color: var(--tl-text-1) !important;
+    }
+
+    .ant-descriptions-bordered .ant-descriptions-item-label,
+    .ant-descriptions-bordered .ant-descriptions-item-content {
+      border-bottom-color: var(--tl-border) !important;
+      border-inline-end-color: var(--tl-border) !important;
+    }
+
+    .ant-descriptions-bordered .ant-descriptions-view {
+      border-color: var(--tl-border) !important;
+    }
+  }
+
+  // 空状态
+  .ant-empty-description { color: var(--tl-text-2) !important; }
+
+  // Tooltip
+  .ant-tooltip {
+    .ant-tooltip-inner {
+      background: var(--tl-elevated-bg);
+      color: var(--tl-text-1);
+    }
+
+    .ant-tooltip-arrow::before {
+      background: var(--tl-elevated-bg);
+    }
+  }
+
+  // echarts 图表容器默认透明 canvas 背景
+  .ant-card .ant-card-body > div[style*="height"] {
+    background: transparent;
+  }
+}
+
+// Modal.confirm 全局确认框（挂 body）
+.ant-modal-confirm {
+  .ant-modal-content {
+    background: var(--tl-elevated-bg) !important;
+    border: 1px solid var(--tl-border);
+
+    .ant-modal-confirm-title { color: var(--tl-text-1) !important; }
+    .ant-modal-confirm-content { color: var(--tl-text-2) !important; }
+  }
+}
+
+// 下拉菜单（Dropdown 挂 body）
+.ant-dropdown-menu {
+  background: var(--tl-elevated-bg) !important;
+  border: 1px solid var(--tl-border);
+
+  .ant-dropdown-menu-item {
+    color: var(--tl-text-2) !important;
+
+    &:hover { background: var(--tl-hover-bg) !important; color: var(--tl-text-1) !important; }
+  }
+}
+
+// 消息与通知（挂 body）
+.ant-message-notice-content,
+.ant-notification-notice {
+  background: var(--tl-elevated-bg) !important;
+  border: 1px solid var(--tl-border);
+  color: var(--tl-text-1) !important;
+  backdrop-filter: blur(12px);
+}
+
+// Select/DatePicker 弹层挂在 body 需全局命中
+.ant-select-dropdown,
+.ant-picker-dropdown {
+  background: var(--tl-elevated-bg) !important;
+  border: 1px solid var(--tl-border);
+
+  .ant-select-item {
+    color: var(--tl-text-2) !important;
+
+    &:hover { background: var(--tl-hover-bg) !important; }
+  }
+
+  .ant-select-item-option-selected {
+    background: var(--tl-selected-bg) !important;
+    color: var(--tl-text-1) !important;
+  }
+
+  .ant-picker-cell { color: var(--tl-text-2); }
+
+  .ant-picker-cell-in-view { color: var(--tl-text-1) !important; }
+
+  .ant-picker-cell-selected .ant-picker-cell-inner {
+    background: var(--tl-blue) !important;
+  }
+
+  .ant-picker-panel-container {
+    background: transparent !important;
+  }
+}

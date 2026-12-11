@@ -1,0 +1,99 @@
+// 右下角的上传任务面板：有任务时出现，显示每个文件的进度，可以重试、清除。
+import { CloudUploadOutlined, CloseOutlined, RedoOutlined } from "@ant-design/icons";
+import { Badge, Button, Progress, Tooltip } from "antd";
+import { useState } from "react";
+import { useUploadStore } from "@/stores/uploadStore";
+import { retry } from "@/utils/uploader";
+import { formatSize } from "@/utils/formatSize";
+
+const UploadPanel: React.FC = () => {
+  const items = useUploadStore((s) => s.items);
+  const remove = useUploadStore((s) => s.remove);
+  const clearFinished = useUploadStore((s) => s.clearFinished);
+  const [open, setOpen] = useState(true);
+
+  if (!items.length) return null;
+
+  const done = items.filter((i) => i.status === "done").length;
+  const failed = items.filter((i) => i.status === "error").length;
+  const total = items.reduce((n, i) => n + i.size, 0);
+  const sent = items.reduce((n, i) => n + i.sent, 0);
+  const percent = total ? Math.min(100, Math.round((sent / total) * 100)) : 100;
+
+  return (
+    <div className="upload-panel">
+      <div className="upload-panel-head" onClick={() => setOpen((o) => !o)}>
+        <CloudUploadOutlined />
+        <span className="upload-panel-title">上传任务</span>
+        {failed > 0 && <Badge count={failed} color="red" title={`${failed} 个失败`} />}
+        <span className="upload-panel-sum">
+          {done}/{items.length} · {formatSize(sent)}
+          {done < items.length && ` / ${formatSize(total)}`}
+        </span>
+        <Button
+          size="small"
+          type="text"
+          onClick={(e) => {
+            e.stopPropagation();
+            clearFinished();
+          }}
+        >
+          清除已完成
+        </Button>
+      </div>
+      {open && (
+        <div className="upload-panel-list">
+          {items.map((item) => {
+            const percent = item.size ? Math.min(100, Math.round((item.sent / item.size) * 100)) : 100;
+            return (
+              <div key={item.id} className={`upload-row is-${item.status}`}>
+                <div className="upload-row-name" title={item.key}>
+                  {item.key}
+                </div>
+                <div className="upload-row-meta">
+                  {item.status === "error" ? (
+                    <Tooltip title={item.error}>
+                      <span className="upload-row-error">{item.error || "上传失败"}</span>
+                    </Tooltip>
+                  ) : (
+                    <span>
+                      {formatSize(item.sent)}
+                      {item.status !== "done" && ` / ${formatSize(item.size)}`}
+                    </span>
+                  )}
+                </div>
+                <div className="upload-row-bar">
+                  <Progress
+                    percent={percent}
+                    size="small"
+                    showInfo={false}
+                    status={item.status === "error" ? "exception" : item.status === "done" ? "success" : "active"}
+                  />
+                </div>
+                <div className="upload-row-act">
+                  {item.status === "error" && (
+                    <Tooltip title="重试">
+                      <Button size="small" type="text" icon={<RedoOutlined />} onClick={() => retry(item.id)} />
+                    </Tooltip>
+                  )}
+                  {item.status !== "uploading" && (
+                    <Tooltip title="移除">
+                      <Button
+                        size="small"
+                        type="text"
+                        icon={<CloseOutlined />}
+                        onClick={() => remove(item.id)}
+                      />
+                    </Tooltip>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default UploadPanel;
