@@ -106,8 +106,18 @@ scan:
 				return errStopScan
 			}
 			scanned++
-			// start-after：越过它之后不再比较。
+			// start-after：越过它之后不再比较。比的是「条目」——折出来的目录也算一个条目，
+			// 否则上一页已经回过的目录，这一页会再回一遍。
 			if skipAfter != "" {
+				if cp := commonPrefix(o.Key, prefix, delimiter); cp != "" && cp <= skipAfter {
+					end := prefixEnd(cp)
+					if end == "" {
+						exhausted = true
+						return errStopScan
+					}
+					cur = listCursor{key: end}
+					return nil
+				}
 				if o.Key <= skipAfter {
 					cur = listCursor{key: o.Key}
 					return nil
