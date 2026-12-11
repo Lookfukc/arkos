@@ -56,9 +56,12 @@ const isDir = (key: string) => key.endsWith("/");
 type Row = Pick<StoreObject, "key" | "size" | "contentType" | "lastModified"> & { dir: boolean };
 
 // 文件夹排在前面，和常见文件管理器的习惯一致
-const toRows = (page: ObjectPage): Row[] => [
+// 当前目录自己的占位对象（key 就等于当前前缀，比如 docs/ 里的 docs/）不算一项，否则进文件夹会多出一行空名字
+const toRows = (page: ObjectPage, prefix: string): Row[] => [
   ...(page.prefixes ?? []).map((key): Row => ({ key, dir: true, size: 0, contentType: "", lastModified: "" })),
-  ...(page.objects ?? []).map((o): Row => ({ ...o, dir: false })),
+  ...(page.objects ?? [])
+    .filter((o) => o.key !== prefix)
+    .map((o): Row => ({ ...o, dir: false })),
 ];
 
 function safeDecode(value: string): string {
@@ -131,9 +134,9 @@ const Browser: React.FC = () => {
         setTruncated(!!res.data.truncated);
         setNextToken(res.data.nextToken ?? "");
         if (mode === "more") {
-          setExtra((prev) => [...prev, ...toRows(res.data!)]);
+          setExtra((prev) => [...prev, ...toRows(res.data!, prefix)]);
         } else {
-          setRows(toRows(res.data!));
+          setRows(toRows(res.data!, prefix));
           setExtra([]);
           setSelected([]);
         }
@@ -184,15 +187,15 @@ const Browser: React.FC = () => {
 
   const onPicked = (list: FileList | null, fromFolder: boolean) => {
     const input = (fromFolder ? dirRef : fileRef).current;
+    // 先把文件拷出来，再清空选择框：list 和 input.files 是同一个对象，清空之后它就空了。
+    const files = list
+      ? Array.from(list).map((file) => ({
+          file,
+          key: prefix + (fromFolder && file.webkitRelativePath ? file.webkitRelativePath : file.name),
+        }))
+      : [];
     if (input) input.value = "";
-    if (!list) return;
-    // 文件夹上传时 webkitRelativePath 带着相对路径，原样保留目录结构
-    startUpload(
-      Array.from(list).map((file) => ({
-        file,
-        key: prefix + (fromFolder && file.webkitRelativePath ? file.webkitRelativePath : file.name),
-      })),
-    );
+    if (files.length) startUpload(files);
   };
 
   const onDrop = async (e: React.DragEvent) => {
@@ -354,7 +357,8 @@ const Browser: React.FC = () => {
     {
       title: "操作",
       key: "actions",
-      width: 270,
+      // 五个文字按钮（预览 下载 链接 复制 删除）连图标大约 292px，给少了最后一个会被裁掉
+      width: 310,
       render: (_: unknown, row) =>
         row.dir ? (
           <Button type="link" size="small" danger icon={<DeleteOutlined />} onClick={() => confirmRemove([row.key], "文件夹")}>
@@ -521,7 +525,7 @@ const Browser: React.FC = () => {
         dataSource={list}
         columns={columns}
         pagination={false}
-        scroll={{ x: 900 }}
+        scroll={{ x: 1000 }}
         rowSelection={{
           selectedRowKeys: selected,
           onChange: (keys) => setSelected(keys.map(String)),

@@ -163,8 +163,22 @@ const Buckets: React.FC = () => {
     {
       title: "操作",
       key: "actions",
-      width: 90,
-      render: (_: unknown, row) => <Button type="link" size="small" danger onClick={() => onDelete(row)}>删除</Button>,
+      width: 150,
+      render: (_: unknown, row) => (
+        <Space size={0}>
+          <Button
+            type="link"
+            size="small"
+            icon={<FolderOpenOutlined />}
+            onClick={() => navigate(`/buckets/${encodeURIComponent(row.name)}`)}
+          >
+            文件
+          </Button>
+          <Button type="link" size="small" danger onClick={() => onDelete(row)}>
+            删除
+          </Button>
+        </Space>
+      ),
     },
   ];
 

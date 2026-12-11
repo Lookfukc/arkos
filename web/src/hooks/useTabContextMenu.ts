@@ -31,16 +31,18 @@ export function useTabContextMenu(
           onClose(currentTabKey);
         }
         break;
-      case "closeOther":
+      case "closeOther": {
         // 只留固定标签和当前右键的标签
         const keysToKeep = defaultTabs.map((tab) => tab.key).concat(currentTabKey);
         const keysToRemove = allTabs.map((tab) => tab.key).filter((k) => !keysToKeep.includes(k));
         onBatchClose(keysToRemove);
         break;
-      case "closeAll":
+      }
+      case "closeAll": {
         const allKeys = allTabs.map((tab) => tab.key).filter((k) => !defaultTabs.some((dt) => dt.key === k));
         onBatchClose(allKeys);
         break;
+      }
     }
     setMenuVisible(false);
   };

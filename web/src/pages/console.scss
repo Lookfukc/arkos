@@ -144,7 +144,8 @@
 // ===== 概览的数字块 =====
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  // 140px 让概览的六个数字块在 1280 宽的窗口里排成一行
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
   gap: 12px;
   margin-bottom: 12px;
 }

@@ -1,0 +1,19 @@
+# 版本库与 IDE
+.git
+.gitignore
+.gitattributes
+.idea
+
+# 本地数据与构建产物
+data
+bin
+*.exe
+/web/node_modules
+/web/dist
+/internal/console/dist
+
+# 与镜像无关的文件
+*.md
+Makefile
+docker-compose.yml
+.dockerignore

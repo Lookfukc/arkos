@@ -13,6 +13,9 @@ import (
 	"syscall"
 	"time"
 
+	// 把时区数据库编进二进制：运行镜像里没有 /usr/share/zoneinfo，设了 TZ 也要能按本地时区记日志。
+	_ "time/tzdata"
+
 	"github.com/gin-gonic/gin"
 
 	"arkos/internal/admin"
@@ -23,7 +26,27 @@ import (
 	"arkos/internal/store"
 )
 
+// version 是版本号。构建时可以用 -ldflags "-X main.version=..." 覆盖，Dockerfile 里就是这样做的。
+var version = "0.1.0"
+
 func main() {
+	// 子命令：镜像里除了 arkos 没有别的程序，探活、看版本这些事只能让它自己来做。
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "healthcheck":
+			var arg string
+			if len(os.Args) > 2 {
+				arg = os.Args[2]
+			}
+			os.Exit(healthcheck(arg))
+		case "version":
+			fmt.Println("arkos", version)
+			return
+		default:
+			fmt.Fprintln(os.Stderr, "用法: arkos [healthcheck [监听地址] | version]")
+			os.Exit(2)
+		}
+	}
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "arkos:", err)
 		os.Exit(1)
@@ -92,7 +115,6 @@ func newApp(ctx context.Context, cfg *config.Config, version string, log *slog.L
 }
 
 func run() error {
-	const version = "0.1.0"
 	cfg, err := config.Load()
 	if err != nil {
 		return err

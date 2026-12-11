@@ -2,7 +2,7 @@ import axios from "axios";
 import type { AxiosRequestConfig, Canceler } from "axios";
 import { message as antdMessage } from "antd";
 
-let pendingMap = new Map<string, Canceler>();
+const pendingMap = new Map<string, Canceler>();
 
 const getPendingUrl = (config: AxiosRequestConfig) =>
   [config.method, config.url, JSON.stringify(config.params), JSON.stringify(config.data)].join("&");

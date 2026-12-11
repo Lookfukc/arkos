@@ -20,7 +20,7 @@ type Config struct {
 	Region         string        // S3 区域；验签时以请求里带的区域为准，这里只用于对外展示
 	AdminUser      string        // 首次启动时创建管理员用的用户名
 	AdminPassword  string        // 首次启动时创建管理员用的密码；为空则随机生成并在启动日志里打印一次
-	SecretKey      string        // 管理口 JWT 签名密钥；为空则随机生成并落库
+	SecretKey      string        // 管理口令牌的签名密钥；为空则随机生成并落库
 	AccessTTL      time.Duration // 管理口 access token 有效期
 	RefreshTTL     time.Duration // 管理口 refresh token 有效期
 	LogLevel       string        // debug | info | warn | error
@@ -32,9 +32,11 @@ type Config struct {
 // Load 从环境变量读取配置并校验。
 func Load() (*Config, error) {
 	c := &Config{
-		DataDir:        env("ARKOS_DATA_DIR", "./data"),
-		Address:        env("ARKOS_ADDRESS", ":9000"),
-		ConsoleAddress: env("ARKOS_CONSOLE_ADDRESS", ":9001"),
+		DataDir: env("ARKOS_DATA_DIR", "./data"),
+		Address: env("ARKOS_ADDRESS", ":9000"),
+		// 管理口默认只监听本机回环地址：直接运行二进制时，别的机器连不上控制台。
+		// 要远程管理就显式改成 ":9001"，或者走 SSH 隧道 / 反向代理。
+		ConsoleAddress: env("ARKOS_CONSOLE_ADDRESS", "127.0.0.1:9001"),
 		PublicURL:      strings.TrimRight(env("ARKOS_PUBLIC_URL", ""), "/"),
 		Region:         env("ARKOS_REGION", "us-east-1"),
 		AdminUser:      env("ARKOS_ADMIN_USER", "admin"),

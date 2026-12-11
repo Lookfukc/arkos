@@ -6,6 +6,10 @@ import type { OpLog, PageData, ReqPage } from "@/types";
 import { formatTime } from "@/utils/time";
 import "../console.scss";
 
+// 服务端把分享链接的到期时间按 RFC3339 原样写在详情里（2026-12-12T00:42:44+08:00），换成本地时间读起来顺一点
+const RFC3339 = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[+-]\d{2}:\d{2}|Z)/g;
+const prettyDetail = (v: string) => v.replace(RFC3339, (t) => formatTime(t));
+
 // 操作记录：管理员在控制台里做过的每个会改动数据的动作（建桶、删文件、发密钥……）。
 // 记录保留 180 天，过期由服务端自动清理。
 const OpLogs: React.FC = () => {
@@ -85,14 +89,15 @@ const OpLogs: React.FC = () => {
             title: "详情",
             dataIndex: "detail",
             ellipsis: true,
-            render: (v: string) =>
-              v ? (
-                <Tooltip title={<span className="mono">{v}</span>} placement="topLeft">
-                  <span className="mono">{v}</span>
+            render: (v: string) => {
+              if (!v) return "—";
+              const text = prettyDetail(v);
+              return (
+                <Tooltip title={<span className="mono">{text}</span>} placement="topLeft">
+                  <span className="mono">{text}</span>
                 </Tooltip>
-              ) : (
-                "—"
-              ),
+              );
+            },
           },
           { title: "IP", dataIndex: "ip", width: 150, render: (v: string) => <span className="mono">{v}</span> },
           { title: "时间", dataIndex: "createTime", width: 180, render: (t: string) => formatTime(t) },

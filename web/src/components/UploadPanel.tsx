@@ -1,7 +1,7 @@
 // 右下角的上传任务面板：有任务时出现，显示每个文件的进度，可以重试、清除。
 import { CloudUploadOutlined, CloseOutlined, RedoOutlined } from "@ant-design/icons";
 import { Badge, Button, Progress, Tooltip } from "antd";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useUploadStore } from "@/stores/uploadStore";
 import { retry } from "@/utils/uploader";
 import { formatSize } from "@/utils/formatSize";
@@ -11,6 +11,14 @@ const UploadPanel: React.FC = () => {
   const remove = useUploadStore((s) => s.remove);
   const clearFinished = useUploadStore((s) => s.clearFinished);
   const [open, setOpen] = useState(true);
+
+  // 全部传完、没有失败的，过两秒就把明细收起来只留标题行，免得一直挡着页面右下角
+  const allDone = items.length > 0 && items.every((i) => i.status === "done");
+  useEffect(() => {
+    if (!allDone) return;
+    const timer = window.setTimeout(() => setOpen(false), 2000);
+    return () => window.clearTimeout(timer);
+  }, [allDone]);
 
   if (!items.length) return null;
 
