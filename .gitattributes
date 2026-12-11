@@ -1,0 +1,6 @@
+# 统一用 LF：镜像在 Linux 上构建，CRLF 会让 Dockerfile 与 shell 脚本出问题
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.ico binary
+*.woff2 binary

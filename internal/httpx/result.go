@@ -1,0 +1,104 @@
+// Package httpx 是管理接口（控制台）的通用约定：统一响应体、分页参数、业务错误。
+// 响应体固定为 { code, data, msg }：code 为 200 表示成功，其余同时作为 HTTP 状态码。
+package httpx
+
+import (
+	"errors"
+	"net/http"
+	"strconv"
+
+	"github.com/gin-gonic/gin"
+)
+
+// R 是统一响应体。
+type R struct {
+	Code    int    `json:"code"`
+	Data    any    `json:"data"`
+	Msg     string `json:"msg"`
+	Details any    `json:"details,omitempty"`
+}
+
+// Error 是业务错误：Status 既是 HTTP 状态码，也是响应体里的 code。
+type Error struct {
+	Status  int
+	Msg     string
+	Details any
+}
+
+func (e *Error) Error() string { return e.Msg }
+
+func NewError(status int, msg string) *Error { return &Error{Status: status, Msg: msg} }
+
+func Invalid(msg string) *Error     { return NewError(http.StatusBadRequest, msg) }
+func Unauthorized(msg string) *Error { return NewError(http.StatusUnauthorized, msg) }
+func Forbidden(msg string) *Error   { return NewError(http.StatusForbidden, msg) }
+func NotFound(msg string) *Error    { return NewError(http.StatusNotFound, msg) }
+
+// Internal 把任意错误包成 500，详细原因放 details。
+func Internal(err error) *Error {
+	return &Error{Status: http.StatusInternalServerError, Msg: "服务内部错误", Details: err.Error()}
+}
+
+// AsError 把任意错误规范成 *Error；带 context.Canceled 的视为客户端断开，按 499 处理。
+func AsError(err error) *Error {
+	var e *Error
+	if errors.As(err, &e) {
+		return e
+	}
+	return Internal(err)
+}
+
+// OK 输出成功响应。
+func OK(c *gin.Context, data any) {
+	c.JSON(http.StatusOK, R{Code: http.StatusOK, Data: data, Msg: "操作成功"})
+}
+
+// Fail 输出失败响应并终止后续处理。
+func Fail(c *gin.Context, err error) {
+	e := AsError(err)
+	c.AbortWithStatusJSON(e.Status, R{Code: e.Status, Msg: e.Msg, Details: e.Details})
+}
+
+// PageVO 是分页响应。
+type PageVO struct {
+	Total int64 `json:"total"`
+	Pages int64 `json:"pages"`
+	Rows  any   `json:"rows"`
+}
+
+// NewPage 由总数、每页条数与当前页数据组装分页响应。
+func NewPage(total int64, pageSize int, rows any) PageVO {
+	pages := int64(0)
+	if pageSize > 0 {
+		pages = (total + int64(pageSize) - 1) / int64(pageSize)
+	}
+	return PageVO{Total: total, Pages: pages, Rows: rows}
+}
+
+// PageParams 读取 page / pageSize 查询参数（page 从 1 起，pageSize 1–500，默认 10）。
+func PageParams(c *gin.Context) (page, pageSize int) {
+	page = clamp(atoi(c.Query("page"), 1), 1, 1<<30)
+	pageSize = clamp(atoi(c.Query("pageSize"), 10), 1, 500)
+	return page, pageSize
+}
+
+// Offset 是分页查询的偏移量。
+func Offset(page, pageSize int) int { return (page - 1) * pageSize }
+
+func atoi(s string, def int) int {
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return def
+	}
+	return n
+}
+
+func clamp(n, lo, hi int) int {
+	if n < lo {
+		return lo
+	}
+	if n > hi {
+		return hi
+	}
+	return n
+}

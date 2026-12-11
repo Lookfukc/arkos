@@ -1,0 +1,8 @@
+/data/
+/bin/
+/*.exe
+/web/node_modules/
+/web/dist/
+# 控制台构建产物只有占位页进仓库，真正的产物由 Docker 构建或 make web 生成
+/webui/dist/*
+!/webui/dist/index.html
