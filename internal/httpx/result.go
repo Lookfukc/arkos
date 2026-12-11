@@ -29,10 +29,10 @@ func (e *Error) Error() string { return e.Msg }
 
 func NewError(status int, msg string) *Error { return &Error{Status: status, Msg: msg} }
 
-func Invalid(msg string) *Error     { return NewError(http.StatusBadRequest, msg) }
+func Invalid(msg string) *Error      { return NewError(http.StatusBadRequest, msg) }
 func Unauthorized(msg string) *Error { return NewError(http.StatusUnauthorized, msg) }
-func Forbidden(msg string) *Error   { return NewError(http.StatusForbidden, msg) }
-func NotFound(msg string) *Error    { return NewError(http.StatusNotFound, msg) }
+func Forbidden(msg string) *Error    { return NewError(http.StatusForbidden, msg) }
+func NotFound(msg string) *Error     { return NewError(http.StatusNotFound, msg) }
 
 // Internal 把任意错误包成 500，详细原因放 details。
 func Internal(err error) *Error {
