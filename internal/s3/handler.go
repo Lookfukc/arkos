@@ -32,6 +32,10 @@ type Handler struct {
 
 	mu    sync.Mutex
 	touch map[string]time.Time // 各密钥最近一次刷新「最后使用时间」的时刻
+
+	// presignAK 非空时是管理口登记的内部身份：只用来给预签名链接签名，不进密钥表，
+	// 拿它做的普通签名请求一律拒绝。
+	presignAK, presignSK string
 }
 
 // New 建一个 S3 数据口。corsOrigins 为空时不发任何跨域许可头。
@@ -42,6 +46,12 @@ func New(e *store.Engine, region string, corsOrigins []string, log *slog.Logger)
 	return &Handler{e: e, region: region, cors: corsOrigins, log: log, now: time.Now, touch: map[string]time.Time{}}
 }
 
+// SetPresignKey 登记一个只能用于预签名链接的内部身份（控制台生成分享链接用）。
+// 它拥有全部桶的权限，但除了签名过的预签名 URL 之外什么都做不了。要在开始提供服务前调用。
+func (h *Handler) SetPresignKey(accessKey, secretKey string) {
+	h.presignAK, h.presignSK = accessKey, secretKey
+}
+
 // s3Req 是一个请求解析出来的东西，各处理函数共用。
 type s3Req struct {
 	id       string
@@ -49,11 +59,11 @@ type s3Req struct {
 	key      string
 	uploadID string
 	q        url.Values
-	op       string // 操作名，日志用
+	op       string           // 操作名，日志用
 	ak       *store.AccessKey // nil：匿名请求（公开桶的读）
 
 	// 请求体：验签后才知道最终的载荷哈希与编码方式。
-	payload string        // 验签通过的 x-amz-content-sha256 取值
+	payload string         // 验签通过的 x-amz-content-sha256 取值
 	chunked *chunkedReader // 请求体是 aws-chunked 时非 nil
 	decoded int64          // aws-chunked 声明的原始长度；未声明为 -1
 }
@@ -144,7 +154,9 @@ func (w *respWriter) Write(b []byte) (int, error) {
 
 func (w *respWriter) ReadFrom(src interface{ Read([]byte) (int, error) }) (int64, error) {
 	w.sent = true
-	if rf, ok := w.ResponseWriter.(interface{ ReadFrom(interface{ Read([]byte) (int, error) }) (int64, error) }); ok {
+	if rf, ok := w.ResponseWriter.(interface {
+		ReadFrom(interface{ Read([]byte) (int, error) }) (int64, error)
+	}); ok {
 		return rf.ReadFrom(src)
 	}
 	return io.Copy(w.ResponseWriter, src)
@@ -188,6 +200,10 @@ func (h *Handler) authenticate(r *http.Request, o *op, c *s3Req) (*store.AccessK
 	if err != nil {
 		return nil, err
 	}
+	if isPresignOnly(h, ak) && !sig.presigned {
+		// 内部身份只认预签名 URL：它的密钥不该被拿来签普通请求。
+		return nil, errInvalidAccessKeyID
+	}
 	if err := sig.checkTime(h.now()); err != nil {
 		return nil, err
 	}
@@ -219,8 +235,15 @@ func (h *Handler) authenticate(r *http.Request, o *op, c *s3Req) (*store.AccessK
 	if !authorize(ak, o.action, c.bucket, c.key, c.q.Get("prefix")) {
 		return nil, errAccessDenied
 	}
-	h.touchKey(ak.AccessKey, h.now())
+	if !isPresignOnly(h, ak) {
+		h.touchKey(ak.AccessKey, h.now())
+	}
 	return ak, nil
+}
+
+// isPresignOnly 报告这个身份是不是管理口登记的、只用于预签名的内部身份。
+func isPresignOnly(h *Handler, ak *store.AccessKey) bool {
+	return h.presignAK != "" && ak.AccessKey == h.presignAK
 }
 
 // anonymousAllowed 报告匿名请求能不能做这个操作：只有公开读的桶上的读对象、看位置。
@@ -236,6 +259,13 @@ func (h *Handler) anonymousAllowed(ctx context.Context, o *op, bucket string) bo
 
 // key 取密钥并检查它是否可用。
 func (h *Handler) key(ctx context.Context, accessKey string) (*store.AccessKey, error) {
+	if h.presignAK != "" && accessKey == h.presignAK {
+		ak := &store.AccessKey{
+			AccessKey: h.presignAK, SecretKey: h.presignSK, Name: "控制台", Enabled: true,
+			Grants: []store.Grant{{Bucket: "*", Perm: "admin"}},
+		}
+		return ak, nil
+	}
 	ak, err := h.e.Meta.GetKey(ctx, accessKey)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil, errInvalidAccessKeyID
@@ -251,11 +281,11 @@ func (h *Handler) key(ctx context.Context, accessKey string) (*store.AccessKey, 
 
 func sigMismatch(sig *signature, sts string) error {
 	return &Error{
-		Status:             http.StatusForbidden,
-		Code:               "SignatureDoesNotMatch",
-		Message:            errSignatureMismatch.Message,
-		AWSAccessKeyID:     sig.cred.accessKey,
-		StringToSign:       sts,
+		Status:            http.StatusForbidden,
+		Code:              "SignatureDoesNotMatch",
+		Message:           errSignatureMismatch.Message,
+		AWSAccessKeyID:    sig.cred.accessKey,
+		StringToSign:      sts,
 		SignatureProvided: sig.sig,
 	}
 }

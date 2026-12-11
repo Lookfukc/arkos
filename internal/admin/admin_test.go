@@ -1,0 +1,1116 @@
+package admin
+
+import (
+	"bytes"
+	"context"
+	"crypto/md5"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"net/textproto"
+	"net/url"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"golang.org/x/crypto/bcrypt"
+
+	"arkos/internal/config"
+	"arkos/internal/s3"
+	"arkos/internal/store"
+)
+
+const (
+	testRegion  = "us-east-1"
+	rootUser    = "admin"
+	changedPass = "changed-password"
+)
+
+type env struct {
+	t        *testing.T
+	e        *store.Engine
+	srv      *Server
+	s3       *s3.Handler
+	rootPass string // 第一个管理员的初始密码
+}
+
+func discardLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+
+// newEnv 起一套管理口和数据口。adminPassword 为空时走「随机生成初始密码」的首次启动流程。
+func newEnvWith(t *testing.T, adminPassword string) *env {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	// bcrypt 的代价是按线上定的，测试里降到最低，否则每个用例都要干等好几秒。
+	oldCost := bcryptCost
+	bcryptCost = bcrypt.MinCost
+	t.Cleanup(func() { bcryptCost = oldCost })
+
+	log := discardLogger()
+	e, err := store.Open(t.TempDir(), log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = e.Close() })
+	cfg := &config.Config{
+		Region: testRegion, PublicURL: "http://s3.test", AdminUser: rootUser, AdminPassword: adminPassword,
+		AccessTTL: time.Hour, RefreshTTL: 24 * time.Hour,
+	}
+	srv, err := New(context.Background(), cfg, e, "test", log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	en := &env{t: t, e: e, srv: srv, rootPass: adminPassword}
+	if generated, err := srv.Bootstrap(context.Background()); err != nil {
+		t.Fatal(err)
+	} else if generated != "" {
+		en.rootPass = generated
+	}
+
+	h := s3.New(e, testRegion, nil, log)
+	ak, sk := srv.PresignIdentity()
+	h.SetPresignKey(ak, sk)
+	en.s3 = h
+	return en
+}
+
+func newEnv(t *testing.T) *env { return newEnvWith(t, "") }
+
+// signIn 用第一个管理员登录，把首次登录必须改的密码改掉，返回能正常使用的访问令牌。
+func (en *env) signIn() string {
+	en.t.Helper()
+	vo := en.login(rootUser, en.rootPass)
+	return en.changePassword(vo.AccessToken, en.rootPass, changedPass).AccessToken
+}
+
+type reply struct {
+	Status int
+	Code   int
+	Msg    string
+	Data   json.RawMessage
+}
+
+var consoleStub = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	http.Error(w, "console", http.StatusTeapot) // 能走到这里说明请求被交给了控制台页面
+})
+
+// serve 把请求交给管理口，响应必须是统一格式。
+func (en *env) serve(req *http.Request) reply {
+	en.t.Helper()
+	w := en.serveRaw(req)
+	var body struct {
+		Code int             `json:"code"`
+		Msg  string          `json:"msg"`
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		en.t.Fatalf("%s %s：响应不是 JSON（HTTP %d）：%q", req.Method, req.URL, w.Code, w.Body.String())
+	}
+	return reply{Status: w.Code, Code: body.Code, Msg: body.Msg, Data: body.Data}
+}
+
+// serveRaw 把请求交给管理口，原样返回响应，给不是 JSON 的接口用（下载、健康检查、控制台页面）。
+func (en *env) serveRaw(req *http.Request) *httptest.ResponseRecorder {
+	en.t.Helper()
+	w := httptest.NewRecorder()
+	en.srv.Routes(consoleStub).ServeHTTP(w, req)
+	return w
+}
+
+// do 调管理接口：body 是 string 时原样发送，其余转成 JSON；token 为空表示不登录。
+func (en *env) do(method, path, token string, body any) reply {
+	en.t.Helper()
+	var rd io.Reader
+	switch b := body.(type) {
+	case nil:
+	case string:
+		rd = strings.NewReader(b)
+	default:
+		raw, err := json.Marshal(b)
+		if err != nil {
+			en.t.Fatal(err)
+		}
+		rd = bytes.NewReader(raw)
+	}
+	req := httptest.NewRequest(method, "http://console.test"+path, rd)
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	return en.serve(req)
+}
+
+// want 断言状态码，并把 data 解进 out（out 为 nil 时不看 data）。
+func (r reply) want(t *testing.T, status int, out any) {
+	t.Helper()
+	if r.Status != status || r.Code != status {
+		t.Fatalf("期望 %d，实际 HTTP %d / code %d：%s", status, r.Status, r.Code, r.Msg)
+	}
+	if out == nil {
+		return
+	}
+	if len(r.Data) == 0 || string(r.Data) == "null" {
+		t.Fatalf("期望 %d 带数据，实际没有：%s", status, r.Msg)
+	}
+	if err := json.Unmarshal(r.Data, out); err != nil {
+		t.Fatalf("解析响应数据失败: %v", err)
+	}
+}
+
+func (en *env) login(name, pass string) loginVO {
+	en.t.Helper()
+	var vo loginVO
+	en.do(http.MethodPost, "/api/v1/auth/login", "", map[string]string{"username": name, "password": pass}).
+		want(en.t, http.StatusOK, &vo)
+	if vo.AccessToken == "" || vo.RefreshToken == "" || vo.TokenType != "Bearer" {
+		en.t.Fatalf("登录结果不完整：%+v", vo)
+	}
+	return vo
+}
+
+// changePassword 替当前登录改密码，返回新的登录结果。
+func (en *env) changePassword(token, old, new string) loginVO {
+	en.t.Helper()
+	var vo loginVO
+	en.do(http.MethodPut, "/api/v1/auth/password", token, map[string]string{"oldPassword": old, "newPassword": new}).
+		want(en.t, http.StatusOK, &vo)
+	return vo
+}
+
+// upload 走控制台的简单上传：multipart 表单，file 字段是文件内容，key 是完整对象名（空则用文件名）。
+func (en *env) upload(token, bucket, key, filename string, content []byte, contentType string) reply {
+	en.t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	if key != "" {
+		if err := mw.WriteField("key", key); err != nil {
+			en.t.Fatal(err)
+		}
+	}
+	h := make(textproto.MIMEHeader)
+	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename=%s`, strconv.Quote(filename)))
+	if contentType != "" {
+		h.Set("Content-Type", contentType)
+	}
+	part, err := mw.CreatePart(h)
+	if err != nil {
+		en.t.Fatal(err)
+	}
+	if _, err := part.Write(content); err != nil {
+		en.t.Fatal(err)
+	}
+	if err := mw.Close(); err != nil {
+		en.t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "http://console.test/api/v1/buckets/"+bucket+"/objects/upload", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+token)
+	return en.serve(req)
+}
+
+// putPart 走控制台传一个分片；md5sum 不为 nil 时带上 Content-MD5。
+func (en *env) putPart(token, base string, partNumber int, content, md5sum []byte) reply {
+	en.t.Helper()
+	req := httptest.NewRequest(http.MethodPut, fmt.Sprintf("http://console.test%s/parts/%d", base, partNumber), bytes.NewReader(content))
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("Authorization", "Bearer "+token)
+	if md5sum != nil {
+		req.Header.Set("Content-MD5", base64.StdEncoding.EncodeToString(md5sum))
+	}
+	return en.serve(req)
+}
+
+// ticket 给对象签一张下载凭证。
+func (en *env) ticket(token, bucket, key string) string {
+	en.t.Helper()
+	var tk struct {
+		Ticket    string `json:"ticket"`
+		ExpiresIn int    `json:"expiresIn"`
+	}
+	en.do(http.MethodPost, "/api/v1/buckets/"+bucket+"/objects/ticket", token, map[string]string{"key": key}).
+		want(en.t, http.StatusOK, &tk)
+	if tk.Ticket == "" || tk.ExpiresIn != 60 {
+		en.t.Fatalf("下载凭证不完整：%+v", tk)
+	}
+	return tk.Ticket
+}
+
+// download 用凭证从管理口下载对象（浏览器直接打开的那种链接），原样返回响应。
+func (en *env) download(bucket, key, ticket, disposition string) *httptest.ResponseRecorder {
+	en.t.Helper()
+	q := url.Values{"key": {key}, "ticket": {ticket}}
+	if disposition != "" {
+		q.Set("disposition", disposition)
+	}
+	return en.serveRaw(httptest.NewRequest(http.MethodGet,
+		"http://console.test/api/v1/buckets/"+bucket+"/objects/download?"+q.Encode(), nil))
+}
+
+func sha256Hex(s string) string { sum := sha256.Sum256([]byte(s)); return hex.EncodeToString(sum[:]) }
+
+// s3Do 给请求签上签名后交给数据口。ak 为空表示匿名请求；headers 会一起签进去。
+func (en *env) s3Do(method, path, ak, sk, body string, headers map[string]string) *httptest.ResponseRecorder {
+	en.t.Helper()
+	var rd io.Reader
+	if body != "" {
+		rd = strings.NewReader(body)
+	}
+	req := httptest.NewRequest(method, "http://s3.test"+path, rd)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	if ak != "" {
+		s3.Sign(req, ak, sk, testRegion, sha256Hex(body), time.Now())
+	}
+	w := httptest.NewRecorder()
+	en.s3.ServeHTTP(w, req)
+	return w
+}
+
+type pageVO struct {
+	Total int64           `json:"total"`
+	Pages int64           `json:"pages"`
+	Rows  json.RawMessage `json:"rows"`
+}
+
+type keyVO struct {
+	AccessKey string `json:"accessKey"`
+	SecretKey string `json:"secretKey"`
+	Name      string `json:"name"`
+	Enabled   bool   `json:"enabled"`
+}
+
+type linkVO struct {
+	URL       string `json:"url"`
+	ExpiresAt string `json:"expiresAt"`
+	ExpiresIn int    `json:"expiresIn"`
+}
+
+func id(n int64) string { return "/" + strconv.FormatInt(n, 10) }
+
+// ---------------------------------------------------------------- 首次启动与登录
+
+func TestFirstRunGeneratesPassword(t *testing.T) {
+	en := newEnv(t)
+	ctx := context.Background()
+
+	// 没给密码时生成一个够长的随机密码，并要求首次登录后改掉。
+	if len(en.rootPass) < 16 {
+		t.Fatalf("生成的初始密码太短：%q", en.rootPass)
+	}
+	admins, err := en.e.Meta.ListAdmins(ctx)
+	if err != nil || len(admins) != 1 || admins[0].UserName != rootUser || !admins[0].MustChangePwd {
+		t.Fatalf("应当只有 %s 一个管理员，且待改密码：%+v %v", rootUser, admins, err)
+	}
+	// 两次启动生成的密码不能一样，库里也不能存明文。
+	if other := newEnv(t); other.rootPass == en.rootPass || strings.Contains(admins[0].PasswordHash, en.rootPass) {
+		t.Fatal("初始密码应当每次随机生成")
+	}
+
+	// 再启动一次：不重建、不改密码，也不再有密码可打印。
+	if pw, err := en.srv.Bootstrap(ctx); err != nil || pw != "" {
+		t.Fatalf("已有管理员时 Bootstrap 不该再生成密码：%q %v", pw, err)
+	}
+	if vo := en.login(rootUser, en.rootPass); !vo.MustChangePwd {
+		t.Fatal("生成的初始密码必须要求首次登录后修改")
+	}
+}
+
+func TestConfiguredPasswordNeedsNoChange(t *testing.T) {
+	// 部署的人自己指定的密码：不强制改，也不会被当成「生成的密码」打印出来。
+	en := newEnvWith(t, "my-own-password")
+	vo := en.login(rootUser, "my-own-password")
+	if vo.MustChangePwd {
+		t.Fatal("自己指定的密码不该强制修改")
+	}
+	en.do(http.MethodGet, "/api/v1/buckets", vo.AccessToken, nil).want(t, http.StatusOK, nil)
+	if strings.Contains(fmt.Sprint(vo), "my-own-password") || vo.Profile.PasswordHash != "" {
+		t.Fatal("登录结果里不该出现密码")
+	}
+}
+
+func TestBootstrapRejectsBadConfig(t *testing.T) {
+	// 宁可启动失败，也不建一个弱密码或用户名不合规的管理员。
+	for _, c := range []struct{ user, pass, want string }{
+		{"admin", "short", "ARKOS_ADMIN_PASSWORD"},
+		{"admin", strings.Repeat("p", 73), "ARKOS_ADMIN_PASSWORD"},
+		{"bad name", "long-enough-pass", "ARKOS_ADMIN_USER"},
+		{"ab", "long-enough-pass", "ARKOS_ADMIN_USER"},
+		{"Admin", "long-enough-pass", ""}, // 大小写不敏感：统一按小写保存
+	} {
+		ctx := context.Background()
+		e, err := store.Open(t.TempDir(), discardLogger())
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := New(ctx, &config.Config{AdminUser: c.user, AdminPassword: c.pass, AccessTTL: time.Hour, RefreshTTL: time.Hour}, e, "test", discardLogger())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.Bootstrap(ctx)
+		if c.want == "" {
+			a, gerr := e.Meta.GetAdminByName(ctx, "admin")
+			if gerr != nil || a.UserName != "admin" {
+				t.Errorf("用户名 %q 应当按小写成 admin：%+v %v", c.user, a, gerr)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%q / %q 应当报 %s，实际：%v", c.user, c.pass, c.want, err)
+		} else if n, _ := e.Meta.CountAdmins(ctx); n != 0 {
+			t.Errorf("%q / %q 出错后不该留下管理员，实际 %d 个", c.user, c.pass, n)
+		}
+		_ = e.Close()
+	}
+}
+
+func TestFirstLoginMustChangePassword(t *testing.T) {
+	en := newEnv(t)
+
+	// 没登录：一律 401，并且也是统一格式。
+	for _, p := range []string{"/api/v1/overview", "/api/v1/buckets", "/api/v1/keys", "/api/v1/logs/logins", "/api/v1/auth/profile"} {
+		en.do(http.MethodGet, p, "", nil).want(t, http.StatusUnauthorized, nil)
+	}
+	en.do(http.MethodGet, "/api/v1/overview", "not-a-token", nil).want(t, http.StatusUnauthorized, nil)
+
+	// 密码错、账号不存在：回同一句话，免得被拿来枚举账号。
+	for _, c := range [][2]string{{rootUser, "wrong-password"}, {"nobody", "whatever-pass"}} {
+		r := en.do(http.MethodPost, "/api/v1/auth/login", "", map[string]string{"username": c[0], "password": c[1]})
+		r.want(t, http.StatusUnauthorized, nil)
+		if r.Msg != msgLoginFailed {
+			t.Fatalf("登录失败的提示应当统一：%q", r.Msg)
+		}
+	}
+
+	vo := en.login(rootUser, en.rootPass)
+	if vo.Profile.UserName != rootUser || vo.ExpiresIn != 3600 {
+		t.Fatalf("登录结果不对：%+v", vo)
+	}
+
+	// 没改初始密码前，除了改密码和个人信息，别的都不放行。
+	en.do(http.MethodGet, "/api/v1/overview", vo.AccessToken, nil).want(t, http.StatusForbidden, nil)
+	en.do(http.MethodPost, "/api/v1/buckets", vo.AccessToken, map[string]string{"name": "photos"}).want(t, http.StatusForbidden, nil)
+	en.do(http.MethodGet, "/api/v1/auth/profile", vo.AccessToken, nil).want(t, http.StatusOK, nil)
+
+	// 改密码：原密码不对、太短、和原来一样，都不行。
+	for _, in := range []map[string]string{
+		{"oldPassword": "wrong-password", "newPassword": changedPass},
+		{"oldPassword": en.rootPass, "newPassword": "short"},
+		{"oldPassword": en.rootPass, "newPassword": en.rootPass},
+	} {
+		en.do(http.MethodPut, "/api/v1/auth/password", vo.AccessToken, in).want(t, http.StatusBadRequest, nil)
+	}
+
+	// 另一处也登录着。改完密码，别处的会话全部作废，当前这一处换成新会话继续用。
+	other := en.login(rootUser, en.rootPass)
+	next := en.changePassword(vo.AccessToken, en.rootPass, changedPass)
+	en.do(http.MethodGet, "/api/v1/overview", next.AccessToken, nil).want(t, http.StatusOK, nil)
+	en.do(http.MethodGet, "/api/v1/overview", vo.AccessToken, nil).want(t, http.StatusUnauthorized, nil)
+	en.do(http.MethodGet, "/api/v1/overview", other.AccessToken, nil).want(t, http.StatusUnauthorized, nil)
+	en.do(http.MethodPost, "/api/v1/auth/refresh", "", map[string]string{"refreshToken": other.RefreshToken}).
+		want(t, http.StatusUnauthorized, nil)
+
+	// 旧密码不能再登录；新密码可以，且不再要求改密码。
+	en.do(http.MethodPost, "/api/v1/auth/login", "", map[string]string{"username": "ADMIN", "password": en.rootPass}).
+		want(t, http.StatusUnauthorized, nil)
+	fresh := en.login("Admin", changedPass)
+	if fresh.MustChangePwd {
+		t.Fatal("改过密码后不该再要求改")
+	}
+
+	// 登录日志：每一次尝试都记了，成功的记成功，失败的记原因。
+	var page pageVO
+	en.do(http.MethodGet, "/api/v1/logs/logins", fresh.AccessToken, nil).want(t, http.StatusOK, &page)
+	var rows []store.LoginLog
+	if err := json.Unmarshal(page.Rows, &rows); err != nil {
+		t.Fatal(err)
+	}
+	if page.Total != 6 || len(rows) != 6 {
+		t.Fatalf("应当记下 6 次登录尝试，实际 %d / %d", page.Total, len(rows))
+	}
+	for _, r := range rows {
+		if r.IP == "" || r.CreatedAt.IsZero() || (r.Status == 1) != (r.ErrorMsg == "") {
+			t.Errorf("登录日志不完整：%+v", r)
+		}
+	}
+}
+
+func TestRefreshRotationAndLogout(t *testing.T) {
+	en := newEnv(t)
+	vo := en.login(rootUser, en.rootPass)
+	refresh := func(token string) reply {
+		return en.do(http.MethodPost, "/api/v1/auth/refresh", "", map[string]string{"refreshToken": token})
+	}
+
+	// 刷新换一对新令牌，旧的那对里刷新令牌作废。
+	next := loginVO{}
+	refresh(vo.RefreshToken).want(t, http.StatusOK, &next)
+	if next.RefreshToken == "" || next.RefreshToken == vo.RefreshToken || next.AccessToken == vo.AccessToken {
+		t.Fatalf("刷新后应当是一对全新的令牌：%+v", next)
+	}
+	en.do(http.MethodGet, "/api/v1/auth/profile", next.AccessToken, nil).want(t, http.StatusOK, nil)
+
+	// 用过的刷新令牌又被拿来刷新：当作泄漏后的重放，整个会话作废，连新令牌也一起。
+	refresh(vo.RefreshToken).want(t, http.StatusUnauthorized, nil)
+	refresh(next.RefreshToken).want(t, http.StatusUnauthorized, nil)
+	en.do(http.MethodGet, "/api/v1/auth/profile", next.AccessToken, nil).want(t, http.StatusUnauthorized, nil)
+
+	// 伪造的、残缺的刷新令牌。
+	for _, bad := range []string{"", "abc", "abc.def", "." + vo.RefreshToken} {
+		refresh(bad).want(t, http.StatusUnauthorized, nil)
+	}
+
+	// 退出只影响当前这一处；全部退出才把该账号的会话清光。
+	a, b := en.login(rootUser, en.rootPass), en.login(rootUser, en.rootPass)
+	en.do(http.MethodPost, "/api/v1/auth/logout", a.AccessToken, nil).want(t, http.StatusOK, nil)
+	en.do(http.MethodGet, "/api/v1/auth/profile", a.AccessToken, nil).want(t, http.StatusUnauthorized, nil)
+	en.do(http.MethodGet, "/api/v1/auth/profile", b.AccessToken, nil).want(t, http.StatusOK, nil)
+	en.do(http.MethodPost, "/api/v1/auth/logout-all", b.AccessToken, nil).want(t, http.StatusOK, nil)
+	en.do(http.MethodGet, "/api/v1/auth/profile", b.AccessToken, nil).want(t, http.StatusUnauthorized, nil)
+	refresh(b.RefreshToken).want(t, http.StatusUnauthorized, nil)
+}
+
+func TestLoginRateLimit(t *testing.T) {
+	en := newEnv(t)
+	wrong := func() reply {
+		return en.do(http.MethodPost, "/api/v1/auth/login", "", map[string]string{"username": rootUser, "password": "wrong-password"})
+	}
+	for i := 0; i < loginMaxFail; i++ {
+		wrong().want(t, http.StatusUnauthorized, nil)
+	}
+	// 达到上限后，密码对了也先拒绝，提示等一会儿再来。
+	r := en.do(http.MethodPost, "/api/v1/auth/login", "", map[string]string{"username": rootUser, "password": en.rootPass})
+	r.want(t, http.StatusTooManyRequests, nil)
+
+	// 限的是「账号 + 来源 IP」：换一个来源不受影响。
+	req := httptest.NewRequest(http.MethodPost, "http://console.test/api/v1/auth/login",
+		strings.NewReader(`{"username":"admin","password":"`+en.rootPass+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "198.51.100.7:1234"
+	en.serve(req).want(t, http.StatusOK, nil)
+
+	// 窗口过去后恢复。
+	en.srv.now = func() time.Time { return time.Now().Add(loginWindow + time.Minute) }
+	en.do(http.MethodPost, "/api/v1/auth/login", "", map[string]string{"username": rootUser, "password": en.rootPass}).
+		want(t, http.StatusOK, nil)
+}
+
+// ---------------------------------------------------------------- 桶与对象
+
+func TestBucketAndObjectFlow(t *testing.T) {
+	en := newEnv(t)
+	tok := en.signIn()
+	const api = "/api/v1/buckets"
+
+	// 建桶：名字不合规、重名，都给说得清的拒绝理由。
+	en.do(http.MethodPost, api, tok, map[string]string{"name": "Bad_Name"}).want(t, http.StatusBadRequest, nil)
+	en.do(http.MethodPost, api, tok, map[string]string{"name": ""}).want(t, http.StatusBadRequest, nil)
+	en.do(http.MethodPost, api, tok, map[string]string{"name": "photos"}).want(t, http.StatusOK, nil)
+	en.do(http.MethodPost, api, tok, map[string]string{"name": "photos"}).want(t, http.StatusConflict, nil)
+	en.do(http.MethodGet, api+"/nope", tok, nil).want(t, http.StatusNotFound, nil)
+
+	// 控制台传上来的东西，在 S3 接口上就是同一个对象。
+	var o store.Object
+	en.upload(tok, "photos", "", "a b.txt", []byte("hello arkos"), "text/plain").want(t, http.StatusOK, &o)
+	if o.Key != "a b.txt" || o.Size != 11 || o.Bucket != "photos" || o.ContentType != "text/plain" || o.ETag == "" {
+		t.Fatalf("上传结果不对：%+v", o)
+	}
+	// 桶没公开时，匿名在 S3 接口上读不到。
+	if w := en.s3Do(http.MethodGet, "/photos/a%20b.txt", "", "", "", nil); w.Code != http.StatusForbidden {
+		t.Fatalf("私有桶匿名读应当 403，实际 %d：%s", w.Code, w.Body.String())
+	}
+
+	// 浏览器没给类型时按内容判断；判断要先读开头，读过的那段一个字节都不能丢。
+	raw := bytes.Repeat([]byte("0123456789abcdef"), 128) // 2 KiB，比嗅探窗口长
+	en.upload(tok, "photos", "logs/raw.bin", "raw.bin", raw, "").want(t, http.StatusOK, &o)
+	if o.ContentType != "text/plain; charset=utf-8" {
+		t.Fatalf("应当按内容判断出类型，实际 %q", o.ContentType)
+	}
+	if w := en.download("photos", "logs/raw.bin", en.ticket(tok, "photos", "logs/raw.bin"), ""); w.Code != 200 || !bytes.Equal(w.Body.Bytes(), raw) {
+		t.Fatalf("嗅探过类型的内容不完整：%d，%d 字节（应为 %d）", w.Code, w.Body.Len(), len(raw))
+	}
+
+	// 目录与列表。
+	en.do(http.MethodPost, api+"/photos/objects/folder", tok, map[string]string{"prefix": "docs/"}).want(t, http.StatusOK, nil)
+	en.upload(tok, "photos", "docs/b.txt", "b.txt", []byte("doc"), "text/plain").want(t, http.StatusOK, nil)
+	en.upload(tok, "photos", "docs/deep/c.txt", "c.txt", []byte("deep"), "text/plain").want(t, http.StatusOK, nil)
+
+	list := objectPageVO{}
+	en.do(http.MethodGet, api+"/photos/objects", tok, nil).want(t, http.StatusOK, &list)
+	if keys(list.Objects) != "a b.txt" || strings.Join(list.Prefixes, ",") != "docs/,logs/" || list.Truncated {
+		t.Fatalf("根目录列表不对：%+v", list)
+	}
+	en.do(http.MethodGet, api+"/photos/objects?prefix=docs/", tok, nil).want(t, http.StatusOK, &list)
+	if keys(list.Objects) != "docs/,docs/b.txt" || strings.Join(list.Prefixes, ",") != "docs/deep/" {
+		t.Fatalf("目录内列表不对：%+v", list)
+	}
+	// delimiter 传空就是平铺，不要目录。
+	en.do(http.MethodGet, api+"/photos/objects?delimiter=", tok, nil).want(t, http.StatusOK, &list)
+	if keys(list.Objects) != "a b.txt,docs/,docs/b.txt,docs/deep/c.txt,logs/raw.bin" || len(list.Prefixes) != 0 {
+		t.Fatalf("平铺列表不对：%+v", list)
+	}
+	// 分页：每页条数有上限；带着上一页给的 token 接着往下取。
+	en.do(http.MethodGet, api+"/photos/objects?limit=1001", tok, nil).want(t, http.StatusBadRequest, nil)
+	en.do(http.MethodGet, api+"/photos/objects?limit=2", tok, nil).want(t, http.StatusOK, &list)
+	if keys(list.Objects) != "a b.txt" || strings.Join(list.Prefixes, ",") != "docs/" || !list.Truncated || list.NextToken == "" {
+		t.Fatalf("第一页不对：%+v", list)
+	}
+	en.do(http.MethodGet, api+"/photos/objects?limit=2&token="+url.QueryEscape(list.NextToken), tok, nil).want(t, http.StatusOK, &list)
+	if len(list.Objects) != 0 || strings.Join(list.Prefixes, ",") != "logs/" || list.Truncated {
+		t.Fatalf("第二页不对：%+v", list)
+	}
+
+	// 复制。
+	en.do(http.MethodPost, api+"/photos/objects/copy", tok, map[string]string{"sourceKey": "a b.txt", "targetKey": "copy.txt"}).
+		want(t, http.StatusOK, &o)
+	if o.Key != "copy.txt" || o.Size != 11 {
+		t.Fatalf("复制结果不对：%+v", o)
+	}
+	en.do(http.MethodPost, api+"/photos/objects/copy", tok, map[string]string{"sourceKey": "missing.txt", "targetKey": "x.txt"}).
+		want(t, http.StatusNotFound, nil)
+	en.do(http.MethodPost, api+"/photos/objects/copy", tok, map[string]string{"sourceKey": "a b.txt", "targetBucket": "nope", "targetKey": "x.txt"}).
+		want(t, http.StatusNotFound, nil)
+
+	// 分享链接：生成一次就留一次痕（下面查操作记录时要用到）。
+	en.do(http.MethodPost, api+"/photos/objects/presign", tok, map[string]any{"key": "a b.txt", "expiresIn": 60}).want(t, http.StatusOK, nil)
+
+	// 下载链接：带凭证、不登录也能下；凭证改过、和对象对不上、过期了都不行。
+	tk := en.ticket(tok, "photos", "a b.txt")
+	if w := en.download("photos", "a b.txt", tk, ""); w.Code != 200 || w.Body.String() != "hello arkos" ||
+		w.Header().Get("Content-Type") != "text/plain" || !strings.HasPrefix(w.Header().Get("Content-Disposition"), "attachment") {
+		t.Fatalf("下载不对：%d %q %q", w.Code, w.Body.String(), w.Header())
+	}
+	en.wantCode(en.download("photos", "a b.txt", "", ""), http.StatusUnauthorized)
+	en.wantCode(en.download("photos", "a b.txt", tk+"x", ""), http.StatusUnauthorized)
+	// 改中间一个字符才保证改到了凭证的内容——只动最后一位的话，Base64 末尾的空闲位变了、解出来的字节没变。
+	forged := []byte(tk)
+	if forged[len(forged)/2] == 'A' {
+		forged[len(forged)/2] = 'B'
+	} else {
+		forged[len(forged)/2] = 'A'
+	}
+	en.wantCode(en.download("photos", "a b.txt", string(forged), ""), http.StatusUnauthorized)
+	en.wantCode(en.download("photos", "copy.txt", tk, ""), http.StatusUnauthorized)
+	en.srv.now = func() time.Time { return time.Now().Add(2 * time.Minute) }
+	en.wantCode(en.download("photos", "a b.txt", tk, ""), http.StatusUnauthorized)
+	en.srv.now = time.Now
+
+	// 经 S3 接口传上来的网页类内容，到了控制台的域名下不能当页面执行。
+	html := []byte("<html><script>alert(1)</script></html>")
+	en.upload(tok, "photos", "page.html", "page.html", html, "text/html").want(t, http.StatusOK, nil)
+	en.upload(tok, "photos", "logo.svg", "logo.svg", []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`), "image/svg+xml").want(t, http.StatusOK, nil)
+	en.upload(tok, "photos", "logo.png", "logo.png", []byte("\x89PNG\r\n\x1a\n"), "image/png").want(t, http.StatusOK, nil)
+	en.upload(tok, "photos", "doc.pdf", "doc.pdf", []byte("%PDF-1.4"), "application/pdf").want(t, http.StatusOK, nil)
+	for _, c := range []struct{ key, wantDisposition, wantCSP string }{
+		{"page.html", "attachment", "sandbox"},
+		{"logo.svg", "attachment", "sandbox"},
+		{"logo.png", "inline", "sandbox"},
+		{"doc.pdf", "inline", ""}, // 浏览器的 PDF 阅读器自带隔离，套沙箱反而显示不了
+	} {
+		w := en.download("photos", c.key, en.ticket(tok, "photos", c.key), "inline")
+		got := w.Header().Get("Content-Disposition")
+		if w.Code != 200 || !strings.HasPrefix(got, c.wantDisposition+";") || w.Header().Get("Content-Security-Policy") != c.wantCSP {
+			t.Errorf("%s 内联显示的响应头不对：%d %q CSP=%q", c.key, w.Code, got, w.Header().Get("Content-Security-Policy"))
+		}
+	}
+	// 不要求内联时，能安全显示的类型也一律当附件下载。
+	w := en.download("photos", "logo.png", en.ticket(tok, "photos", "logo.png"), "")
+	if !strings.HasPrefix(w.Header().Get("Content-Disposition"), "attachment") {
+		t.Fatalf("默认应当作为附件下载：%q", w.Header().Get("Content-Disposition"))
+	}
+
+	// 删除目录就是连里面的东西一起删。
+	en.do(http.MethodDelete, api+"/photos/objects?key=docs%2F", tok, nil).want(t, http.StatusOK, nil)
+	en.do(http.MethodGet, api+"/photos/objects?delimiter=", tok, nil).want(t, http.StatusOK, &list)
+	if keys(list.Objects) != "a b.txt,copy.txt,doc.pdf,logo.png,logo.svg,logs/raw.bin,page.html" {
+		t.Fatalf("删目录后列表不对：%+v", list)
+	}
+	// 批量删除；删一个不存在的对象和 S3 一样算成功。
+	en.do(http.MethodPost, api+"/photos/objects/delete", tok, map[string]any{"keys": []string{"a b.txt", "copy.txt", "not-there"}}).
+		want(t, http.StatusOK, nil)
+	en.do(http.MethodDelete, api+"/photos/objects?key=not-there", tok, nil).want(t, http.StatusOK, nil)
+	en.do(http.MethodGet, api+"/photos/objects?delimiter=", tok, nil).want(t, http.StatusOK, &list)
+	if list.Objects == nil || len(list.Objects) != 5 {
+		t.Fatalf("批量删除后列表不对：%+v", list)
+	}
+	// 不存在的桶里没有对象可列。
+	en.do(http.MethodGet, api+"/nope/objects", tok, nil).want(t, http.StatusNotFound, nil)
+
+	// 公开读：开了之后匿名就能在 S3 接口上读，关了就又读不到。
+	en.do(http.MethodPut, api+"/photos", tok, map[string]bool{"publicRead": true}).want(t, http.StatusOK, nil)
+	if w := en.s3Do(http.MethodGet, "/photos/logo.png", "", "", "", nil); w.Code != 200 {
+		t.Fatalf("公开桶匿名读应当 200，实际 %d：%s", w.Code, w.Body.String())
+	}
+	en.do(http.MethodPut, api+"/photos", tok, map[string]bool{"publicRead": false}).want(t, http.StatusOK, nil)
+	if w := en.s3Do(http.MethodGet, "/photos/logo.png", "", "", "", nil); w.Code != http.StatusForbidden {
+		t.Fatalf("取消公开后匿名读应当 403，实际 %d", w.Code)
+	}
+
+	// 删桶：不空时不带 force 删不掉；带了就连里面的东西一起删。
+	en.do(http.MethodDelete, api+"/photos", tok, nil).want(t, http.StatusConflict, nil)
+	en.do(http.MethodDelete, api+"/photos?force=true", tok, nil).want(t, http.StatusOK, nil)
+	en.do(http.MethodGet, api+"/photos", tok, nil).want(t, http.StatusNotFound, nil)
+
+	// 概览与操作记录跟着对得上。
+	var ov overviewVO
+	en.do(http.MethodGet, "/api/v1/overview", tok, nil).want(t, http.StatusOK, &ov)
+	if ov.BucketCount != 0 || ov.ObjectCount != 0 || ov.UsedBytes != 0 || ov.AccessKeys != 0 || ov.Admins != 1 ||
+		ov.Version != "test" || ov.Region != testRegion || ov.CapacityBytes <= 0 || ov.FreeBytes <= 0 || ov.FreeBytes > ov.CapacityBytes {
+		t.Fatalf("概览不对：%+v", ov)
+	}
+	var page pageVO
+	en.do(http.MethodGet, "/api/v1/logs/ops?pageNum=1&pageSize=200", tok, nil).want(t, http.StatusOK, &page)
+	var ops []store.OpLog
+	if err := json.Unmarshal(page.Rows, &ops); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int{}
+	for _, op := range ops {
+		got[op.Action]++
+		if op.UserName != rootUser || op.IP == "" || op.CreatedAt.IsZero() {
+			t.Errorf("操作记录不完整：%+v", op)
+		}
+	}
+	// 删一个不存在的对象也算一次成功的删除（和 S3 一样是幂等的），照样留痕，所以「删除对象」有两条。
+	want := map[string]int{
+		"修改密码": 1, "创建桶": 1, "上传对象": 8, "新建目录": 1, "复制对象": 1, "生成分享链接": 1,
+		"删除对象": 2, "批量删除对象": 1, "修改桶": 2, "删除桶": 1,
+	}
+	if page.Total != 19 || len(ops) != 19 || fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("关键操作该逐条记进操作记录，期望 %v，实际 %d 条（取回 %d 条）：%v", want, page.Total, len(ops), got)
+	}
+}
+
+func keys(objects []store.Object) string {
+	out := make([]string, 0, len(objects))
+	for _, o := range objects {
+		out = append(out, o.Key)
+	}
+	return strings.Join(out, ",")
+}
+
+// wantCode 断言一个原样返回的响应（下载、健康检查这类不是 JSON 的接口）的状态码。
+func (en *env) wantCode(w *httptest.ResponseRecorder, status int) {
+	en.t.Helper()
+	if w.Code != status {
+		en.t.Fatalf("期望 %d，实际 %d：%q", status, w.Code, w.Body.String())
+	}
+}
+
+// ---------------------------------------------------------------- 密钥与分享链接
+
+func TestKeysAndPresign(t *testing.T) {
+	en := newEnv(t)
+	tok := en.signIn()
+	en.do(http.MethodPost, "/api/v1/buckets", tok, map[string]string{"name": "photos"}).want(t, http.StatusOK, nil)
+	en.upload(tok, "photos", "private/a.txt", "a.txt", []byte("secret doc"), "text/plain").want(t, http.StatusOK, nil)
+
+	// 授权写得不合规的都拒掉，并且说清楚哪里不对。
+	one := func(bucket, prefix, perm string) []grantIn {
+		return []grantIn{{Bucket: bucket, Prefix: prefix, Perm: perm}}
+	}
+	for _, in := range []map[string]any{
+		{"name": "k"}, // 没有授权
+		{"name": "k", "grants": one("photos", "", "root")},         // 权限名不对
+		{"name": "k", "grants": one("*", "a/", "readonly")},        // 全部桶不能带前缀
+		{"name": "k", "grants": one("Bad_Name", "", "readonly")},   // 桶名不合规
+		{"name": "k", "grants": one("", "", "readonly")},           // 没填桶
+		{"name": "k", "grants": one("photos", "a\\b", "readonly")}, // 前缀里有反斜杠
+		{"grants": one("photos", "", "readonly")},                  // 没填名称
+		{"name": strings.Repeat("n", 65), "grants": one("photos", "", "readonly")},
+		{"name": "k", "grants": one("photos", "", "readonly"), "expiresAt": "2020-01-01T00:00:00Z"}, // 过期时间在过去
+	} {
+		en.do(http.MethodPost, "/api/v1/keys", tok, in).want(t, http.StatusBadRequest, nil)
+	}
+
+	// 创建：私钥只在这一次回显。
+	var k keyVO
+	en.do(http.MethodPost, "/api/v1/keys", tok, map[string]any{
+		"name": "web", "grants": []grantIn{
+			{Bucket: "photos", Prefix: "private/", Perm: "readonly"},
+			{Bucket: "photos", Prefix: "private/", Perm: "READWRITE"}, // 同一个前缀给了两次，以最后一次为准
+			{Bucket: "photos", Prefix: "private/", Perm: "admin"},     // 管理权限收成一条「全部桶」
+		},
+	}).want(t, http.StatusOK, &k)
+	if len(k.AccessKey) != 20 || len(k.SecretKey) != 40 || !k.Enabled || k.Name != "web" {
+		t.Fatalf("创建结果不对：%+v", k)
+	}
+	stored, err := en.e.Meta.GetKey(context.Background(), k.AccessKey)
+	if err != nil || len(stored.Grants) != 1 || stored.Grants[0] != (store.Grant{Bucket: "*", Perm: permAdmin}) {
+		t.Fatalf("授权归一后应当只剩一条全部桶的管理权限：%+v", stored)
+	}
+
+	// 改个名字：修改接口也不回显私钥。结果解到一个新的变量里——
+	// 往旧变量上解的话，响应里没有的字段会留着创建时的值，查不出「有没有回显」。
+	var upd keyVO
+	en.do(http.MethodPut, "/api/v1/keys/"+k.AccessKey, tok, map[string]any{"name": "web-app"}).want(t, http.StatusOK, &upd)
+	if upd.SecretKey != "" || upd.Name != "web-app" || upd.AccessKey != k.AccessKey {
+		t.Fatalf("修改后不该回显私钥：%+v", upd)
+	}
+	k.Name = upd.Name
+	// 列表里也没有私钥。
+	var list []keyVO
+	en.do(http.MethodGet, "/api/v1/keys", tok, nil).want(t, http.StatusOK, &list)
+	if len(list) != 1 || list[0].AccessKey != k.AccessKey || list[0].SecretKey != "" {
+		t.Fatalf("密钥列表不对：%+v", list)
+	}
+	en.do(http.MethodDelete, "/api/v1/keys/"+k.AccessKey, tok, nil).want(t, http.StatusOK, nil)
+
+	// 一对只读密钥：它在 S3 接口上能做的，就是授权里写的那些，多一点也不行。
+	en.do(http.MethodPost, "/api/v1/keys", tok, map[string]any{"name": "reader", "grants": one("photos", "private/", "readonly")}).
+		want(t, http.StatusOK, &k)
+	ak, sk := k.AccessKey, k.SecretKey
+	if w := en.s3Do(http.MethodGet, "/photos/private/a.txt", ak, sk, "", nil); w.Code != 200 || w.Body.String() != "secret doc" {
+		t.Fatalf("只读密钥读不到授权范围内的对象：%d %s", w.Code, w.Body.String())
+	}
+	if w := en.s3Do(http.MethodPut, "/photos/private/b.txt", ak, sk, "x", nil); w.Code != http.StatusForbidden {
+		t.Fatalf("只读密钥不该能写：%d %s", w.Code, w.Body.String())
+	}
+	if w := en.s3Do(http.MethodGet, "/photos/other.txt", ak, sk, "", nil); w.Code != http.StatusForbidden {
+		t.Fatalf("只读密钥不该能读授权范围外的对象：%d %s", w.Code, w.Body.String())
+	}
+	if w := en.s3Do(http.MethodGet, "/", ak, sk, "", nil); w.Code != 200 {
+		t.Fatalf("任何有效的密钥都该能列出桶：%d", w.Code)
+	}
+
+	// 改授权：换成整个桶的读写。
+	en.do(http.MethodPut, "/api/v1/keys/"+ak, tok, map[string]any{"grants": one("photos", "", "readwrite")}).want(t, http.StatusOK, nil)
+	if w := en.s3Do(http.MethodPut, "/photos/b.txt", ak, sk, "written", map[string]string{"Content-Type": "text/plain"}); w.Code != 200 {
+		t.Fatalf("改成读写后应当能写：%d %s", w.Code, w.Body.String())
+	}
+	// 停用后立刻失效，删掉更是。
+	en.do(http.MethodPut, "/api/v1/keys/"+ak, tok, map[string]bool{"enabled": false}).want(t, http.StatusOK, nil)
+	if w := en.s3Do(http.MethodGet, "/photos/b.txt", ak, sk, "", nil); w.Code != http.StatusForbidden {
+		t.Fatalf("停用的密钥不该还能用：%d", w.Code)
+	}
+	en.do(http.MethodDelete, "/api/v1/keys/"+ak, tok, nil).want(t, http.StatusOK, nil)
+	if w := en.s3Do(http.MethodGet, "/photos/b.txt", ak, sk, "", nil); w.Code == 200 {
+		t.Fatal("删掉的密钥不该还能用")
+	}
+	en.do(http.MethodGet, "/api/v1/keys", tok, nil).want(t, http.StatusOK, &list)
+	if list == nil || len(list) != 0 {
+		t.Fatalf("删完后列表应当是空的（而不是 null）：%+v", list)
+	}
+	en.do(http.MethodPut, "/api/v1/keys/no-such-key", tok, map[string]bool{"enabled": false}).want(t, http.StatusNotFound, nil)
+
+	// 控制台的分享链接：不用登录，也不要求桶公开。
+	var link linkVO
+	en.do(http.MethodPost, "/api/v1/buckets/photos/objects/presign", tok, map[string]any{"key": "private/a.txt", "expiresIn": 600}).
+		want(t, http.StatusOK, &link)
+	if !strings.HasPrefix(link.URL, "http://s3.test/photos/private/a.txt?") || link.ExpiresIn != 600 || link.ExpiresAt == "" {
+		t.Fatalf("分享链接不对：%+v", link)
+	}
+	if w := en.rawGet(link.URL); w.Code != 200 || w.Body.String() != "secret doc" {
+		t.Fatalf("分享链接在数据口上不生效：%d %q", w.Code, w.Body.String())
+	}
+	// 改掉签名就失效。
+	if w := en.rawGet(link.URL[:len(link.URL)-1] + "0"); w.Code == 200 {
+		t.Fatal("签名被改过的链接不该还能用")
+	}
+	// 对象名里有中文和空格也能签对。
+	en.upload(tok, "photos", "分享 链接.txt", "x.txt", []byte("shared"), "text/plain").want(t, http.StatusOK, nil)
+	en.do(http.MethodPost, "/api/v1/buckets/photos/objects/presign", tok, map[string]any{"key": "分享 链接.txt"}).
+		want(t, http.StatusOK, &link)
+	if w := en.rawGet(link.URL); w.Code != 200 || w.Body.String() != "shared" || link.ExpiresIn != 3600 {
+		t.Fatalf("中文对象名的分享链接不对：%d %q %d", w.Code, w.Body.String(), link.ExpiresIn)
+	}
+	// 有效期最长 7 天，方法只有下载和上传。
+	en.do(http.MethodPost, "/api/v1/buckets/photos/objects/presign", tok, map[string]any{"key": "a.txt", "expiresIn": 604801}).
+		want(t, http.StatusBadRequest, nil)
+	en.do(http.MethodPost, "/api/v1/buckets/photos/objects/presign", tok, map[string]any{"key": "a.txt", "method": "DELETE"}).
+		want(t, http.StatusBadRequest, nil)
+
+	// 上传用的分享链接：拿着它的人能往这一个对象名里写，别的做不了。
+	en.do(http.MethodPost, "/api/v1/buckets/photos/objects/presign", tok, map[string]any{"key": "incoming/a.txt", "method": "PUT", "expiresIn": 60}).
+		want(t, http.StatusOK, &link)
+	if w := en.rawRequest(http.MethodPut, link.URL, "uploaded by link"); w.Code != 200 {
+		t.Fatalf("上传链接不生效：%d %s", w.Code, w.Body.String())
+	}
+	if w := en.s3DoAnon(http.MethodGet, "http://s3.test/photos/incoming/a.txt"); w.Code != http.StatusForbidden {
+		t.Fatalf("私有桶里经链接传上来的对象，匿名不该能读：%d", w.Code)
+	}
+
+	// 控制台的内部身份只用来给分享链接签名：拿它去签普通请求，数据口不认。
+	if w := en.s3Do(http.MethodGet, "/", consoleAccessKey, en.srv.ConsoleSecret(), "", nil); w.Code != http.StatusForbidden ||
+		!strings.Contains(w.Body.String(), "InvalidAccessKeyId") {
+		t.Fatalf("内部身份不该能签普通请求：%d %s", w.Code, w.Body.String())
+	}
+
+	// 上传方存在对象里的「内联显示」响应头，控制台下载时不采纳。
+	other := keyVO{}
+	en.do(http.MethodPost, "/api/v1/keys", tok, map[string]any{"name": "app", "grants": one("photos", "", "readwrite")}).want(t, http.StatusOK, &other)
+	if w := en.s3Do(http.MethodPut, "/photos/pic.png", other.AccessKey, other.SecretKey, "png", map[string]string{
+		"Content-Type": "image/png", "Content-Disposition": `inline; filename="evil.html"`, "x-amz-meta-content-disposition": `inline; filename="evil.html"`,
+	}); w.Code != 200 {
+		t.Fatalf("S3 上传失败：%d %s", w.Code, w.Body.String())
+	}
+	w := en.download("photos", "pic.png", en.ticket(tok, "photos", "pic.png"), "inline")
+	if !strings.HasPrefix(w.Header().Get("Content-Disposition"), "inline; filename=pic.png") {
+		t.Fatalf("上传方给的内联响应头不该被采纳：%q", w.Header().Get("Content-Disposition"))
+	}
+}
+
+// rawRequest 把请求原样交给数据口。
+func (en *env) rawRequest(method, url, body string) *httptest.ResponseRecorder {
+	en.t.Helper()
+	w := httptest.NewRecorder()
+	en.s3.ServeHTTP(w, httptest.NewRequest(method, url, strings.NewReader(body)))
+	return w
+}
+
+func (en *env) rawGet(url string) *httptest.ResponseRecorder {
+	en.t.Helper()
+	return en.rawRequest(http.MethodGet, url, "")
+}
+
+func (en *env) s3DoAnon(method, url string) *httptest.ResponseRecorder {
+	en.t.Helper()
+	w := httptest.NewRecorder()
+	en.s3.ServeHTTP(w, httptest.NewRequest(method, url, nil))
+	return w
+}
+
+// ---------------------------------------------------------------- 管理员
+
+func TestAdminManagement(t *testing.T) {
+	en := newEnv(t)
+	tok := en.signIn()
+	const api = "/api/v1/admins"
+	profile := func(token string) reply { return en.do(http.MethodGet, "/api/v1/auth/profile", token, nil) }
+
+	// 用户名和密码不合规的都拒掉。
+	for _, name := range []string{"ab", "-abc", "has space", "中文用户名", strings.Repeat("a", 33)} {
+		en.do(http.MethodPost, api, tok, map[string]string{"userName": name, "password": "another-pass"}).want(t, http.StatusBadRequest, nil)
+	}
+	en.do(http.MethodPost, api, tok, map[string]string{"userName": "bob", "password": "short"}).want(t, http.StatusBadRequest, nil)
+
+	// 新建：用户名统一成小写，首个密码由创建者定，首次登录后必须改。
+	var bob store.Admin
+	en.do(http.MethodPost, api, tok, map[string]string{"userName": "Bob", "password": "bob-password", "realName": "Bob"}).want(t, http.StatusOK, &bob)
+	if bob.UserName != "bob" || !bob.MustChangePwd || bob.ID == 1 || bob.PasswordHash != "" || bob.NickName != "bob" {
+		t.Fatalf("新建结果不对：%+v", bob)
+	}
+	en.do(http.MethodPost, api, tok, map[string]string{"userName": "BOB", "password": "bob-password"}).want(t, http.StatusConflict, nil)
+
+	var list []store.Admin
+	en.do(http.MethodGet, api, tok, nil).want(t, http.StatusOK, &list)
+	if len(list) != 2 {
+		t.Fatalf("管理员列表不对：%+v", list)
+	}
+
+	// 不能删自己，也不能停用自己。
+	en.do(http.MethodDelete, api+"/1", tok, nil).want(t, http.StatusBadRequest, nil)
+	en.do(http.MethodPut, api+"/1", tok, map[string]int{"status": 0}).want(t, http.StatusBadRequest, nil)
+	en.do(http.MethodPut, api+"/1", tok, map[string]int{"status": 2}).want(t, http.StatusBadRequest, nil)
+	en.do(http.MethodPut, api+"/999", tok, map[string]int{"status": 0}).want(t, http.StatusNotFound, nil)
+
+	// bob 首次登录：先改密码才能用。
+	b := en.login("bob", "bob-password")
+	profile(b.AccessToken).want(t, http.StatusOK, nil)
+	en.do(http.MethodGet, "/api/v1/buckets", b.AccessToken, nil).want(t, http.StatusForbidden, nil)
+	b = en.changePassword(b.AccessToken, "bob-password", "bob-changed")
+	en.do(http.MethodGet, "/api/v1/buckets", b.AccessToken, nil).want(t, http.StatusOK, nil)
+
+	// 停用 bob：他已登录的会话随之失效，密码对也不让登录；启用后恢复。
+	en.do(http.MethodPut, api+id(bob.ID), tok, map[string]int{"status": 0}).want(t, http.StatusOK, nil)
+	profile(b.AccessToken).want(t, http.StatusUnauthorized, nil)
+	en.do(http.MethodPost, "/api/v1/auth/login", "", map[string]string{"username": "bob", "password": "bob-changed"}).
+		want(t, http.StatusForbidden, nil)
+	en.do(http.MethodPut, api+id(bob.ID), tok, map[string]int{"status": 1}).want(t, http.StatusOK, nil)
+	b = en.login("bob", "bob-changed")
+	if b.MustChangePwd {
+		t.Fatal("启用后不该再要求改密码")
+	}
+
+	// 管理员可以停用、删除别的管理员；谁都不能停用或删除自己。
+	var carol store.Admin
+	en.do(http.MethodPost, api, tok, map[string]string{"userName": "carol", "password": "carol-password"}).want(t, http.StatusOK, &carol)
+	en.do(http.MethodPut, api+id(carol.ID), tok, map[string]int{"status": 0}).want(t, http.StatusOK, nil)
+	en.do(http.MethodPut, api+id(bob.ID), b.AccessToken, map[string]int{"status": 0}).want(t, http.StatusBadRequest, nil)
+	en.do(http.MethodDelete, api+id(bob.ID), b.AccessToken, nil).want(t, http.StatusBadRequest, nil)
+	// bob 改自己的资料。
+	en.do(http.MethodPut, api+id(bob.ID), b.AccessToken, map[string]string{"nickName": "Bobby", "realName": "Bob B"}).want(t, http.StatusOK, &bob)
+	if bob.NickName != "Bobby" || bob.RealName != "Bob B" || bob.Status != 1 {
+		t.Fatalf("改资料结果不对：%+v", bob)
+	}
+
+	// 重置密码：对方的旧会话全部下线，旧密码作废，新密码首次登录要改。
+	en.do(http.MethodPut, api+id(bob.ID)+"/password", tok, map[string]string{"password": "reset-pass-1"}).want(t, http.StatusOK, nil)
+	profile(b.AccessToken).want(t, http.StatusUnauthorized, nil)
+	en.do(http.MethodPost, "/api/v1/auth/login", "", map[string]string{"username": "bob", "password": "bob-changed"}).
+		want(t, http.StatusUnauthorized, nil)
+	if b2 := en.login("bob", "reset-pass-1"); !b2.MustChangePwd {
+		t.Fatal("重置后的密码应当要求首次登录修改")
+	}
+	en.do(http.MethodPut, api+"/999/password", tok, map[string]string{"password": "reset-pass-1"}).want(t, http.StatusNotFound, nil)
+
+	// 删除。
+	en.do(http.MethodDelete, api+"/999", tok, nil).want(t, http.StatusNotFound, nil)
+	en.do(http.MethodDelete, api+id(carol.ID), tok, nil).want(t, http.StatusOK, nil)
+	en.do(http.MethodGet, api, tok, nil).want(t, http.StatusOK, &list)
+	if len(list) != 2 || list[0].UserName != "admin" || list[1].UserName != "bob" {
+		t.Fatalf("删除后列表不对：%+v", list)
+	}
+}
+
+// ---------------------------------------------------------------- 控制台的分片上传
+
+func TestConsoleMultipartUpload(t *testing.T) {
+	en := newEnv(t)
+	tok := en.signIn()
+	en.do(http.MethodPost, "/api/v1/buckets", tok, map[string]string{"name": "videos"}).want(t, http.StatusOK, nil)
+
+	// 桶不存在。
+	en.do(http.MethodPost, "/api/v1/buckets/nope/objects/uploads", tok, map[string]string{"key": "big.bin"}).want(t, http.StatusNotFound, nil)
+
+	var init struct {
+		UploadID string `json:"uploadId"`
+	}
+	en.do(http.MethodPost, "/api/v1/buckets/videos/objects/uploads", tok, map[string]string{"key": "/clips/big.bin", "contentType": "application/octet-stream"}).
+		want(t, http.StatusOK, &init)
+	if init.UploadID == "" {
+		t.Fatal("没有返回 uploadId")
+	}
+	base := "/api/v1/buckets/videos/objects/uploads/" + init.UploadID
+
+	p1 := bytes.Repeat([]byte("a"), store.MinPartSize+1)
+	p2 := bytes.Repeat([]byte("b"), 1024)
+	var part, part2 store.Part
+	en.putPart(tok, base, 1, p1, nil).want(t, http.StatusOK, &part)
+	en.putPart(tok, base, 2, p2, nil).want(t, http.StatusOK, &part2)
+	sum := md5.Sum(p2)
+	if part2.ETag != hex.EncodeToString(sum[:]) || part2.Size != int64(len(p2)) {
+		t.Fatalf("分片结果不对：%+v", part2)
+	}
+	// 片号不合规、校验值对不上，都拒掉。
+	en.putPart(tok, base, 0, p2, nil).want(t, http.StatusBadRequest, nil)
+	en.putPart(tok, base, store.MaxParts+1, p2, nil).want(t, http.StatusBadRequest, nil)
+	en.putPart(tok, base, 3, p2, bytes.Repeat([]byte{9}, md5.Size)).want(t, http.StatusBadRequest, nil)
+	en.putPart(tok, "/api/v1/buckets/videos/objects/uploads/"+strings.Repeat("0", 32), 1, p2, nil).want(t, http.StatusNotFound, nil)
+
+	// 进度：断点续传靠它。
+	var prog struct {
+		Upload store.Upload `json:"upload"`
+		Parts  []store.Part `json:"parts"`
+	}
+	en.do(http.MethodGet, base, tok, nil).want(t, http.StatusOK, &prog)
+	if prog.Upload.Key != "clips/big.bin" || prog.Upload.Bucket != "videos" || len(prog.Parts) != 2 {
+		t.Fatalf("上传进度不对：%+v", prog)
+	}
+	// 换一个桶看同一个任务：看不到。
+	en.do(http.MethodPost, "/api/v1/buckets", tok, map[string]string{"name": "other"}).want(t, http.StatusOK, nil)
+	en.do(http.MethodGet, "/api/v1/buckets/other/objects/uploads/"+init.UploadID, tok, nil).want(t, http.StatusNotFound, nil)
+
+	// 合并：显式给清单时，分片标识对不上就拒。
+	en.do(http.MethodPost, base+"/complete", tok, map[string]any{"parts": []map[string]any{{"partNumber": 1, "etag": "deadbeef"}}}).
+		want(t, http.StatusBadRequest, nil)
+	var o store.Object
+	en.do(http.MethodPost, base+"/complete", tok, map[string]any{"parts": []map[string]any{
+		{"partNumber": 1, "etag": part.ETag}, {"partNumber": 2, "etag": `"` + part2.ETag + `"`},
+	}}).want(t, http.StatusOK, &o)
+	if o.Key != "clips/big.bin" || o.Size != int64(len(p1)+len(p2)) || !strings.HasSuffix(o.ETag, "-2") {
+		t.Fatalf("合并结果不对：%+v", o)
+	}
+	want := append(append([]byte{}, p1...), p2...)
+	if w := en.download("videos", "clips/big.bin", en.ticket(tok, "videos", "clips/big.bin"), ""); w.Code != 200 || !bytes.Equal(w.Body.Bytes(), want) {
+		t.Fatalf("合并后的内容和传上去的不一致：%d（%d 字节，应为 %d）", w.Code, w.Body.Len(), len(want))
+	}
+	// 合并后这个任务就结束了。
+	en.do(http.MethodGet, base, tok, nil).want(t, http.StatusNotFound, nil)
+
+	// 放弃：传过的分片一并清掉。
+	en.do(http.MethodPost, "/api/v1/buckets/videos/objects/uploads", tok, map[string]string{"key": "clips/discard.bin"}).
+		want(t, http.StatusOK, &init)
+	base = "/api/v1/buckets/videos/objects/uploads/" + init.UploadID
+	en.putPart(tok, base, 1, p1, nil).want(t, http.StatusOK, nil)
+	en.do(http.MethodDelete, base, tok, nil).want(t, http.StatusOK, nil)
+	en.do(http.MethodGet, base, tok, nil).want(t, http.StatusNotFound, nil)
+
+	// 不传分片清单：按已上传的全部分片、以片号顺序合并。
+	en.do(http.MethodPost, "/api/v1/buckets/videos/objects/uploads", tok, map[string]string{"key": "clips/auto.bin"}).want(t, http.StatusOK, &init)
+	base = "/api/v1/buckets/videos/objects/uploads/" + init.UploadID
+	en.putPart(tok, base, 2, p2, nil).want(t, http.StatusOK, nil)
+	en.putPart(tok, base, 1, p1, nil).want(t, http.StatusOK, nil)
+	en.do(http.MethodPost, base+"/complete", tok, nil).want(t, http.StatusOK, &o)
+	if o.Size != int64(len(p1)+len(p2)) {
+		t.Fatalf("按片号合并的结果不对：%+v", o)
+	}
+	// 一个分片都没传就合并：拒。
+	en.do(http.MethodPost, "/api/v1/buckets/videos/objects/uploads", tok, map[string]string{"key": "clips/empty.bin"}).want(t, http.StatusOK, &init)
+	en.do(http.MethodPost, "/api/v1/buckets/videos/objects/uploads/"+init.UploadID+"/complete", tok, nil).want(t, http.StatusBadRequest, nil)
+}
+
+// ---------------------------------------------------------------- 边界与防护
+
+func TestRequestLimitsAndHeaders(t *testing.T) {
+	en := newEnv(t)
+	tok := en.signIn()
+
+	// 请求体超过上限：回 413，而不是把内存吃光。内容得是「合法到超过上限为止」的 JSON——
+	// 一开头就不合法的话，解析器在读满上限之前就报格式错误了，测不到上限。
+	en.do(http.MethodPost, "/api/v1/buckets", tok, `"`+strings.Repeat("a", maxJSONSize+1)).want(t, http.StatusRequestEntityTooLarge, nil)
+	// JSON 格式不对、字段不合规：400。
+	en.do(http.MethodPost, "/api/v1/buckets", tok, "{not json").want(t, http.StatusBadRequest, nil)
+	en.do(http.MethodPost, "/api/v1/buckets", tok, map[string]any{"name": 123}).want(t, http.StatusBadRequest, nil)
+	// 上传没带文件：400。
+	en.do(http.MethodPost, "/api/v1/buckets", tok, map[string]string{"name": "box"}).want(t, http.StatusOK, nil)
+	en.do(http.MethodPost, "/api/v1/buckets/box/objects/upload", tok, map[string]string{"key": "x"}).want(t, http.StatusBadRequest, nil)
+
+	// 管理接口的响应带安全头，并且不缓存。
+	w := en.serveRaw(authorized(en, http.MethodGet, "/api/v1/overview", tok))
+	for h, want := range map[string]string{
+		"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin", "Cache-Control": "no-store",
+	} {
+		if got := w.Header().Get(h); got != want {
+			t.Errorf("%s 应当是 %q，实际 %q", h, want, got)
+		}
+	}
+	// 不存在的接口、方法不对：统一格式的 404，不会落到控制台页面上。
+	en.do(http.MethodGet, "/api/v1/nope", tok, nil).want(t, http.StatusNotFound, nil)
+	en.do(http.MethodDelete, "/api/v1/overview", tok, nil).want(t, http.StatusNotFound, nil)
+
+	// 健康检查不需要登录。
+	if w := en.serveRaw(httptest.NewRequest(http.MethodGet, "/healthz", nil)); w.Code != 200 || w.Body.String() != "ok\n" {
+		t.Fatalf("健康检查不对：%d %q", w.Code, w.Body.String())
+	}
+	// 其余路径交给控制台页面（前端路由）。
+	if w := en.serveRaw(httptest.NewRequest(http.MethodGet, "/buckets/photos", nil)); w.Code != http.StatusTeapot {
+		t.Fatalf("非接口路径应当交给控制台页面，实际 %d", w.Code)
+	}
+
+	// 数据口上没有管理接口：同样的路径打过去，得到的绝不是管理接口的 JSON。
+	for _, p := range []string{"/", "/api/v1/overview", "/api/v1/keys"} {
+		if w := en.s3DoAnon(http.MethodGet, "http://s3.test"+p); strings.Contains(w.Body.String(), `"code"`) {
+			t.Fatalf("数据口上漏出了管理接口：%s → %s", p, w.Body.String())
+		}
+	}
+}
+
+func authorized(en *env, method, path, token string) *http.Request {
+	req := httptest.NewRequest(method, "http://console.test"+path, nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	return req
+}
+
+func TestPresignKeyStaysOutOfLogs(t *testing.T) {
+	// 访问密钥的私钥和用户的密码不进操作记录：记录里只放名称和授权范围。
+	en := newEnv(t)
+	tok := en.signIn()
+	var k keyVO
+	en.do(http.MethodPost, "/api/v1/keys", tok, map[string]any{"name": "web", "grants": []grantIn{{Bucket: "photos", Perm: "readonly"}}}).
+		want(t, http.StatusOK, &k)
+	next := en.changePassword(tok, changedPass, "third-password-1")
+	var page pageVO
+	en.do(http.MethodGet, "/api/v1/logs/ops", next.AccessToken, nil).want(t, http.StatusOK, &page)
+	for _, secret := range []string{k.SecretKey, changedPass, "third-password-1", en.rootPass} {
+		if strings.Contains(string(page.Rows), secret) {
+			t.Fatalf("操作记录里不该出现密钥或密码：%q", secret)
+		}
+	}
+}

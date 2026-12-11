@@ -13,8 +13,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/gin-gonic/gin"
+
+	"arkos/internal/admin"
 	"arkos/internal/config"
+	"arkos/internal/console"
 	"arkos/internal/logging"
+	"arkos/internal/s3"
+	"arkos/internal/store"
 )
 
 func main() {
@@ -24,33 +30,102 @@ func main() {
 	}
 }
 
-type listener struct {
-	name    string
-	addr    string
-	handler http.Handler
+// app 是装配好的 arkos：两个口各自的处理函数，加上启动时要知道的几件事。
+type app struct {
+	data         http.Handler // S3 数据口：/healthz 加 S3 接口
+	console      http.Handler // 管理口：控制台页面加 /api/v1 管理接口
+	password     string       // 首次启动时生成的初始密码，只该在启动日志里打印一次；为空表示没有新生成
+	consoleReady bool         // 控制台页面是否构建进了二进制
+	stop         func()       // 停掉后台清理并关库
+}
+
+// newApp 打开数据目录，把两个口各自的处理函数装出来。
+// 管理接口只挂在管理口上，数据口上只有 /healthz 和 S3——两个口分开的意义全在这里。
+func newApp(ctx context.Context, cfg *config.Config, version string, log *slog.Logger) (*app, error) {
+	e, err := store.Open(cfg.DataDir, log)
+	if err != nil {
+		return nil, fmt.Errorf("打开数据目录 %s 失败: %w", cfg.DataDir, err)
+	}
+	fail := func(err error) (*app, error) {
+		_ = e.Close()
+		return nil, err
+	}
+	gin.SetMode(gin.ReleaseMode)
+
+	adm, err := admin.New(ctx, cfg, e, version, log)
+	if err != nil {
+		return fail(fmt.Errorf("初始化管理口失败: %w", err))
+	}
+	password, err := adm.Bootstrap(ctx)
+	if err != nil {
+		return fail(fmt.Errorf("创建首个管理员失败: %w", err))
+	}
+
+	data := s3.New(e, cfg.Region, cfg.CORSOrigins, log)
+	// 控制台的分享链接用这个内部身份签名：它只能签预签名链接，做不了别的。
+	ak, sk := adm.PresignIdentity()
+	data.SetPresignKey(ak, sk)
+
+	// 后台清理（过期的会话、旧日志）跟着 ctx 走；退出时先等它停下，再关库。
+	hctx, stopHousekeeping := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.Housekeeping(hctx)
+	}()
+
+	health := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
+	s3m := http.NewServeMux()
+	s3m.Handle("/healthz", health)
+	s3m.Handle("/", data)
+
+	mgmt := http.NewServeMux()
+	mgmt.Handle("/", adm.Routes(console.Handler()))
+
+	return &app{
+		data:         s3m,
+		console:      mgmt,
+		password:     password,
+		consoleReady: console.Ready(),
+		stop:         func() { stopHousekeeping(); <-done; _ = e.Close() },
+	}, nil
 }
 
 func run() error {
+	const version = "0.1.0"
 	cfg, err := config.Load()
 	if err != nil {
 		return err
 	}
 	log := logging.New(cfg.LogLevel, cfg.LogFormat)
 	slog.SetDefault(log)
+	gin.SetMode(gin.ReleaseMode)
 
-	health := func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) }
+	a, err := newApp(context.Background(), cfg, version, log)
+	if err != nil {
+		return err
+	}
+	defer a.stop()
 
-	data := http.NewServeMux()
-	data.HandleFunc("/healthz", health)
+	if a.password != "" {
+		log.Warn("已创建首个管理员，初始密码只在这一次启动日志里显示，请登录后立即修改",
+			"user", cfg.AdminUser, "password", a.password)
+	}
+	if !a.consoleReady {
+		log.Warn("控制台页面没有构建进来：在 web/ 目录里执行 npm install 和 npm run build 后重新编译。管理接口不受影响。")
+	}
 
-	console := http.NewServeMux()
-	console.HandleFunc("/healthz", health)
-
-	log.Info("arkos 启动", "version", "0.1.0", "data", cfg.DataDir)
+	log.Info("arkos 启动", "version", version, "data", cfg.DataDir, "region", cfg.Region)
 	return serve(log,
-		listener{name: "S3 数据口", addr: cfg.Address, handler: data},
-		listener{name: "管理口", addr: cfg.ConsoleAddress, handler: console},
+		listener{name: "S3 数据口", addr: cfg.Address, handler: a.data},
+		listener{name: "管理口", addr: cfg.ConsoleAddress, handler: a.console},
 	)
+}
+
+type listener struct {
+	name    string
+	addr    string
+	handler http.Handler
 }
 
 // serve 启动全部监听，阻塞到收到 SIGINT / SIGTERM，再逐个优雅退出。

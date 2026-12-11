@@ -14,9 +14,9 @@ import (
 
 // aws-chunked 的三种载荷编码（x-amz-content-sha256 的取值）。
 const (
-	streamSigned          = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"           // 每一片都带签名
-	streamSignedTrailer   = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"  // 片不带签名，末尾一个总签名
-	streamUnsignedTrailer = "STREAMING-UNSIGNED-PAYLOAD-TRAILER"          // 片不带签名，末尾只有校验和
+	streamSigned          = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"         // 每一片都带签名
+	streamSignedTrailer   = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER" // 片不带签名，末尾一个总签名
+	streamUnsignedTrailer = "STREAMING-UNSIGNED-PAYLOAD-TRAILER"         // 片不带签名，末尾只有校验和
 )
 
 const (

@@ -45,7 +45,7 @@ var (
 	errNoSuchTagSet        = newErr(http.StatusNotFound, "NoSuchTagSet", "The TagSet does not exist")
 	errNoSuchCORS          = newErr(http.StatusNotFound, "NoSuchCORSConfiguration", "The CORS configuration does not exist")
 	errPolicyNotFound      = newErr(http.StatusNotFound, "PolicyNotFound", "The bucket policy does not exist")
-	errNoSuchEncryption   = newErr(http.StatusNotFound, "ServerSideEncryptionConfigurationNotFoundError", "The server side encryption was not found")
+	errNoSuchEncryption    = newErr(http.StatusNotFound, "ServerSideEncryptionConfigurationNotFoundError", "The server side encryption was not found")
 	errNoSuchLifecycle     = newErr(http.StatusNotFound, "NoSuchLifecycleConfiguration", "The lifecycle configuration does not exist.")
 	errNoSuchWebsite       = newErr(http.StatusNotFound, "NoSuchWebsiteConfiguration", "The specified bucket does not have a website configuration")
 	errNoSuchReplication   = newErr(http.StatusNotFound, "ReplicationConfigurationNotFoundError", "The replication configuration was not found")

@@ -155,6 +155,9 @@ func (e *Engine) Housekeeping(ctx context.Context) {
 	}
 }
 
+// Dir 返回数据目录（/data）。管理口用它查磁盘用量。
+func (e *Engine) Dir() string { return e.root }
+
 func (e *Engine) objectPath(id string) string {
 	return filepath.Join(e.objects, id[:2], id)
 }

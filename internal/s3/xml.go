@@ -90,9 +90,9 @@ type grantXML struct {
 }
 
 type AccessControlPolicy struct {
-	XMLName           xml.Name    `xml:"AccessControlPolicy"`
-	Xmlns             string      `xml:"xmlns,attr"`
-	Owner             ownerXML    `xml:"Owner"`
+	XMLName           xml.Name `xml:"AccessControlPolicy"`
+	Xmlns             string   `xml:"xmlns,attr"`
+	Owner             ownerXML `xml:"Owner"`
 	AccessControlList struct {
 		Grant []grantXML `xml:"Grant"`
 	} `xml:"AccessControlList"`
@@ -123,12 +123,12 @@ type InitiateMultipartUploadResult struct {
 }
 
 type uploadXML struct {
-	Key          string    `xml:"Key"`
-	UploadID     string    `xml:"UploadId"`
-	Initiator    ownerXML  `xml:"Initiator"`
-	Owner        ownerXML  `xml:"Owner"`
-	StorageClass string    `xml:"StorageClass"`
-	Initiated    string    `xml:"Initiated"`
+	Key          string   `xml:"Key"`
+	UploadID     string   `xml:"UploadId"`
+	Initiator    ownerXML `xml:"Initiator"`
+	Owner        ownerXML `xml:"Owner"`
+	StorageClass string   `xml:"StorageClass"`
+	Initiated    string   `xml:"Initiated"`
 }
 
 type ListMultipartUploadsResult struct {
@@ -156,28 +156,28 @@ type partXML struct {
 }
 
 type ListPartsResult struct {
-	XMLName              xml.Name   `xml:"ListPartsResult"`
-	Xmlns                string     `xml:"xmlns,attr"`
-	Bucket               string     `xml:"Bucket"`
-	Key                  string     `xml:"Key"`
-	UploadID             string     `xml:"UploadId"`
-	PartNumberMarker     int        `xml:"PartNumberMarker"`
-	NextPartNumberMarker int        `xml:"NextPartNumberMarker,omitempty"`
-	MaxParts             int        `xml:"MaxParts"`
-	IsTruncated          bool       `xml:"IsTruncated"`
-	Part                 []partXML  `xml:"Part"`
-	Initiator            ownerXML   `xml:"Initiator"`
-	Owner                ownerXML   `xml:"Owner"`
-	StorageClass         string     `xml:"StorageClass"`
+	XMLName              xml.Name  `xml:"ListPartsResult"`
+	Xmlns                string    `xml:"xmlns,attr"`
+	Bucket               string    `xml:"Bucket"`
+	Key                  string    `xml:"Key"`
+	UploadID             string    `xml:"UploadId"`
+	PartNumberMarker     int       `xml:"PartNumberMarker"`
+	NextPartNumberMarker int       `xml:"NextPartNumberMarker,omitempty"`
+	MaxParts             int       `xml:"MaxParts"`
+	IsTruncated          bool      `xml:"IsTruncated"`
+	Part                 []partXML `xml:"Part"`
+	Initiator            ownerXML  `xml:"Initiator"`
+	Owner                ownerXML  `xml:"Owner"`
+	StorageClass         string    `xml:"StorageClass"`
 }
 
 type CompleteMultipartUploadResult struct {
-	XMLName      xml.Name `xml:"CompleteMultipartUploadResult"`
-	Xmlns        string   `xml:"xmlns,attr"`
-	Location     string   `xml:"Location"`
-	Bucket       string   `xml:"Bucket"`
-	Key          string   `xml:"Key"`
-	ETag         string   `xml:"ETag"`
+	XMLName  xml.Name `xml:"CompleteMultipartUploadResult"`
+	Xmlns    string   `xml:"xmlns,attr"`
+	Location string   `xml:"Location"`
+	Bucket   string   `xml:"Bucket"`
+	Key      string   `xml:"Key"`
+	ETag     string   `xml:"ETag"`
 }
 
 type CopyObjectResult struct {

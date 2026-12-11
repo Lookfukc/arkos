@@ -3,6 +3,6 @@
 /*.exe
 /web/node_modules/
 /web/dist/
-# 控制台构建产物只有占位页进仓库，真正的产物由 Docker 构建或 make web 生成
-/webui/dist/*
-!/webui/dist/index.html
+# 控制台构建产物不进仓库（只留占位文件），由 web/ 目录下的 npm run build 或 Docker 构建生成
+/internal/console/dist/*
+!/internal/console/dist/.gitkeep

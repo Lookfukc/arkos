@@ -291,10 +291,10 @@ func TestObjectRoundTrip(t *testing.T) {
 	sum := md5.Sum([]byte(content))
 	etag := `"` + hex.EncodeToString(sum[:]) + `"`
 	hdr := map[string]string{
-		"Content-Type":    "text/plain",
-		"Content-MD5":     base64.StdEncoding.EncodeToString(sum[:]),
+		"Content-Type":     "text/plain",
+		"Content-MD5":      base64.StdEncoding.EncodeToString(sum[:]),
 		"X-Amz-Meta-Owner": "张三",
-		"Cache-Control":   "max-age=60",
+		"Cache-Control":    "max-age=60",
 	}
 	w := mustDo(t, h, http.MethodPut, "/bkt/hello.txt", content, rwAK, rwSK, hdr)
 	if w.Header().Get("ETag") != etag {

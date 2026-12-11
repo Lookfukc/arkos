@@ -25,9 +25,9 @@ const (
 	amzTimeFormat   = "20060102T150405Z" // x-amz-date 的格式
 	amzDateFormat   = "20060102"         // Credential 里的日期
 
-	maxSkew       = 15 * time.Minute     // 带签名头的请求，时间与本机允许的偏差
-	maxPresignTTL = 7 * 24 * time.Hour   // 预签名 URL 的最长有效期
-	maxHashBody   = 64 << 20             // 没给 x-amz-content-sha256 时，最多读这么多请求体来现算哈希
+	maxSkew       = 15 * time.Minute   // 带签名头的请求，时间与本机允许的偏差
+	maxPresignTTL = 7 * 24 * time.Hour // 预签名 URL 的最长有效期
+	maxHashBody   = 64 << 20           // 没给 x-amz-content-sha256 时，最多读这么多请求体来现算哈希
 )
 
 var errNeedBody = errors.New("s3: 需要先读请求体才能验签")
@@ -71,7 +71,9 @@ type credential struct {
 	accessKey, date, region, service string
 }
 
-func (c credential) scope() string { return c.date + "/" + c.region + "/" + c.service + "/aws4_request" }
+func (c credential) scope() string {
+	return c.date + "/" + c.region + "/" + c.service + "/aws4_request"
+}
 
 // deriveKey 是 SigV4 的派生密钥链。
 func deriveKey(secret string, c credential) []byte {
@@ -416,16 +418,16 @@ func Sign(r *http.Request, accessKey, secret, region, payload string, now time.T
 
 // ignoredSigningHeaders 是 Sign 不签的头：Go 的客户端会自己处理或丢掉它们，签了必然对不上。
 var ignoredSigningHeaders = map[string]bool{
-	"authorization":   true,
-	"content-length":  true,
-	"transfer-encoding": true,
-	"expect":          true,
-	"connection":      true,
-	"keep-alive":      true,
-	"upgrade":         true,
-	"te":              true,
-	"trailer":         true,
-	"proxy-connection": true,
+	"authorization":       true,
+	"content-length":      true,
+	"transfer-encoding":   true,
+	"expect":              true,
+	"connection":          true,
+	"keep-alive":          true,
+	"upgrade":             true,
+	"te":                  true,
+	"trailer":             true,
+	"proxy-connection":    true,
 	"proxy-authorization": true,
 }
 
