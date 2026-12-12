@@ -43,8 +43,8 @@ const Container: React.FC = () => {
       { key: "/keys", label: t("nav.keys"), icon: <KeyOutlined /> },
       { key: "/groups", label: t("nav.groups"), icon: <UsergroupAddOutlined />, superOnly: true },
       { key: "/users", label: t("nav.users"), icon: <TeamOutlined />, superOnly: true },
-      { key: "/login-logs", label: t("nav.loginLogs"), icon: <AuditOutlined /> },
-      { key: "/op-logs", label: t("nav.opLogs"), icon: <FileSearchOutlined /> },
+      { key: "/logins", label: t("nav.loginLogs"), icon: <AuditOutlined /> },
+      { key: "/ops", label: t("nav.opLogs"), icon: <FileSearchOutlined /> },
     ];
     return items
       .filter((n) => !n.superOnly || superUser)
