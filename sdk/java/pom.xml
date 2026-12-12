@@ -6,11 +6,11 @@
   <artifactId>arkos-sdk</artifactId>
   <version>0.1.0</version>
   <name>arkos Java SDK</name>
-  <description>Zero-dependency Java 11+ SDK for arkos object storage</description>
+  <description>Zero-dependency Java 8+ SDK for arkos object storage</description>
 
   <properties>
-    <maven.compiler.source>11</maven.compiler.source>
-    <maven.compiler.target>11</maven.compiler.target>
+    <maven.compiler.source>1.8</maven.compiler.source>
+    <maven.compiler.target>1.8</maven.compiler.target>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
   </properties>
 </project>

@@ -2,21 +2,23 @@ package io.arkos;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
-import java.time.Duration;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -24,8 +26,8 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * arkos 对象存储官方 Java 11+ SDK，仅依赖 JDK 标准库，零第三方依赖。
- * 支持小文件直传、大文件自动分片上传（Multipart Upload）、下载、删除、列举与临时预签名链接。
+ * arkos 对象存储官方 Java 8+ SDK，仅依赖 JDK 标准库（HttpURLConnection），零第三方依赖。
+ * 兼容 Java 8 / 11 / 17 / 21，支持小文件直传、大文件自动分片上传（Multipart Upload）、下载、删除、列举与临时预签名链接。
  */
 public class ArkosClient {
     public static final String DEFAULT_REGION = "us-east-1";
@@ -42,7 +44,8 @@ public class ArkosClient {
     private final String region;
     private final int partSize;
     private final long multipartThreshold;
-    private final HttpClient http;
+    private final int connectTimeoutMs;
+    private final int readTimeoutMs;
 
     public static class ObjectInfo {
         public final String key;
@@ -68,6 +71,18 @@ public class ArkosClient {
         }
     }
 
+    private static class HttpResp {
+        final int status;
+        final String etag;
+        final byte[] body;
+
+        HttpResp(int status, String etag, byte[] body) {
+            this.status = status;
+            this.etag = etag;
+            this.body = body;
+        }
+    }
+
     public ArkosClient(String endpoint, String accessKey, String secretKey) {
         this(endpoint, accessKey, secretKey, DEFAULT_REGION, DEFAULT_PART_SIZE, DEFAULT_MULTIPART_THRESHOLD);
     }
@@ -82,98 +97,97 @@ public class ArkosClient {
         this.region = (region == null || region.isEmpty()) ? DEFAULT_REGION : region;
         this.partSize = partSize > 0 ? partSize : DEFAULT_PART_SIZE;
         this.multipartThreshold = multipartThreshold > 0 ? multipartThreshold : DEFAULT_MULTIPART_THRESHOLD;
-        this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
+        this.connectTimeoutMs = 15_000;
+        this.readTimeoutMs = 0;
     }
 
-    public void createBucket(String bucket) throws IOException, InterruptedException {
-        ensureOk(send("PUT", "/" + awsEncode(bucket), Map.of(), Map.of(), new byte[0]));
+    public void createBucket(String bucket) throws IOException {
+        ensureOk(send("PUT", "/" + awsEncode(bucket), Collections.<String, String>emptyMap(), Collections.<String, String>emptyMap(), new byte[0]));
     }
 
-    public void deleteBucket(String bucket) throws IOException, InterruptedException {
-        ensureOk(send("DELETE", "/" + awsEncode(bucket), Map.of(), Map.of(), new byte[0]));
+    public void deleteBucket(String bucket) throws IOException {
+        ensureOk(send("DELETE", "/" + awsEncode(bucket), Collections.<String, String>emptyMap(), Collections.<String, String>emptyMap(), new byte[0]));
     }
 
-    public ObjectInfo put(String bucket, String key, byte[] data, String contentType) throws IOException, InterruptedException {
+    public ObjectInfo put(String bucket, String key, byte[] data, String contentType) throws IOException {
         String ct = (contentType == null || contentType.isEmpty()) ? "application/octet-stream" : contentType;
-        HttpResponse<byte[]> resp = send("PUT", objectPath(bucket, key), Map.of(), Map.of("Content-Type", ct), data);
+        HttpResp resp = send("PUT", objectPath(bucket, key), Collections.<String, String>emptyMap(), Collections.singletonMap("Content-Type", ct), data);
         ensureOk(resp);
-        return new ObjectInfo(key, data.length, stripQuotes(resp.headers().firstValue("etag").orElse("")), ct);
+        return new ObjectInfo(key, data.length, stripQuotes(resp.etag), ct);
     }
 
-    public ObjectInfo putFile(String bucket, String key, Path file, String contentType) throws IOException, InterruptedException {
+    public ObjectInfo putFile(String bucket, String key, Path file, String contentType) throws IOException {
         String ct = (contentType == null || contentType.isEmpty()) ? "application/octet-stream" : contentType;
         long total = Files.size(file);
         if (total < multipartThreshold) {
             return put(bucket, key, Files.readAllBytes(file), ct);
         }
         String uploadId = initMultipart(bucket, key, ct);
-        List<CompletedPart> parts = new ArrayList<>();
+        List<CompletedPart> parts = new ArrayList<CompletedPart>();
         try (InputStream in = Files.newInputStream(file)) {
             byte[] buf = new byte[partSize];
             int partNum = 1;
             while (true) {
                 int n = readFully(in, buf);
                 if (n <= 0) break;
-                byte[] chunk = (n == buf.length) ? buf : java.util.Arrays.copyOf(buf, n);
+                byte[] chunk = (n == buf.length) ? buf : Arrays.copyOf(buf, n);
                 parts.add(uploadPart(bucket, key, uploadId, partNum++, chunk));
             }
             ObjectInfo info = completeMultipart(bucket, key, uploadId, parts);
             return new ObjectInfo(key, total, info.etag, ct);
-        } catch (Exception e) {
+        } catch (IOException e) {
             try { abortMultipart(bucket, key, uploadId); } catch (Exception ignored) {}
-            if (e instanceof IOException) throw (IOException) e;
-            if (e instanceof InterruptedException) throw (InterruptedException) e;
-            throw new IOException("arkos: multipart upload failed", e);
+            throw e;
         }
     }
 
-    public byte[] get(String bucket, String key) throws IOException, InterruptedException {
-        HttpResponse<byte[]> resp = send("GET", objectPath(bucket, key), Map.of(), Map.of(), new byte[0]);
+    public byte[] get(String bucket, String key) throws IOException {
+        HttpResp resp = send("GET", objectPath(bucket, key), Collections.<String, String>emptyMap(), Collections.<String, String>emptyMap(), new byte[0]);
         ensureOk(resp);
-        return resp.body();
+        return resp.body;
     }
 
-    public void delete(String bucket, String key) throws IOException, InterruptedException {
-        ensureOk(send("DELETE", objectPath(bucket, key), Map.of(), Map.of(), new byte[0]));
+    public void delete(String bucket, String key) throws IOException {
+        ensureOk(send("DELETE", objectPath(bucket, key), Collections.<String, String>emptyMap(), Collections.<String, String>emptyMap(), new byte[0]));
     }
 
-    public List<ObjectInfo> list(String bucket, String prefix) throws IOException, InterruptedException {
-        Map<String, String> q = new TreeMap<>();
+    public List<ObjectInfo> list(String bucket, String prefix) throws IOException {
+        Map<String, String> q = new TreeMap<String, String>();
         q.put("list-type", "2");
         if (prefix != null && !prefix.isEmpty()) q.put("prefix", prefix);
-        HttpResponse<byte[]> resp = send("GET", "/" + awsEncode(bucket), q, Map.of(), new byte[0]);
+        HttpResp resp = send("GET", "/" + awsEncode(bucket), q, Collections.<String, String>emptyMap(), new byte[0]);
         ensureOk(resp);
-        String xml = new String(resp.body(), StandardCharsets.UTF_8);
-        List<ObjectInfo> out = new ArrayList<>();
+        String xml = new String(resp.body, StandardCharsets.UTF_8);
+        List<ObjectInfo> out = new ArrayList<ObjectInfo>();
         Matcher m = Pattern.compile("<Contents>([\\s\\S]*?)</Contents>").matcher(xml);
         while (m.find()) {
             String block = m.group(1);
             String k = xmlTag(block, "Key");
-            long size = Long.parseLong(xmlTag(block, "Size").isEmpty() ? "0" : xmlTag(block, "Size"));
-            String etag = stripQuotes(xmlTag(block, "ETag"));
-            out.add(new ObjectInfo(k, size, etag, ""));
+            String sz = xmlTag(block, "Size");
+            long size = sz.isEmpty() ? 0L : Long.parseLong(sz);
+            out.add(new ObjectInfo(k, size, stripQuotes(xmlTag(block, "ETag")), ""));
         }
         return out;
     }
 
-    public String initMultipart(String bucket, String key, String contentType) throws IOException, InterruptedException {
-        HttpResponse<byte[]> resp = send("POST", objectPath(bucket, key), Map.of("uploads", ""), Map.of("Content-Type", contentType), new byte[0]);
+    public String initMultipart(String bucket, String key, String contentType) throws IOException {
+        HttpResp resp = send("POST", objectPath(bucket, key), Collections.singletonMap("uploads", ""), Collections.singletonMap("Content-Type", contentType), new byte[0]);
         ensureOk(resp);
-        String uploadId = xmlTag(new String(resp.body(), StandardCharsets.UTF_8), "UploadId");
+        String uploadId = xmlTag(new String(resp.body, StandardCharsets.UTF_8), "UploadId");
         if (uploadId.isEmpty()) throw new IOException("arkos: empty UploadId");
         return uploadId;
     }
 
-    public CompletedPart uploadPart(String bucket, String key, String uploadId, int partNumber, byte[] data) throws IOException, InterruptedException {
-        Map<String, String> q = new TreeMap<>();
+    public CompletedPart uploadPart(String bucket, String key, String uploadId, int partNumber, byte[] data) throws IOException {
+        Map<String, String> q = new TreeMap<String, String>();
         q.put("partNumber", String.valueOf(partNumber));
         q.put("uploadId", uploadId);
-        HttpResponse<byte[]> resp = send("PUT", objectPath(bucket, key), q, Map.of(), data);
+        HttpResp resp = send("PUT", objectPath(bucket, key), q, Collections.<String, String>emptyMap(), data);
         ensureOk(resp);
-        return new CompletedPart(partNumber, stripQuotes(resp.headers().firstValue("etag").orElse("")));
+        return new CompletedPart(partNumber, stripQuotes(resp.etag));
     }
 
-    public ObjectInfo completeMultipart(String bucket, String key, String uploadId, List<CompletedPart> parts) throws IOException, InterruptedException {
+    public ObjectInfo completeMultipart(String bucket, String key, String uploadId, List<CompletedPart> parts) throws IOException {
         StringBuilder sb = new StringBuilder("<CompleteMultipartUpload>");
         for (CompletedPart p : parts) {
             sb.append("<Part><PartNumber>").append(p.partNumber).append("</PartNumber><ETag>\"")
@@ -181,13 +195,13 @@ public class ArkosClient {
         }
         sb.append("</CompleteMultipartUpload>");
         byte[] body = sb.toString().getBytes(StandardCharsets.UTF_8);
-        HttpResponse<byte[]> resp = send("POST", objectPath(bucket, key), Map.of("uploadId", uploadId), Map.of("Content-Type", "application/xml"), body);
+        HttpResp resp = send("POST", objectPath(bucket, key), Collections.singletonMap("uploadId", uploadId), Collections.singletonMap("Content-Type", "application/xml"), body);
         ensureOk(resp);
-        return new ObjectInfo(key, 0, stripQuotes(xmlTag(new String(resp.body(), StandardCharsets.UTF_8), "ETag")), "");
+        return new ObjectInfo(key, 0, stripQuotes(xmlTag(new String(resp.body, StandardCharsets.UTF_8), "ETag")), "");
     }
 
-    public void abortMultipart(String bucket, String key, String uploadId) throws IOException, InterruptedException {
-        ensureOk(send("DELETE", objectPath(bucket, key), Map.of("uploadId", uploadId), Map.of(), new byte[0]));
+    public void abortMultipart(String bucket, String key, String uploadId) throws IOException {
+        ensureOk(send("DELETE", objectPath(bucket, key), Collections.singletonMap("uploadId", uploadId), Collections.<String, String>emptyMap(), new byte[0]));
     }
 
     public String presignGet(String bucket, String key, long expiresSeconds) {
@@ -206,7 +220,7 @@ public class ArkosClient {
         String scope = dateStamp + "/" + region + "/s3/aws4_request";
         String rawPath = objectPath(bucket, key);
 
-        Map<String, String> q = new TreeMap<>();
+        Map<String, String> q = new TreeMap<String, String>();
         q.put("X-Amz-Algorithm", "AWS4-HMAC-SHA256");
         q.put("X-Amz-Credential", accessKey + "/" + scope);
         q.put("X-Amz-Date", amzDate);
@@ -219,8 +233,7 @@ public class ArkosClient {
         return endpoint.toString() + rawPath + "?" + canonQuery + "&X-Amz-Signature=" + sig;
     }
 
-    private HttpResponse<byte[]> send(String method, String rawPath, Map<String, String> query, Map<String, String> extraHeaders, byte[] body)
-            throws IOException, InterruptedException {
+    private HttpResp send(String method, String rawPath, Map<String, String> query, Map<String, String> extraHeaders, byte[] body) throws IOException {
         String payloadHash = sha256Hex(body);
         ZonedDateTime now = ZonedDateTime.now(ZoneOffset.UTC);
         String amzDate = AMZ_DATE_FMT.format(now);
@@ -233,24 +246,48 @@ public class ArkosClient {
         String sts = String.join("\n", "AWS4-HMAC-SHA256", amzDate, scope, sha256Hex(canonReq.getBytes(StandardCharsets.UTF_8)));
         String sig = toHex(hmacSha256(signingKey(secretKey, dateStamp, region), sts));
 
-        String url = endpoint.toString() + rawPath + (canonQuery.isEmpty() ? "" : "?" + canonQuery);
-        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(url))
-                .header("X-Amz-Date", amzDate)
-                .header("X-Amz-Content-Sha256", payloadHash)
-                .header("Authorization", "AWS4-HMAC-SHA256 Credential=" + accessKey + "/" + scope + ", SignedHeaders=" + signedHeaders + ", Signature=" + sig);
+        URL url = new URL(endpoint.toString() + rawPath + (canonQuery.isEmpty() ? "" : "?" + canonQuery));
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        conn.setConnectTimeout(connectTimeoutMs);
+        conn.setReadTimeout(readTimeoutMs);
+        conn.setRequestMethod(method);
+        conn.setRequestProperty("X-Amz-Date", amzDate);
+        conn.setRequestProperty("X-Amz-Content-Sha256", payloadHash);
+        conn.setRequestProperty("Authorization", "AWS4-HMAC-SHA256 Credential=" + accessKey + "/" + scope + ", SignedHeaders=" + signedHeaders + ", Signature=" + sig);
         for (Map.Entry<String, String> e : extraHeaders.entrySet()) {
-            b.header(e.getKey(), e.getValue());
+            conn.setRequestProperty(e.getKey(), e.getValue());
         }
-        HttpRequest.BodyPublisher pub = (body.length > 0 || "PUT".equals(method) || "POST".equals(method))
-                ? HttpRequest.BodyPublishers.ofByteArray(body)
-                : HttpRequest.BodyPublishers.noBody();
-        b.method(method, pub);
-        return http.send(b.build(), HttpResponse.BodyHandlers.ofByteArray());
+        if ("PUT".equals(method) || "POST".equals(method)) {
+            conn.setDoOutput(true);
+            conn.setFixedLengthStreamingMode(body.length);
+            try (OutputStream out = conn.getOutputStream()) {
+                if (body.length > 0) out.write(body);
+            }
+        }
+        int status = conn.getResponseCode();
+        InputStream in = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
+        byte[] respBody = readAll(in);
+        String etag = conn.getHeaderField("ETag");
+        conn.disconnect();
+        return new HttpResp(status, etag == null ? "" : etag, respBody);
     }
 
-    private static void ensureOk(HttpResponse<byte[]> resp) throws IOException {
-        if (resp.statusCode() >= 200 && resp.statusCode() < 300) return;
-        throw new IOException("arkos: HTTP " + resp.statusCode() + ": " + new String(resp.body(), StandardCharsets.UTF_8).trim());
+    private static void ensureOk(HttpResp resp) throws IOException {
+        if (resp.status >= 200 && resp.status < 300) return;
+        throw new IOException("arkos: HTTP " + resp.status + ": " + new String(resp.body, StandardCharsets.UTF_8).trim());
+    }
+
+    private static byte[] readAll(InputStream in) throws IOException {
+        if (in == null) return new byte[0];
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        try {
+            while ((n = in.read(buf)) >= 0) out.write(buf, 0, n);
+        } finally {
+            in.close();
+        }
+        return out.toByteArray();
     }
 
     private static int readFully(InputStream in, byte[] buf) throws IOException {
@@ -273,7 +310,7 @@ public class ArkosClient {
 
     private static String canonicalQuery(Map<String, String> q) {
         if (q == null || q.isEmpty()) return "";
-        TreeMap<String, String> sorted = new TreeMap<>(q);
+        TreeMap<String, String> sorted = new TreeMap<String, String>(q);
         StringBuilder sb = new StringBuilder();
         for (Map.Entry<String, String> e : sorted.entrySet()) {
             if (sb.length() > 0) sb.append("&");

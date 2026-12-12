@@ -103,18 +103,19 @@ url = client.presign_get("assets", "docs/report.pdf", expires_seconds=3600)
 
 ---
 
-## 5. Java（`sdk/java`，Java 11+）
+## 5. Java（`sdk/java`，Java 8+）
 
-零第三方依赖（仅用 `java.net.http.HttpClient` + `javax.crypto.Mac`）：
+零第三方依赖（仅用 JDK 内置 `HttpURLConnection` + `javax.crypto.Mac`，兼容 Java 8 / 11 / 17 / 21）：
 
 ```java
 import io.arkos.ArkosClient;
-import java.nio.file.Path;
+import java.nio.file.Paths;
 
 ArkosClient client = new ArkosClient("http://127.0.0.1:9000", "ACCESS_KEY", "SECRET_KEY");
-client.putFile("assets", "docs/report.pdf", Path.of("./report.pdf"), "application/pdf");
+client.putFile("assets", "docs/report.pdf", Paths.get("./report.pdf"), "application/pdf");
 byte[] data = client.get("assets", "docs/report.pdf");
-## 6. 代码一步建桶 + 创建访问密钥（AdminClient）
+String url = client.presignGet("assets", "docs/report.pdf", 3600);
+```
 
 数据口（`:9000`）不暴露管理接口；如需在业务初始化脚本或后台服务中**用代码同时创建存储桶并签发专属授权密钥**，使用各语言内置的 `AdminClient` 连接管理口（默认 `http://127.0.0.1:9001`）：
 
