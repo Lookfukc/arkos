@@ -66,9 +66,6 @@ type Admin struct {
 	// EffectiveGrants 只在登录、刷新、个人资料的响应里带出：直接授权加上所属用户组的授权。
 	// 前端靠它决定给密钥选哪些桶、文件页要不要显示写操作；不落库。
 	EffectiveGrants []Grant    `json:"effectiveGrants,omitempty"`
-	NickName        string     `json:"nickName"`
-	RealName        string     `json:"realName"`
-	Avatar          string     `json:"avatar"`
 	Status          int        `json:"status"` // 1 启用，0 停用
 	MustChangePwd   bool       `json:"mustChangePwd"`
 	TokenVersion    int        `json:"-"`
@@ -192,7 +189,6 @@ type Meta interface {
 	GetAdmin(ctx context.Context, id int64) (Admin, error)
 	GetAdminByName(ctx context.Context, name string) (Admin, error)
 	ListAdmins(ctx context.Context) ([]Admin, error)
-	UpdateAdminProfile(ctx context.Context, id int64, nickName, realName, avatar string) error
 	UpdateAdminRoleGrants(ctx context.Context, id int64, role string, grants []Grant) error
 	UpdateAdminStatus(ctx context.Context, id int64, status int) error
 	// UpdateAdminPassword 改密码并让该账号已签发的全部 token 失效。

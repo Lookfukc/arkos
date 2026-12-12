@@ -107,7 +107,6 @@ func (s *Server) Routes(console http.Handler) http.Handler {
 
 	a := j.Group("", s.requireAuth)
 	a.GET("/auth/profile", s.profile)
-	a.PUT("/auth/profile", s.updateProfile)
 	a.PUT("/auth/password", s.changePassword)
 	a.POST("/auth/logout", s.logout)
 	a.POST("/auth/logout-all", s.logoutAll)

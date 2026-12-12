@@ -116,7 +116,7 @@ func (s *Server) Bootstrap(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	a := &store.Admin{UserName: name, PasswordHash: string(hash), NickName: name, Status: 1, MustChangePwd: generated, CreatedAt: s.now()}
+	a := &store.Admin{UserName: name, PasswordHash: string(hash), Status: 1, MustChangePwd: generated, CreatedAt: s.now()}
 	if err := s.e.Meta.InsertAdmin(ctx, a); err != nil {
 		return "", err
 	}
@@ -335,40 +335,6 @@ func (s *Server) fillEffectiveGrants(ctx context.Context, a *store.Admin) {
 		grants = []store.Grant{}
 	}
 	a.EffectiveGrants = grants
-}
-
-func (s *Server) updateProfile(c *gin.Context) {
-	var in struct {
-		NickName string `json:"nickName"`
-		RealName string `json:"realName"`
-		Avatar   string `json:"avatar"`
-	}
-	if !bindJSON(c, &in) {
-		return
-	}
-	in.NickName, in.RealName = strings.TrimSpace(in.NickName), strings.TrimSpace(in.RealName)
-	switch {
-	case in.NickName == "" || len([]rune(in.NickName)) > 32:
-		httpx.Fail(c, httpx.Invalid("昵称 1–32 个字"))
-		return
-	case len([]rune(in.RealName)) > 32:
-		httpx.Fail(c, httpx.Invalid("姓名最多 32 个字"))
-		return
-	case len(in.Avatar) > 256:
-		httpx.Fail(c, httpx.Invalid("头像地址太长"))
-		return
-	}
-	a := currentAdmin(c)
-	if err := s.e.Meta.UpdateAdminProfile(c.Request.Context(), a.ID, in.NickName, in.RealName, in.Avatar); err != nil {
-		s.fail(c, err)
-		return
-	}
-	a, err := s.e.Meta.GetAdmin(c.Request.Context(), a.ID)
-	if err != nil {
-		s.fail(c, err)
-		return
-	}
-	httpx.OK(c, a)
 }
 
 // changePassword 修改自己的密码。改完后这个账号在别处的登录全部作废，当前这一处换一个新会话继续用。

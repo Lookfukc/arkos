@@ -599,7 +599,7 @@ func TestAdminsSessionsKeys(t *testing.T) {
 	e := testEngine(t)
 	ctx := context.Background()
 
-	a := &Admin{UserName: "root", PasswordHash: "h1", NickName: "管理员", Status: 1}
+	a := &Admin{UserName: "root", PasswordHash: "h1", Status: 1}
 	if err := e.Meta.InsertAdmin(ctx, a); err != nil || a.ID == 0 {
 		t.Fatalf("InsertAdmin: %v id=%d", err, a.ID)
 	}
@@ -611,7 +611,7 @@ func TestAdminsSessionsKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := e.Meta.GetAdminByName(ctx, "root")
-	if err != nil || got.NickName != "管理员" || got.TokenVersion != 1 || got.PasswordHash != "h1" {
+	if err != nil || got.UserName != "root" || got.TokenVersion != 1 || got.PasswordHash != "h1" {
 		t.Errorf("GetAdminByName 不对: %+v %v", got, err)
 	}
 	if _, err := e.Meta.GetAdmin(ctx, 99); err != ErrNotFound {
@@ -619,9 +619,6 @@ func TestAdminsSessionsKeys(t *testing.T) {
 	}
 	if n, _ := e.Meta.CountAdmins(ctx); n != 2 {
 		t.Errorf("CountAdmins = %d", n)
-	}
-	if err := e.Meta.UpdateAdminProfile(ctx, a.ID, "新昵称", "张三", "/a.png"); err != nil {
-		t.Fatal(err)
 	}
 	s := Session{ID: "s1", AdminID: a.ID, TokenHash: "t1", IP: "127.0.0.1", UserAgent: "ua", CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
 	s2 := Session{ID: "s2", AdminID: a.ID, TokenHash: "t2", CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
@@ -660,7 +657,7 @@ func TestAdminsSessionsKeys(t *testing.T) {
 		t.Errorf("删除后应报 ErrNotFound: %v", err)
 	}
 	all, err := e.Meta.ListAdmins(ctx)
-	if err != nil || len(all) != 1 || all[0].NickName != "新昵称" {
+	if err != nil || len(all) != 1 || all[0].UserName != "root" {
 		t.Errorf("ListAdmins 不对: %+v %v", all, err)
 	}
 

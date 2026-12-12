@@ -893,8 +893,8 @@ func TestAdminManagement(t *testing.T) {
 
 	// 新建：用户名统一成小写，首个密码由创建者定，首次登录后必须改。
 	var bob store.Admin
-	en.do(http.MethodPost, api, tok, map[string]string{"userName": "Bob", "password": "bob-password", "realName": "Bob"}).want(t, http.StatusOK, &bob)
-	if bob.UserName != "bob" || !bob.MustChangePwd || bob.ID == 1 || bob.PasswordHash != "" || bob.NickName != "bob" {
+	en.do(http.MethodPost, api, tok, map[string]string{"userName": "Bob", "password": "bob-password"}).want(t, http.StatusOK, &bob)
+	if bob.UserName != "bob" || !bob.MustChangePwd || bob.ID == 1 || bob.PasswordHash != "" {
 		t.Fatalf("新建结果不对：%+v", bob)
 	}
 	en.do(http.MethodPost, api, tok, map[string]string{"userName": "BOB", "password": "bob-password"}).want(t, http.StatusConflict, nil)
@@ -939,11 +939,9 @@ func TestAdminManagement(t *testing.T) {
 	en.do(http.MethodGet, api, b.AccessToken, nil).want(t, http.StatusForbidden, nil)
 	en.do(http.MethodPut, api+id(carol.ID), b.AccessToken, map[string]int{"status": 0}).want(t, http.StatusForbidden, nil)
 	en.do(http.MethodDelete, api+id(bob.ID), b.AccessToken, nil).want(t, http.StatusForbidden, nil)
-	// bob 只能通过个人资料接口改自己的昵称。
-	en.do(http.MethodPut, "/api/v1/auth/profile", b.AccessToken, map[string]string{"nickName": "Bobby", "realName": "Bob B"}).want(t, http.StatusOK, nil)
 	profile(b.AccessToken).want(t, http.StatusOK, &bob)
-	if bob.NickName != "Bobby" || bob.RealName != "Bob B" || bob.Status != 1 {
-		t.Fatalf("改资料结果不对：%+v", bob)
+	if bob.UserName != "bob" || bob.Status != 1 {
+		t.Fatalf("个人资料结果不对：%+v", bob)
 	}
 
 	// 重置密码：对方的旧会话全部下线，旧密码作废，新密码首次登录要改。

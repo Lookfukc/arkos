@@ -32,8 +32,6 @@ interface CreateForm {
   userName: string;
   password: string;
   role: Role;
-  nickName: string;
-  realName: string;
   grants: Grant[];
 }
 
@@ -84,8 +82,6 @@ const Users: React.FC = () => {
       const res = await userService.create({
         userName: values.userName.trim().toLowerCase(),
         password: values.password,
-        nickName: values.nickName?.trim() || "",
-        realName: values.realName?.trim() || "",
         role: values.role,
         grants: values.role === "user" ? values.grants ?? [] : [],
       });
@@ -173,8 +169,6 @@ const Users: React.FC = () => {
       ),
     },
     { title: "角色", dataIndex: "role", width: 100, render: (role?: string) => roleTag(role) },
-    { title: "昵称", dataIndex: "nickName", width: 130, ellipsis: true, render: (v: string) => v || "—" },
-    { title: "姓名", dataIndex: "realName", width: 130, ellipsis: true, render: (v: string) => v || "—" },
     {
       title: "用户组",
       dataIndex: "groupNames",
@@ -383,14 +377,6 @@ const Users: React.FC = () => {
               }
             />
           </Form.Item>
-          <Space size={16} style={{ display: "flex" }}>
-            <Form.Item label="昵称" name="nickName" rules={[{ max: 32, message: "昵称最多 32 个字" }]} style={{ flex: 1 }}>
-              <Input />
-            </Form.Item>
-            <Form.Item label="姓名" name="realName" rules={[{ max: 32, message: "姓名最多 32 个字" }]} style={{ flex: 1 }}>
-              <Input />
-            </Form.Item>
-          </Space>
           {createRole === "user" && grantEditor}
         </Form>
       </Modal>

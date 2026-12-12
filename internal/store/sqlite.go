@@ -75,13 +75,12 @@ CREATE TABLE parts (
   last_modified TEXT NOT NULL,
   PRIMARY KEY (upload_id, part_number)
 ) WITHOUT ROWID;
-CREATE TABLE admins (
+CREATE TABLE users (
   id              INTEGER PRIMARY KEY AUTOINCREMENT,
   user_name       TEXT NOT NULL UNIQUE,
   password_hash   TEXT NOT NULL,
-  nick_name       TEXT NOT NULL DEFAULT '',
-  real_name       TEXT NOT NULL DEFAULT '',
-  avatar          TEXT NOT NULL DEFAULT '',
+  role            TEXT NOT NULL DEFAULT 'super_admin',
+  grants          TEXT NOT NULL DEFAULT '[]',
   status          INTEGER NOT NULL DEFAULT 1,
   must_change_pwd INTEGER NOT NULL DEFAULT 0,
   token_version   INTEGER NOT NULL DEFAULT 1,
@@ -137,8 +136,6 @@ CREATE TABLE settings (
 ) WITHOUT ROWID;
 `, `
 ALTER TABLE buckets ADD COLUMN quota_bytes INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE admins ADD COLUMN role TEXT NOT NULL DEFAULT 'super_admin';
-ALTER TABLE admins ADD COLUMN grants TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE access_keys ADD COLUMN owner_id INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE user_groups (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -312,7 +309,7 @@ func scanPart(row interface{ Scan(...any) error }) (Part, error) {
 
 const (
 	keyCols   = `access_key, secret_key, name, grants, enabled, expires_at, owner_id, created_by, created_at, last_used_at`
-	adminCols = `id, user_name, password_hash, role, grants, nick_name, real_name, avatar, status, must_change_pwd, token_version, created_at, last_login_at`
+	adminCols = `id, user_name, password_hash, role, grants, status, must_change_pwd, token_version, created_at, last_login_at`
 )
 
 func scanKey(row interface{ Scan(...any) error }) (AccessKey, error) {
@@ -335,7 +332,7 @@ func scanAdmin(row interface{ Scan(...any) error }) (Admin, error) {
 	var a Admin
 	var grants, created, last string
 	var must int
-	err := row.Scan(&a.ID, &a.UserName, &a.PasswordHash, &a.Role, &grants, &a.NickName, &a.RealName, &a.Avatar, &a.Status, &must, &a.TokenVersion, &created, &last)
+	err := row.Scan(&a.ID, &a.UserName, &a.PasswordHash, &a.Role, &grants, &a.Status, &must, &a.TokenVersion, &created, &last)
 	if err != nil {
 		return a, err
 	}

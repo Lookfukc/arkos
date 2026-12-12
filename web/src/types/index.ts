@@ -28,9 +28,6 @@ export type Role = "super_admin" | "user";
 export interface Admin {
   id: number;
   userName: string;
-  nickName: string;
-  realName: string;
-  avatar: string;
   /** 1 启用，0 停用 */
   status: number;
   /** 为 true 时必须先改密码，其余接口一律不放行 */

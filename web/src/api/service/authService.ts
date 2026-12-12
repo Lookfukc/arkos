@@ -22,9 +22,6 @@ const authService = {
   profile() {
     return http.get<Admin>(`${authApi}/profile`);
   },
-  updateProfile(payload: { nickName: string; realName: string; avatar: string }) {
-    return http.put<Admin>(`${authApi}/profile`, payload);
-  },
   /** 改密码。成功后服务端发还一套新的会话：当前登录继续可用，别处的登录全部作废 */
   changePassword(payload: { oldPassword: string; newPassword: string }) {
     return http.put<AuthResult>(`${authApi}/password`, payload);

@@ -6,8 +6,6 @@ const one = (id: number) => `/users/${id}`;
 export interface UserPayload {
   userName: string;
   password: string;
-  nickName: string;
-  realName: string;
   /** 不传按普通用户创建 */
   role?: Role;
   /** 普通用户的直接授权；超级管理员不需要 */
@@ -15,8 +13,6 @@ export interface UserPayload {
 }
 
 export interface UserUpdate {
-  nickName?: string;
-  realName?: string;
   status?: number;
   role?: Role;
   /** 给了就整体替换这个用户的直接授权 */

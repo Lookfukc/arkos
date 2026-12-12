@@ -6,7 +6,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
@@ -26,18 +25,14 @@ func validUserName(s string) bool { return userNameRe.MatchString(s) }
 type adminIn struct {
 	UserName string    `json:"userName"`
 	Password string    `json:"password"`
-	NickName string    `json:"nickName"`
-	RealName string    `json:"realName"`
 	Role     string    `json:"role"`   // super_admin | user，不填按 user
 	Grants   []grantIn `json:"grants"` // 普通用户的直接授权
 }
 
 type adminUpdateIn struct {
-	NickName *string    `json:"nickName"`
-	RealName *string    `json:"realName"`
-	Status   *int       `json:"status"` // 1 启用，0 停用
-	Role     *string    `json:"role"`
-	Grants   *[]grantIn `json:"grants"`
+	Status *int       `json:"status"` // 1 启用，0 停用
+	Role   *string    `json:"role"`
+	Grants *[]grantIn `json:"grants"`
 }
 
 type passwordIn struct {
@@ -115,13 +110,6 @@ func (s *Server) reconcileOwnedKeys(ctx context.Context, a store.Admin) (int, er
 	return n, nil
 }
 
-func checkNick(nick string) error {
-	if utf8.RuneCountInString(nick) > maxKeyName {
-		return httpx.Invalid("昵称不超过 64 个字符")
-	}
-	return nil
-}
-
 func (s *Server) listAdmins(c *gin.Context) {
 	rows, err := s.e.Meta.ListAdmins(c.Request.Context())
 	if err != nil {
@@ -182,21 +170,14 @@ func (s *Server) createAdmin(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
-	if in.NickName == "" {
-		in.NickName = in.UserName
-	}
-	if err := checkNick(in.NickName); err != nil {
-		s.fail(c, err)
-		return
-	}
 	hash, err := s.hashPassword(in.Password)
 	if err != nil {
 		s.fail(c, err)
 		return
 	}
 	a := &store.Admin{
-		UserName: in.UserName, PasswordHash: hash, Role: role, Grants: grants, NickName: in.NickName,
-		RealName: strings.TrimSpace(in.RealName), Status: 1, MustChangePwd: true, CreatedAt: s.now(),
+		UserName: in.UserName, PasswordHash: hash, Role: role, Grants: grants,
+		Status: 1, MustChangePwd: true, CreatedAt: s.now(),
 	}
 	if err := s.e.Meta.InsertAdmin(c.Request.Context(), a); err != nil {
 		s.fail(c, err)
@@ -232,12 +213,6 @@ func (s *Server) updateAdmin(c *gin.Context) {
 	if in.Status != nil && *in.Status != 0 && *in.Status != 1 {
 		httpx.Fail(c, httpx.Invalid("status 只能是 0 或 1"))
 		return
-	}
-	if in.NickName != nil {
-		if err := checkNick(*in.NickName); err != nil {
-			s.fail(c, err)
-			return
-		}
 	}
 	var role string
 	if in.Role != nil {
@@ -336,19 +311,6 @@ func (s *Server) updateAdmin(c *gin.Context) {
 			notes = append(notes, fmt.Sprintf("停用（同时停用名下 %d 个密钥）", n))
 		} else {
 			notes = append(notes, "启用")
-		}
-	}
-	if in.NickName != nil || in.RealName != nil {
-		nick, real := target.NickName, target.RealName
-		if in.NickName != nil {
-			nick = *in.NickName
-		}
-		if in.RealName != nil {
-			real = strings.TrimSpace(*in.RealName)
-		}
-		if err := s.e.Meta.UpdateAdminProfile(ctx, id, nick, real, target.Avatar); err != nil {
-			s.fail(c, err)
-			return
 		}
 	}
 	a, err := s.e.Meta.GetAdmin(ctx, id)

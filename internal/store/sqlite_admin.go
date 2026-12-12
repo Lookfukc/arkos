@@ -8,11 +8,11 @@ import (
 	"time"
 )
 
-// ---- 管理员 ----
+// ---- 用户 ----
 
 func (m *sqliteMeta) CountAdmins(ctx context.Context) (int64, error) {
 	var n int64
-	err := m.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM admins`).Scan(&n)
+	err := m.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&n)
 	return n, err
 }
 
@@ -27,10 +27,10 @@ func (m *sqliteMeta) InsertAdmin(ctx context.Context, a *Admin) error {
 	if err != nil {
 		return err
 	}
-	res, err := m.db.ExecContext(ctx, `INSERT INTO admins
-		(user_name, password_hash, role, grants, nick_name, real_name, avatar, status, must_change_pwd, token_version, created_at, last_login_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')`,
-		a.UserName, a.PasswordHash, a.Role, grants, a.NickName, a.RealName, a.Avatar, a.Status, boolInt(a.MustChangePwd), 1, fmtTime(a.CreatedAt))
+	res, err := m.db.ExecContext(ctx, `INSERT INTO users
+		(user_name, password_hash, role, grants, status, must_change_pwd, token_version, created_at, last_login_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, '')`,
+		a.UserName, a.PasswordHash, a.Role, grants, a.Status, boolInt(a.MustChangePwd), 1, fmtTime(a.CreatedAt))
 	if isUniqueViolation(err) {
 		return ErrNameTaken
 	}
@@ -42,7 +42,7 @@ func (m *sqliteMeta) InsertAdmin(ctx context.Context, a *Admin) error {
 }
 
 func (m *sqliteMeta) getAdminWhere(ctx context.Context, where string, arg any) (Admin, error) {
-	row := m.db.QueryRowContext(ctx, `SELECT `+adminCols+` FROM admins WHERE `+where, arg)
+	row := m.db.QueryRowContext(ctx, `SELECT `+adminCols+` FROM users WHERE `+where, arg)
 	a, err := scanAdmin(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, ErrNotFound
@@ -59,7 +59,7 @@ func (m *sqliteMeta) GetAdminByName(ctx context.Context, name string) (Admin, er
 }
 
 func (m *sqliteMeta) ListAdmins(ctx context.Context) ([]Admin, error) {
-	rows, err := m.db.QueryContext(ctx, `SELECT `+adminCols+` FROM admins ORDER BY id`)
+	rows, err := m.db.QueryContext(ctx, `SELECT `+adminCols+` FROM users ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -75,11 +75,6 @@ func (m *sqliteMeta) ListAdmins(ctx context.Context) ([]Admin, error) {
 	return asRows(out), rows.Err()
 }
 
-func (m *sqliteMeta) UpdateAdminProfile(ctx context.Context, id int64, nickName, realName, avatar string) error {
-	_, err := m.db.ExecContext(ctx, `UPDATE admins SET nick_name = ?, real_name = ?, avatar = ? WHERE id = ?`, nickName, realName, avatar, id)
-	return err
-}
-
 func (m *sqliteMeta) UpdateAdminRoleGrants(ctx context.Context, id int64, role string, grants []Grant) error {
 	if role == "" {
 		role = RoleUser
@@ -88,7 +83,7 @@ func (m *sqliteMeta) UpdateAdminRoleGrants(ctx context.Context, id int64, role s
 	if err != nil {
 		return err
 	}
-	res, err := m.db.ExecContext(ctx, `UPDATE admins SET role = ?, grants = ? WHERE id = ?`, role, enc, id)
+	res, err := m.db.ExecContext(ctx, `UPDATE users SET role = ?, grants = ? WHERE id = ?`, role, enc, id)
 	if err != nil {
 		return err
 	}
@@ -100,7 +95,7 @@ func (m *sqliteMeta) UpdateAdminRoleGrants(ctx context.Context, id int64, role s
 
 func (m *sqliteMeta) UpdateAdminStatus(ctx context.Context, id int64, status int) error {
 	return m.write(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `UPDATE admins SET status = ? WHERE id = ?`, status, id); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE users SET status = ? WHERE id = ?`, status, id); err != nil {
 			return err
 		}
 		if status == 0 {
@@ -114,7 +109,7 @@ func (m *sqliteMeta) UpdateAdminStatus(ctx context.Context, id int64, status int
 func (m *sqliteMeta) UpdateAdminPassword(ctx context.Context, id int64, hash string, mustChange bool) error {
 	return m.write(ctx, func(tx *sql.Tx) error {
 		// token_version 加一，此前签发的 access/refresh token 全部作废。
-		if _, err := tx.ExecContext(ctx, `UPDATE admins SET password_hash = ?, must_change_pwd = ?, token_version = token_version + 1 WHERE id = ?`,
+		if _, err := tx.ExecContext(ctx, `UPDATE users SET password_hash = ?, must_change_pwd = ?, token_version = token_version + 1 WHERE id = ?`,
 			hash, boolInt(mustChange), id); err != nil {
 			return err
 		}
@@ -124,13 +119,13 @@ func (m *sqliteMeta) UpdateAdminPassword(ctx context.Context, id int64, hash str
 }
 
 func (m *sqliteMeta) SetAdminLastLogin(ctx context.Context, id int64, t time.Time) error {
-	_, err := m.db.ExecContext(ctx, `UPDATE admins SET last_login_at = ? WHERE id = ?`, fmtTime(t), id)
+	_, err := m.db.ExecContext(ctx, `UPDATE users SET last_login_at = ? WHERE id = ?`, fmtTime(t), id)
 	return err
 }
 
 func (m *sqliteMeta) DeleteAdmin(ctx context.Context, id int64) error {
 	return m.write(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM admins WHERE id = ?`, id); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, id); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM user_group_members WHERE user_id = ?`, id); err != nil {
