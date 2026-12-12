@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
@@ -29,7 +30,28 @@ var (
 	ErrBadDigest             = s3Error(http.StatusBadRequest, "BadDigest", "The Content-MD5 you specified did not match what we received.")
 	ErrIncompleteBody        = s3Error(http.StatusBadRequest, "IncompleteBody", "You did not provide the number of bytes specified by the Content-Length HTTP header")
 	ErrContentSHA256Mismatch = s3Error(http.StatusBadRequest, "XAmzContentSHA256Mismatch", "The provided 'x-amz-content-sha256' header does not match what was computed.")
+	ErrQuotaExceeded         = s3Error(http.StatusForbidden, "QuotaExceeded", "Bucket storage quota exceeded")
 )
+
+// QuotaError 是带数字的配额错误：已用多少、配额多少、这次要多占多少。
+// 状态码和错误码与 ErrQuotaExceeded 相同，errors.Is(err, ErrQuotaExceeded) 一样认得它。
+type QuotaError struct {
+	S3Error
+	Used, Quota, Growth int64
+}
+
+func (e *QuotaError) Is(target error) bool { return target == ErrQuotaExceeded }
+
+// Unwrap 让只认 S3Error 的调用方（S3 接口）照样取到状态码和错误码。
+func (e *QuotaError) Unwrap() error { return &e.S3Error }
+
+func newQuotaError(used, quota, growth int64) error {
+	msg := fmt.Sprintf("Bucket storage quota exceeded: used %d of %d bytes, this write adds %d bytes", used, quota, growth)
+	return &QuotaError{
+		S3Error: S3Error{Status: ErrQuotaExceeded.Status, Code: ErrQuotaExceeded.Code, Message: msg},
+		Used:    used, Quota: quota, Growth: growth,
+	}
+}
 
 var (
 	bucketNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)

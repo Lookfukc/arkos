@@ -46,8 +46,8 @@ func (m *sqliteMeta) InsertBucket(ctx context.Context, b Bucket) error {
 		if n > 0 {
 			return ErrBucketAlreadyOwned
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO buckets (name, public_read, created_at, updated_at) VALUES (?, ?, ?, ?)`,
-			b.Name, boolInt(b.PublicRead), created, created)
+		_, err = tx.ExecContext(ctx, `INSERT INTO buckets (name, public_read, quota_bytes, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
+			b.Name, boolInt(b.PublicRead), b.QuotaBytes, created, created)
 		return err
 	})
 }
@@ -67,7 +67,7 @@ func (m *sqliteMeta) GetBucket(ctx context.Context, name string) (Bucket, error)
 	var b Bucket
 	var pub int
 	var at string
-	err := m.db.QueryRowContext(ctx, `SELECT name, public_read, created_at FROM buckets WHERE name = ?`, name).Scan(&b.Name, &pub, &at)
+	err := m.db.QueryRowContext(ctx, `SELECT name, public_read, quota_bytes, created_at FROM buckets WHERE name = ?`, name).Scan(&b.Name, &pub, &b.QuotaBytes, &at)
 	if errors.Is(err, sql.ErrNoRows) {
 		return b, ErrNoSuchBucket
 	}
@@ -80,7 +80,7 @@ func (m *sqliteMeta) GetBucket(ctx context.Context, name string) (Bucket, error)
 }
 
 func (m *sqliteMeta) ListBuckets(ctx context.Context) ([]Bucket, error) {
-	rows, err := m.db.QueryContext(ctx, `SELECT name, public_read, created_at FROM buckets ORDER BY name`)
+	rows, err := m.db.QueryContext(ctx, `SELECT name, public_read, quota_bytes, created_at FROM buckets ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -90,7 +90,7 @@ func (m *sqliteMeta) ListBuckets(ctx context.Context) ([]Bucket, error) {
 		var b Bucket
 		var pub int
 		var at string
-		if err := rows.Scan(&b.Name, &pub, &at); err != nil {
+		if err := rows.Scan(&b.Name, &pub, &b.QuotaBytes, &at); err != nil {
 			return nil, err
 		}
 		b.PublicRead = pub != 0
@@ -103,6 +103,18 @@ func (m *sqliteMeta) ListBuckets(ctx context.Context) ([]Bucket, error) {
 func (m *sqliteMeta) SetBucketPublic(ctx context.Context, name string, public bool) error {
 	res, err := m.db.ExecContext(ctx, `UPDATE buckets SET public_read = ?, updated_at = ? WHERE name = ?`,
 		boolInt(public), fmtTime(time.Now()), name)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNoSuchBucket
+	}
+	return nil
+}
+
+func (m *sqliteMeta) SetBucketQuota(ctx context.Context, name string, quotaBytes int64) error {
+	res, err := m.db.ExecContext(ctx, `UPDATE buckets SET quota_bytes = ?, updated_at = ? WHERE name = ?`,
+		quotaBytes, fmtTime(time.Now()), name)
 	if err != nil {
 		return err
 	}
@@ -132,14 +144,37 @@ ON CONFLICT(bucket, key) DO UPDATE SET
   id = excluded.id, size = excluded.size, etag = excluded.etag, content_type = excluded.content_type,
   meta = excluded.meta, last_modified = excluded.last_modified`
 
-// prevObjectID 取出同名旧对象的内容文件 id，没有则返回空串。
-func prevObjectID(ctx context.Context, tx *sql.Tx, bucket, key string) (string, error) {
+// prevObjectInfo 取出同名旧对象的内容文件 id 与大小，没有则返回空串与 0。
+func prevObjectInfo(ctx context.Context, tx *sql.Tx, bucket, key string) (string, int64, error) {
 	var prev string
-	err := tx.QueryRowContext(ctx, `SELECT id FROM objects WHERE bucket = ? AND key = ?`, bucket, key).Scan(&prev)
+	var sz int64
+	err := tx.QueryRowContext(ctx, `SELECT id, size FROM objects WHERE bucket = ? AND key = ?`, bucket, key).Scan(&prev, &sz)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+		return "", 0, nil
 	}
-	return prev, err
+	return prev, sz, err
+}
+
+// checkBucketQuota 在写入事务内检查桶容量配额（quota_bytes > 0 时生效）。
+func checkBucketQuota(ctx context.Context, tx *sql.Tx, bucket string, oldSize, newSize int64) error {
+	var quota int64
+	if err := tx.QueryRowContext(ctx, `SELECT quota_bytes FROM buckets WHERE name = ?`, bucket).Scan(&quota); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNoSuchBucket
+		}
+		return err
+	}
+	if quota <= 0 {
+		return nil
+	}
+	var used int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(size), 0) FROM objects WHERE bucket = ?`, bucket).Scan(&used); err != nil {
+		return err
+	}
+	if used-oldSize+newSize > quota {
+		return newQuotaError(used, quota, newSize-oldSize)
+	}
+	return nil
 }
 
 // PutObject 登记或覆盖对象元数据，返回被覆盖掉的旧内容文件 id（没有则为空）。
@@ -150,8 +185,12 @@ func (m *sqliteMeta) PutObject(ctx context.Context, o Object) (string, error) {
 	}
 	var prev string
 	err = m.write(ctx, func(tx *sql.Tx) error {
+		var oldSize int64
 		var err error
-		if prev, err = prevObjectID(ctx, tx, o.Bucket, o.Key); err != nil {
+		if prev, oldSize, err = prevObjectInfo(ctx, tx, o.Bucket, o.Key); err != nil {
+			return err
+		}
+		if err := checkBucketQuota(ctx, tx, o.Bucket, oldSize, o.Size); err != nil {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, upsertObjectSQL, o.Bucket, o.Key, o.ID, o.Size, o.ETag, o.ContentType, meta, fmtTime(o.LastModified))
@@ -174,7 +213,7 @@ func (m *sqliteMeta) DeleteObject(ctx context.Context, bucket, key string) (stri
 	var ok bool
 	err := m.write(ctx, func(tx *sql.Tx) error {
 		var err error
-		if id, err = prevObjectID(ctx, tx, bucket, key); err != nil || id == "" {
+		if id, _, err = prevObjectInfo(ctx, tx, bucket, key); err != nil || id == "" {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM objects WHERE bucket = ? AND key = ?`, bucket, key); err != nil {
@@ -337,8 +376,12 @@ func (m *sqliteMeta) CommitUpload(ctx context.Context, uploadID string, o Object
 	}
 	var prev string
 	err = m.write(ctx, func(tx *sql.Tx) error {
+		var oldSize int64
 		var err error
-		if prev, err = prevObjectID(ctx, tx, o.Bucket, o.Key); err != nil {
+		if prev, oldSize, err = prevObjectInfo(ctx, tx, o.Bucket, o.Key); err != nil {
+			return err
+		}
+		if err := checkBucketQuota(ctx, tx, o.Bucket, oldSize, o.Size); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, upsertObjectSQL, o.Bucket, o.Key, o.ID, o.Size, o.ETag, o.ContentType, meta, fmtTime(o.LastModified)); err != nil {

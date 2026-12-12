@@ -1,24 +1,16 @@
-import { Button, Card, Descriptions, Form, Input, Modal, message } from "antd";
-import { KeyOutlined, LogoutOutlined, SaveOutlined } from "@ant-design/icons";
-import { useCallback, useEffect, useState } from "react";
+import { Button, Card, Descriptions, Modal, Tag } from "antd";
+import { KeyOutlined, LogoutOutlined } from "@ant-design/icons";
+import { useCallback, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import authService from "@/api/service/authService";
 import { useAuthStore } from "@/stores";
 import type { Admin } from "@/types";
+import { isSuperAdmin } from "@/utils/perm";
 import { formatTime } from "@/utils/time";
 import "../console.scss";
 
-interface ProfileForm {
-  nickName: string;
-  realName: string;
-  avatar: string;
-}
-
 const Account: React.FC = () => {
   const navigate = useNavigate();
-  const [messageApi, contextHolder] = message.useMessage();
-  const [form] = Form.useForm<ProfileForm>();
-  const [saving, setSaving] = useState(false);
   const user = useAuthStore((s) => s.user);
   const setUser = useAuthStore((s) => s.setUser);
   const setLogout = useAuthStore((s) => s.setLogout);
@@ -27,32 +19,12 @@ const Account: React.FC = () => {
     const res = await authService.profile();
     if (res?.code === 200 && res.data) {
       setUser(res.data);
-      form.setFieldsValue({
-        nickName: res.data.nickName ?? "",
-        realName: res.data.realName ?? "",
-        avatar: res.data.avatar ?? "",
-      });
     }
-  }, [form, setUser]);
+  }, [setUser]);
 
   useEffect(() => {
     void load();
   }, [load]);
-
-  const onSave = async (values: ProfileForm) => {
-    setSaving(true);
-    try {
-      const res = await authService.updateProfile(values);
-      if (res?.code === 200 && res.data) {
-        setUser(res.data);
-        messageApi.success("资料已保存");
-      } else if (res) {
-        messageApi.error(res.msg || "保存失败");
-      }
-    } finally {
-      setSaving(false);
-    }
-  };
 
   const onLogoutAll = () => {
     Modal.confirm({
@@ -77,49 +49,31 @@ const Account: React.FC = () => {
     avatar: "",
     status: 1,
     mustChangePwd: false,
+    grants: [],
     createTime: "",
     lastLoginTime: null,
   };
 
   return (
     <div>
-      {contextHolder}
       <div className="page-head">
         <h2>个人中心</h2>
       </div>
-      <Card title="基本资料" className="account-card">
+      <Card title="账号信息" className="account-card">
         <Descriptions column={1} size="small">
           <Descriptions.Item label="登录名">
             <span className="mono">{shown.userName || "-"}</span>
+          </Descriptions.Item>
+          <Descriptions.Item label="角色">
+            {isSuperAdmin(shown) ? <Tag color="gold">超级管理员</Tag> : <Tag>普通用户</Tag>}
+          </Descriptions.Item>
+          <Descriptions.Item label="创建时间">
+            {shown.createTime ? formatTime(shown.createTime) : "—"}
           </Descriptions.Item>
           <Descriptions.Item label="上次登录">
             {shown.lastLoginTime ? formatTime(shown.lastLoginTime) : "—"}
           </Descriptions.Item>
         </Descriptions>
-        <Form
-          form={form}
-          layout="vertical"
-          requiredMark={false}
-          onFinish={onSave}
-          className="account-form"
-        >
-          <Form.Item label="昵称" name="nickName" rules={[{ max: 32, message: "昵称最多 32 个字" }]}>
-            <Input placeholder="显示在右上角的名字" />
-          </Form.Item>
-          <Form.Item label="姓名" name="realName" rules={[{ max: 32, message: "姓名最多 32 个字" }]}>
-            <Input placeholder="真实姓名" />
-          </Form.Item>
-          <Form.Item
-            label="头像地址"
-            name="avatar"
-            rules={[{ max: 255, message: "地址太长了" }, { type: "url", message: "请输入完整的 http(s) 地址" }]}
-          >
-            <Input placeholder="https://…（留空则显示名字首字）" />
-          </Form.Item>
-          <Button type="primary" htmlType="submit" icon={<SaveOutlined />} loading={saving}>
-            保存
-          </Button>
-        </Form>
       </Card>
       <Card title="安全" className="account-card">
         <div className="account-action">

@@ -107,11 +107,44 @@ func (s *Server) listKeys(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
-	// 私钥只在创建时回显一次，列表里一律不给。
+	a := currentAdmin(c)
+	// 私钥只在创建时回显一次，列表里一律不给；普通用户只看得到自己名下的密钥。
+	own := make([]store.AccessKey, 0, len(keys))
 	for i := range keys {
 		keys[i].SecretKey = ""
+		if a.IsSuperAdmin() || keys[i].OwnerID == a.ID {
+			own = append(own, keys[i])
+		}
 	}
-	httpx.OK(c, nonNil(keys))
+	httpx.OK(c, nonNil(own))
+}
+
+// cleanGrants 把已是存储层形状的授权列表校验并整理一遍。
+func cleanGrants(in []store.Grant) ([]store.Grant, error) {
+	raw := make([]grantIn, 0, len(in))
+	for _, g := range in {
+		raw = append(raw, grantIn{Bucket: g.Bucket, Prefix: g.Prefix, Perm: g.Perm})
+	}
+	return normalizeGrants(raw)
+}
+
+// normalizeOptionalGrants 校验可以为空的授权列表（用户、用户组可以先不给任何授权）。
+func normalizeOptionalGrants(in []grantIn) ([]store.Grant, error) {
+	if len(in) == 0 {
+		return []store.Grant{}, nil
+	}
+	return normalizeGrants(in)
+}
+
+// normalizeMemberGrants 校验普通用户和用户组的授权：最多到读写。
+// 管理权限只属于超级管理员——给普通用户留一条管理授权，它就能据此签出一把管理全部存储桶的密钥。
+func normalizeMemberGrants(in []grantIn) ([]store.Grant, error) {
+	for _, g := range in {
+		if strings.EqualFold(strings.TrimSpace(g.Perm), permAdmin) {
+			return nil, httpx.Invalid("普通用户和用户组的授权最多到读写；管理权限只属于超级管理员")
+		}
+	}
+	return normalizeOptionalGrants(in)
 }
 
 // createKey 创建一对访问密钥。私钥只在这次响应里出现一次，库里不存明文以外的副本、之后也查不回来。
@@ -130,6 +163,19 @@ func (s *Server) createKey(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
+	a := currentAdmin(c)
+	if !a.IsSuperAdmin() {
+		// 普通用户签发的密钥不能超出自己的有效权限（最小权限继承）。
+		eff, err := s.effectiveGrants(c.Request.Context(), a)
+		if err != nil {
+			s.fail(c, err)
+			return
+		}
+		if !grantsSubsetOf(grants, eff) {
+			httpx.Fail(c, httpx.Forbidden("密钥的授权超出了你自己的权限范围"))
+			return
+		}
+	}
 	exp, err := s.checkExpiry(in.ExpiresAt)
 	if err != nil {
 		s.fail(c, err)
@@ -138,7 +184,7 @@ func (s *Server) createKey(c *gin.Context) {
 	k := store.AccessKey{
 		AccessKey: randomString(20, keyAlphabet), SecretKey: randomString(40, secretAlphabet),
 		Name: name, Grants: grants, Enabled: true, ExpiresAt: exp,
-		CreatedBy: currentAdmin(c).UserName, CreatedAt: s.now(),
+		OwnerID: a.ID, CreatedBy: a.UserName, CreatedAt: s.now(),
 	}
 	if err := s.e.Meta.InsertKey(c.Request.Context(), &k); err != nil {
 		s.fail(c, err)
@@ -159,6 +205,11 @@ func (s *Server) updateKey(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
+	a := currentAdmin(c)
+	if !a.IsSuperAdmin() && k.OwnerID != a.ID {
+		httpx.Fail(c, httpx.Forbidden("只能修改自己名下的密钥"))
+		return
+	}
 	if name := strings.TrimSpace(in.Name); name != "" {
 		if utf8.RuneCountInString(name) > maxKeyName {
 			httpx.Fail(c, httpx.Invalid("名称不超过 64 个字符"))
@@ -171,6 +222,17 @@ func (s *Server) updateKey(c *gin.Context) {
 		if err != nil {
 			s.fail(c, err)
 			return
+		}
+		if !a.IsSuperAdmin() {
+			eff, err := s.effectiveGrants(ctx, a)
+			if err != nil {
+				s.fail(c, err)
+				return
+			}
+			if !grantsSubsetOf(grants, eff) {
+				httpx.Fail(c, httpx.Forbidden("密钥的授权超出了你自己的权限范围"))
+				return
+			}
 		}
 		k.Grants = grants
 	}
@@ -198,8 +260,18 @@ func (s *Server) updateKey(c *gin.Context) {
 }
 
 func (s *Server) deleteKey(c *gin.Context) {
+	ctx := c.Request.Context()
 	ak := c.Param("accessKey")
-	if err := s.e.Meta.DeleteKey(c.Request.Context(), ak); err != nil {
+	k, err := s.e.Meta.GetKey(ctx, ak)
+	if err != nil {
+		s.fail(c, err)
+		return
+	}
+	if a := currentAdmin(c); !a.IsSuperAdmin() && k.OwnerID != a.ID {
+		httpx.Fail(c, httpx.Forbidden("只能删除自己名下的密钥"))
+		return
+	}
+	if err := s.e.Meta.DeleteKey(ctx, ak); err != nil {
 		s.fail(c, err)
 		return
 	}

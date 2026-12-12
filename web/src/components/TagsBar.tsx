@@ -1,6 +1,7 @@
 import React, { useEffect } from "react";
 import { Tabs, Menu, Badge, Button } from "antd";
 import { createPortal } from "react-dom";
+import { useTheme } from "@/hooks/useTheme";
 
 interface TabBarProps {
   tabs: { key: string; label: React.ReactNode; closable?: boolean }[];
@@ -26,6 +27,8 @@ const TabBar: React.FC<TabBarProps> = ({
   menuPosition,
   onMenuClick,
 }) => {
+  const { theme } = useTheme();
+  const isDark = theme === "dark";
   // 使用 useEffect 来监听 contextmenu 事件
   useEffect(() => {
     const handleContextMenu = (e: MouseEvent) => {
@@ -80,10 +83,10 @@ const TabBar: React.FC<TabBarProps> = ({
               top: menuPosition.y,
               left: menuPosition.x,
               zIndex: 1100,
-              background: "rgba(10, 21, 38, 0.95)",
-              border: "1px solid rgba(30, 154, 245, 0.3)",
+              background: isDark ? "rgba(10, 21, 38, 0.95)" : "#ffffff",
+              border: isDark ? "1px solid rgba(30, 154, 245, 0.3)" : "1px solid rgba(0, 0, 0, 0.08)",
               borderRadius: 8,
-              boxShadow: "0 8px 24px rgba(2, 8, 20, 0.6)",
+              boxShadow: isDark ? "0 8px 24px rgba(2, 8, 20, 0.6)" : "0 6px 16px rgba(0, 0, 0, 0.12)",
               backdropFilter: "blur(12px)",
               overflow: "hidden",
               padding: 4,
@@ -91,8 +94,8 @@ const TabBar: React.FC<TabBarProps> = ({
             onClick={(e) => e.stopPropagation()}
           >
             <Menu
-              theme="dark"
-              style={{ background: "transparent" }}
+              theme={isDark ? "dark" : "light"}
+              style={{ background: "transparent", borderInlineEnd: "none" }}
               items={[
                 { key: "refresh", label: "刷新" },
                 { key: "closeCurrent", label: "关闭当前" },

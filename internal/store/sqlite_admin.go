@@ -20,10 +20,17 @@ func (m *sqliteMeta) InsertAdmin(ctx context.Context, a *Admin) error {
 	if a.CreatedAt.IsZero() {
 		a.CreatedAt = time.Now()
 	}
+	if a.Role == "" {
+		a.Role = RoleSuperAdmin
+	}
+	grants, err := encodeGrants(a.Grants)
+	if err != nil {
+		return err
+	}
 	res, err := m.db.ExecContext(ctx, `INSERT INTO admins
-		(user_name, password_hash, nick_name, real_name, avatar, status, must_change_pwd, token_version, created_at, last_login_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '')`,
-		a.UserName, a.PasswordHash, a.NickName, a.RealName, a.Avatar, a.Status, boolInt(a.MustChangePwd), 1, fmtTime(a.CreatedAt))
+		(user_name, password_hash, role, grants, nick_name, real_name, avatar, status, must_change_pwd, token_version, created_at, last_login_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')`,
+		a.UserName, a.PasswordHash, a.Role, grants, a.NickName, a.RealName, a.Avatar, a.Status, boolInt(a.MustChangePwd), 1, fmtTime(a.CreatedAt))
 	if isUniqueViolation(err) {
 		return ErrNameTaken
 	}
@@ -73,6 +80,24 @@ func (m *sqliteMeta) UpdateAdminProfile(ctx context.Context, id int64, nickName,
 	return err
 }
 
+func (m *sqliteMeta) UpdateAdminRoleGrants(ctx context.Context, id int64, role string, grants []Grant) error {
+	if role == "" {
+		role = RoleUser
+	}
+	enc, err := encodeGrants(grants)
+	if err != nil {
+		return err
+	}
+	res, err := m.db.ExecContext(ctx, `UPDATE admins SET role = ?, grants = ? WHERE id = ?`, role, enc, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (m *sqliteMeta) UpdateAdminStatus(ctx context.Context, id int64, status int) error {
 	return m.write(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE admins SET status = ? WHERE id = ?`, status, id); err != nil {
@@ -106,6 +131,13 @@ func (m *sqliteMeta) SetAdminLastLogin(ctx context.Context, id int64, t time.Tim
 func (m *sqliteMeta) DeleteAdmin(ctx context.Context, id int64) error {
 	return m.write(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM admins WHERE id = ?`, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM user_group_members WHERE user_id = ?`, id); err != nil {
+			return err
+		}
+		// 用户名下的访问密钥一并删除，不留还能用的孤儿密钥。
+		if _, err := tx.ExecContext(ctx, `DELETE FROM access_keys WHERE owner_id = ?`, id); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE admin_id = ?`, id)
@@ -168,9 +200,9 @@ func (m *sqliteMeta) InsertKey(ctx context.Context, k *AccessKey) error {
 	if k.CreatedAt.IsZero() {
 		k.CreatedAt = time.Now()
 	}
-	_, err = m.db.ExecContext(ctx, `INSERT INTO access_keys (access_key, secret_key, name, grants, enabled, expires_at, created_by, created_at, last_used_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, '')`,
-		k.AccessKey, k.SecretKey, k.Name, grants, boolInt(k.Enabled), fmtOpt(k.ExpiresAt), k.CreatedBy, fmtTime(k.CreatedAt))
+	_, err = m.db.ExecContext(ctx, `INSERT INTO access_keys (access_key, secret_key, name, grants, enabled, expires_at, owner_id, created_by, created_at, last_used_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '')`,
+		k.AccessKey, k.SecretKey, k.Name, grants, boolInt(k.Enabled), fmtOpt(k.ExpiresAt), k.OwnerID, k.CreatedBy, fmtTime(k.CreatedAt))
 	return err
 }
 
@@ -227,6 +259,18 @@ func (m *sqliteMeta) DeleteKey(ctx context.Context, accessKey string) error {
 	return nil
 }
 
+func (m *sqliteMeta) DisableKeysByOwner(ctx context.Context, ownerID int64) (int64, error) {
+	if ownerID <= 0 {
+		return 0, nil
+	}
+	res, err := m.db.ExecContext(ctx, `UPDATE access_keys SET enabled = 0 WHERE owner_id = ? AND enabled = 1`, ownerID)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 func (m *sqliteMeta) TouchKey(ctx context.Context, accessKey string, t time.Time) error {
 	_, err := m.db.ExecContext(ctx, `UPDATE access_keys SET last_used_at = ? WHERE access_key = ?`, fmtTime(t), accessKey)
 	return err
@@ -278,11 +322,19 @@ func (m *sqliteMeta) InsertOpLog(ctx context.Context, l OpLog) error {
 }
 
 func (m *sqliteMeta) ListOpLogs(ctx context.Context, page, pageSize int) (Page[OpLog], error) {
+	return m.ListOpLogsByAdmin(ctx, 0, page, pageSize)
+}
+
+func (m *sqliteMeta) ListOpLogsByAdmin(ctx context.Context, adminID int64, page, pageSize int) (Page[OpLog], error) {
+	where, args := ``, []any{}
+	if adminID > 0 {
+		where, args = ` WHERE admin_id = ?`, []any{adminID}
+	}
 	var p Page[OpLog]
-	if err := m.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM op_logs`).Scan(&p.Total); err != nil {
+	if err := m.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM op_logs`+where, args...).Scan(&p.Total); err != nil {
 		return p, err
 	}
-	rows, err := m.db.QueryContext(ctx, fmt.Sprintf(`SELECT id, admin_id, user_name, action, target, detail, ip, created_at FROM op_logs ORDER BY created_at DESC, id DESC LIMIT %d OFFSET %d`, pageSize, (page-1)*pageSize))
+	rows, err := m.db.QueryContext(ctx, fmt.Sprintf(`SELECT id, admin_id, user_name, action, target, detail, ip, created_at FROM op_logs%s ORDER BY created_at DESC, id DESC LIMIT %d OFFSET %d`, where, pageSize, (page-1)*pageSize), args...)
 	if err != nil {
 		return p, err
 	}
@@ -296,6 +348,169 @@ func (m *sqliteMeta) ListOpLogs(ctx context.Context, page, pageSize int) (Page[O
 	}
 	p.Pages = (p.Total + int64(pageSize) - 1) / int64(pageSize)
 	return p, rows.Err()
+}
+
+// ---- 用户组 ----
+
+func (m *sqliteMeta) loadGroupMembers(ctx context.Context, groupID int64) ([]int64, error) {
+	rows, err := m.db.QueryContext(ctx, `SELECT user_id FROM user_group_members WHERE group_id = ? ORDER BY user_id`, groupID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var uid int64
+		if err := rows.Scan(&uid); err != nil {
+			return nil, err
+		}
+		ids = append(ids, uid)
+	}
+	return asRows(ids), rows.Err()
+}
+
+func (m *sqliteMeta) InsertGroup(ctx context.Context, g *UserGroup) error {
+	if g.CreatedAt.IsZero() {
+		g.CreatedAt = time.Now()
+	}
+	enc, err := encodeGrants(g.Grants)
+	if err != nil {
+		return err
+	}
+	return m.write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `INSERT INTO user_groups (name, description, grants, created_at) VALUES (?, ?, ?, ?)`,
+			g.Name, g.Description, enc, fmtTime(g.CreatedAt))
+		if isUniqueViolation(err) {
+			return ErrNameTaken
+		}
+		if err != nil {
+			return err
+		}
+		g.ID, _ = res.LastInsertId()
+		for _, uid := range g.MemberIDs {
+			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO user_group_members (group_id, user_id) VALUES (?, ?)`, g.ID, uid); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (m *sqliteMeta) GetGroup(ctx context.Context, id int64) (UserGroup, error) {
+	var g UserGroup
+	var grants, at string
+	err := m.db.QueryRowContext(ctx, `SELECT id, name, description, grants, created_at FROM user_groups WHERE id = ?`, id).
+		Scan(&g.ID, &g.Name, &g.Description, &grants, &at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return g, ErrNotFound
+	}
+	if err != nil {
+		return g, err
+	}
+	g.Grants = decodeGrants(grants)
+	g.CreatedAt = parseTime(at)
+	g.MemberIDs, err = m.loadGroupMembers(ctx, g.ID)
+	return g, err
+}
+
+func (m *sqliteMeta) ListGroups(ctx context.Context) ([]UserGroup, error) {
+	rows, err := m.db.QueryContext(ctx, `SELECT id, name, description, grants, created_at FROM user_groups ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []UserGroup
+	for rows.Next() {
+		var g UserGroup
+		var grants, at string
+		if err := rows.Scan(&g.ID, &g.Name, &g.Description, &grants, &at); err != nil {
+			return nil, err
+		}
+		g.Grants = decodeGrants(grants)
+		g.CreatedAt = parseTime(at)
+		out = append(out, g)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		if out[i].MemberIDs, err = m.loadGroupMembers(ctx, out[i].ID); err != nil {
+			return nil, err
+		}
+	}
+	return asRows(out), nil
+}
+
+// UpdateGroup 改用户组的名称、说明和授权；g.MemberIDs 不为 nil 时连成员一起整体替换。
+// 两样写在同一个事务里，不会出现授权改了、成员没改的半截状态。
+func (m *sqliteMeta) UpdateGroup(ctx context.Context, g *UserGroup) error {
+	enc, err := encodeGrants(g.Grants)
+	if err != nil {
+		return err
+	}
+	return m.write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE user_groups SET name = ?, description = ?, grants = ? WHERE id = ?`,
+			g.Name, g.Description, enc, g.ID)
+		if isUniqueViolation(err) {
+			return ErrNameTaken
+		}
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		if g.MemberIDs == nil {
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM user_group_members WHERE group_id = ?`, g.ID); err != nil {
+			return err
+		}
+		for _, uid := range g.MemberIDs {
+			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO user_group_members (group_id, user_id) VALUES (?, ?)`, g.ID, uid); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (m *sqliteMeta) DeleteGroup(ctx context.Context, id int64) error {
+	return m.write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM user_group_members WHERE group_id = ?`, id); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM user_groups WHERE id = ?`, id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+}
+
+func (m *sqliteMeta) ListUserGroups(ctx context.Context, userID int64) ([]UserGroup, error) {
+	rows, err := m.db.QueryContext(ctx, `SELECT g.id, g.name, g.description, g.grants, g.created_at
+		FROM user_groups g JOIN user_group_members m ON g.id = m.group_id
+		WHERE m.user_id = ? ORDER BY g.id`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []UserGroup
+	for rows.Next() {
+		var g UserGroup
+		var grants, at string
+		if err := rows.Scan(&g.ID, &g.Name, &g.Description, &grants, &at); err != nil {
+			return nil, err
+		}
+		g.Grants = decodeGrants(grants)
+		g.CreatedAt = parseTime(at)
+		out = append(out, g)
+	}
+	return asRows(out), rows.Err()
 }
 
 func (m *sqliteMeta) PruneLogs(ctx context.Context, before time.Time) (int64, error) {

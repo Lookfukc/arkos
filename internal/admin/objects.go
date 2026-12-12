@@ -72,11 +72,19 @@ func (s *Server) listObjects(c *gin.Context) {
 		}
 		limit = n
 	}
+	if !s.checkBucketAccess(c, bucketName(c), "", "readonly") {
+		return
+	}
 	res, err := s.e.ListObjects(c.Request.Context(), bucketName(c), prefix, delimiter, "", token, limit)
 	if err != nil {
 		s.fail(c, err)
 		return
 	}
+	filtered, ok := s.filterList(c, bucketName(c), res)
+	if !ok {
+		return
+	}
+	res = filtered
 	httpx.OK(c, objectPageVO{
 		Objects: nonNil(res.Objects), Prefixes: nonNil(res.Prefixes),
 		Truncated: res.Truncated, NextToken: res.NextToken,
@@ -92,6 +100,9 @@ func (s *Server) deleteObject(c *gin.Context) {
 	}
 	var n int
 	var err error
+	if !s.checkBucketAccess(c, name, key, permReadWrite) {
+		return
+	}
 	if strings.HasSuffix(key, "/") {
 		// 以 / 结尾的是「目录」：连里面的东西一起删。
 		n, err = s.e.DeletePrefix(ctx, name, key)
@@ -142,6 +153,11 @@ func (s *Server) deleteObjects(c *gin.Context) {
 	}
 	ctx := c.Request.Context()
 	name := bucketName(c)
+	for _, k := range in.Keys {
+		if !s.checkBucketAccess(c, name, k, permReadWrite) {
+			return
+		}
+	}
 	deleted := 0
 	if len(objects) > 0 {
 		n, err := s.e.DeleteObjects(ctx, name, objects)
@@ -189,6 +205,9 @@ func (s *Server) createFolder(c *gin.Context) {
 		return
 	}
 	name := bucketName(c)
+	if !s.checkBucketAccess(c, name, key, permReadWrite) {
+		return
+	}
 	o, err := s.e.PutObject(c.Request.Context(), name, key, strings.NewReader(""), 0, store.Object{ContentType: folderContentType}, nil)
 	if err != nil {
 		s.fail(c, err)
@@ -221,6 +240,9 @@ func (s *Server) copyObject(c *gin.Context) {
 	dst := in.TargetBucket
 	if dst == "" {
 		dst = name
+	}
+	if !s.checkBucketAccess(c, name, in.SourceKey, permReadOnly) || !s.checkBucketAccess(c, dst, in.TargetKey, permReadWrite) {
+		return
 	}
 	o, err := s.e.CopyObject(c.Request.Context(), name, in.SourceKey, dst, in.TargetKey, nil)
 	if err != nil {
@@ -271,6 +293,13 @@ func (s *Server) presign(c *gin.Context) {
 		expires = time.Duration(in.ExpiresIn) * time.Second
 	}
 	name := bucketName(c)
+	need := permReadOnly
+	if method == http.MethodPut {
+		need = permReadWrite
+	}
+	if !s.checkBucketAccess(c, name, in.Key, need) {
+		return
+	}
 	raw := strings.TrimRight(s.s3URL(c), "/") + "/" + name + "/" + pathEscape(in.Key)
 	if method == http.MethodGet && disp != "" {
 		val := disp
@@ -316,6 +345,9 @@ func (s *Server) downloadTicket(c *gin.Context) {
 	}
 	if err := store.ValidateObjectKey(in.Key); err != nil {
 		s.fail(c, err)
+		return
+	}
+	if !s.checkBucketAccess(c, bucketName(c), in.Key, permReadOnly) {
 		return
 	}
 	httpx.OK(c, gin.H{"ticket": s.signTicket(bucketName(c), in.Key), "expiresIn": int(downloadTicketTTL.Seconds())})
@@ -442,6 +474,9 @@ func (s *Server) upload(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
+	if !s.checkBucketAccess(c, name, key, permReadWrite) {
+		return
+	}
 	f, err := fh.Open()
 	if err != nil {
 		s.fail(c, err)
@@ -484,6 +519,9 @@ func (s *Server) initUpload(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
+	if !s.checkBucketAccess(c, name, key, permReadWrite) {
+		return
+	}
 	id, err := s.e.NewMultipartUpload(c.Request.Context(), name, key, in.ContentType, nil)
 	if err != nil {
 		s.fail(c, err)
@@ -499,6 +537,9 @@ func (s *Server) uploadPart(c *gin.Context) {
 	n, err := strconv.Atoi(c.Param("partNumber"))
 	if err != nil || n < 1 || n > store.MaxParts {
 		httpx.Fail(c, httpx.Invalid("partNumber 不合法"))
+		return
+	}
+	if !s.checkUploadAccess(c, bucketName(c), id, permReadWrite) {
 		return
 	}
 	if c.Request.ContentLength < 0 {
@@ -526,6 +567,9 @@ func (s *Server) uploadPart(c *gin.Context) {
 func (s *Server) uploadProgress(c *gin.Context) {
 	ctx := c.Request.Context()
 	name, id := bucketName(c), c.Param("uploadId")
+	if !s.checkUploadAccess(c, name, id, permReadWrite) {
+		return
+	}
 	u, err := s.e.Meta.GetUpload(ctx, id)
 	if err != nil || u.Bucket != name {
 		httpx.Fail(c, httpx.NotFound("上传任务不存在或已结束"))
@@ -557,6 +601,9 @@ func (s *Server) completeUpload(c *gin.Context) {
 	}
 	ctx := c.Request.Context()
 	id := c.Param("uploadId")
+	if !s.checkUploadAccess(c, bucketName(c), id, permReadWrite) {
+		return
+	}
 	uploaded, err := s.e.ListParts(ctx, id)
 	if err != nil {
 		s.fail(c, err)
@@ -594,6 +641,9 @@ func (s *Server) completeUpload(c *gin.Context) {
 }
 
 func (s *Server) abortUpload(c *gin.Context) {
+	if !s.checkUploadAccess(c, bucketName(c), c.Param("uploadId"), permReadWrite) {
+		return
+	}
 	if err := s.e.AbortMultipartUpload(c.Request.Context(), c.Param("uploadId")); err != nil {
 		s.fail(c, err)
 		return

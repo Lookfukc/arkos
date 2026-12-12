@@ -1,6 +1,7 @@
 import { lazy } from "react";
 import { createBrowserRouter, Navigate } from "react-router-dom";
 import AuthRoute from "@/components/AuthRoute";
+import SuperRoute from "@/components/SuperRoute";
 import Container from "@/container/container";
 import Login from "@/pages/Login";
 import NotFound from "@/pages/NotFound";
@@ -11,7 +12,8 @@ const Buckets = lazy(() => import("@/pages/Buckets"));
 // 某个桶里的文件浏览：/buckets/:name
 const Browser = lazy(() => import("@/pages/Browser"));
 const Keys = lazy(() => import("@/pages/Keys"));
-const Admins = lazy(() => import("@/pages/Admins"));
+const Users = lazy(() => import("@/pages/Users"));
+const Groups = lazy(() => import("@/pages/Groups"));
 const LoginLogs = lazy(() => import("@/pages/LoginLogs"));
 const OpLogs = lazy(() => import("@/pages/OpLogs"));
 // 个人中心不挂菜单，从顶栏头像下拉进入
@@ -32,7 +34,8 @@ const router = createBrowserRouter([
       { path: "buckets", element: <Buckets /> },
       { path: "buckets/:name", element: <Browser /> },
       { path: "keys", element: <Keys /> },
-      { path: "admins", element: <Admins /> },
+      { path: "users", element: <SuperRoute><Users /></SuperRoute> },
+      { path: "groups", element: <SuperRoute><Groups /></SuperRoute> },
       { path: "logins", element: <LoginLogs /> },
       { path: "ops", element: <OpLogs /> },
       { path: "account", element: <Account /> },

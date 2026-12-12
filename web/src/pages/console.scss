@@ -287,6 +287,12 @@
   color: var(--tl-text-2);
 }
 
+// 只读的桶：工具栏上那句「你只能看」的说明
+.browser-readonly-tip {
+  font-size: 13px;
+  color: var(--tl-text-2);
+}
+
 .browser-more {
   text-align: center;
 }

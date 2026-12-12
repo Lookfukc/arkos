@@ -18,11 +18,14 @@ type bucketVO struct {
 }
 
 type createBucketIn struct {
-	Name string `json:"name"`
+	Name       string `json:"name"`
+	PublicRead bool   `json:"publicRead"`
+	QuotaBytes int64  `json:"quotaBytes"` // 0 表示不限制
 }
 
 type updateBucketIn struct {
-	PublicRead *bool `json:"publicRead"`
+	PublicRead *bool  `json:"publicRead"`
+	QuotaBytes *int64 `json:"quotaBytes"` // 0 表示不限制
 }
 
 func bucketName(c *gin.Context) string { return c.Param("name") }
@@ -46,10 +49,26 @@ func (s *Server) bucketVOs(ctx context.Context) ([]bucketVO, error) {
 }
 
 func (s *Server) listBuckets(c *gin.Context) {
-	rows, err := s.bucketVOs(c.Request.Context())
+	ctx := c.Request.Context()
+	rows, err := s.bucketVOs(ctx)
 	if err != nil {
 		s.fail(c, err)
 		return
+	}
+	a := currentAdmin(c)
+	if !a.IsSuperAdmin() {
+		grants, err := s.effectiveGrants(ctx, a)
+		if err != nil {
+			s.fail(c, err)
+			return
+		}
+		filtered := make([]bucketVO, 0, len(rows))
+		for _, r := range rows {
+			if canSeeBucket(a, grants, r.Name) {
+				filtered = append(filtered, r)
+			}
+		}
+		rows = filtered
 	}
 	httpx.OK(c, rows)
 }
@@ -59,10 +78,29 @@ func (s *Server) createBucket(c *gin.Context) {
 	if !bindJSON(c, &in) {
 		return
 	}
-	b, err := s.e.CreateBucket(c.Request.Context(), in.Name)
+	if in.QuotaBytes < 0 {
+		httpx.Fail(c, httpx.Invalid("容量配额不能为负数"))
+		return
+	}
+	ctx := c.Request.Context()
+	b, err := s.e.CreateBucket(ctx, in.Name)
 	if err != nil {
 		s.fail(c, err)
 		return
+	}
+	if in.PublicRead {
+		if err := s.e.Meta.SetBucketPublic(ctx, b.Name, true); err != nil {
+			s.fail(c, err)
+			return
+		}
+		b.PublicRead = true
+	}
+	if in.QuotaBytes > 0 {
+		if err := s.e.Meta.SetBucketQuota(ctx, b.Name, in.QuotaBytes); err != nil {
+			s.fail(c, err)
+			return
+		}
+		b.QuotaBytes = in.QuotaBytes
 	}
 	s.audit(c, "创建桶", b.Name, "")
 	httpx.OK(c, bucketVO{Bucket: b})
@@ -71,6 +109,9 @@ func (s *Server) createBucket(c *gin.Context) {
 func (s *Server) bucketDetail(c *gin.Context) {
 	ctx := c.Request.Context()
 	name := bucketName(c)
+	if !s.checkBucketAccess(c, name, "", "readonly") {
+		return
+	}
 	b, err := s.e.Meta.GetBucket(ctx, name)
 	if err != nil {
 		s.fail(c, err)
@@ -85,15 +126,18 @@ func (s *Server) bucketDetail(c *gin.Context) {
 	httpx.OK(c, bucketVO{Bucket: b, Objects: u.Objects, Size: u.Size})
 }
 
-// updateBucket 改桶的「公开读」开关。开了以后任何人不用签名就能读这个桶里的对象，
-// 所以每次改动都记进操作记录。
+// updateBucket 改桶的「公开读」开关或「容量配额」。
 func (s *Server) updateBucket(c *gin.Context) {
 	var in updateBucketIn
 	if !bindJSON(c, &in) {
 		return
 	}
-	if in.PublicRead == nil {
-		httpx.Fail(c, httpx.Invalid("请给出 publicRead"))
+	if in.PublicRead == nil && in.QuotaBytes == nil {
+		httpx.Fail(c, httpx.Invalid("请给出 publicRead 或 quotaBytes"))
+		return
+	}
+	if in.QuotaBytes != nil && *in.QuotaBytes < 0 {
+		httpx.Fail(c, httpx.Invalid("容量配额不能为负数"))
 		return
 	}
 	ctx := c.Request.Context()
@@ -102,11 +146,22 @@ func (s *Server) updateBucket(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
-	if err := s.e.Meta.SetBucketPublic(ctx, name, *in.PublicRead); err != nil {
-		s.fail(c, err)
-		return
+	var notes []string
+	if in.PublicRead != nil {
+		if err := s.e.Meta.SetBucketPublic(ctx, name, *in.PublicRead); err != nil {
+			s.fail(c, err)
+			return
+		}
+		notes = append(notes, fmt.Sprintf("公开读：%t", *in.PublicRead))
 	}
-	s.audit(c, "修改桶", name, fmt.Sprintf("公开读：%t", *in.PublicRead))
+	if in.QuotaBytes != nil {
+		if err := s.e.Meta.SetBucketQuota(ctx, name, *in.QuotaBytes); err != nil {
+			s.fail(c, err)
+			return
+		}
+		notes = append(notes, fmt.Sprintf("容量配额：%d 字节", *in.QuotaBytes))
+	}
+	s.audit(c, "修改桶", name, fmt.Sprint(notes))
 	b, err := s.e.Meta.GetBucket(ctx, name)
 	if err != nil {
 		s.fail(c, err)

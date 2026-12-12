@@ -275,6 +275,7 @@ func (s *Server) rotate(c *gin.Context, token string, now time.Time) (loginVO, b
 		s.fail(c, err)
 		return loginVO{}, false
 	}
+	s.fillEffectiveGrants(c.Request.Context(), &a)
 	return loginVO{
 		AccessToken: access, RefreshToken: sid + "." + next, TokenType: "Bearer",
 		ExpiresIn: int64(s.cfg.AccessTTL / time.Second), MustChangePwd: a.MustChangePwd, Profile: a,
@@ -294,6 +295,7 @@ func (s *Server) newSession(c *gin.Context, a store.Admin, now time.Time) (login
 		s.fail(c, err)
 		return loginVO{}, false
 	}
+	s.fillEffectiveGrants(c.Request.Context(), &a)
 	return loginVO{
 		AccessToken: access, RefreshToken: sid + "." + secret, TokenType: "Bearer",
 		ExpiresIn: int64(s.cfg.AccessTTL / time.Second), MustChangePwd: a.MustChangePwd, Profile: a,
@@ -316,7 +318,23 @@ func (s *Server) logoutAll(c *gin.Context) {
 }
 
 func (s *Server) profile(c *gin.Context) {
-	httpx.OK(c, currentAdmin(c))
+	a := currentAdmin(c)
+	s.fillEffectiveGrants(c.Request.Context(), &a)
+	httpx.OK(c, a)
+}
+
+// fillEffectiveGrants 把用户最终生效的权限（直接授权 + 所属用户组）写进要返回的那份资料里。
+// 查不出来就留空：真正拦越权的是每个接口里的鉴权，这里只是给前端画界面用。
+func (s *Server) fillEffectiveGrants(ctx context.Context, a *store.Admin) {
+	grants, err := s.effectiveGrants(ctx, *a)
+	if err != nil {
+		s.log.Warn("读取用户有效权限失败", "user", a.UserName, "err", err)
+		return
+	}
+	if grants == nil {
+		grants = []store.Grant{}
+	}
+	a.EffectiveGrants = grants
 }
 
 func (s *Server) updateProfile(c *gin.Context) {

@@ -364,8 +364,9 @@ html.dark-theme {
       }
     }
 
+    // 当前页码用实心蓝底：--tl-selected-bg 是半透明的浅色，浅色主题下白字压上去看不清
     .ant-pagination-item-active {
-      background: var(--tl-selected-bg);
+      background: var(--tl-blue);
       border-color: var(--tl-blue);
 
       a { color: var(--tl-on-accent); }

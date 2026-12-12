@@ -6,10 +6,14 @@ import (
 	"arkos/internal/httpx"
 )
 
-// loginLogs 分页列出登录记录（新的在前）。
+// loginLogs 分页列出登录记录（新的在前）。普通用户只看得到自己的记录。
 func (s *Server) loginLogs(c *gin.Context) {
 	page, size := httpx.PageParams(c)
-	p, err := s.e.Meta.ListLoginLogs(c.Request.Context(), 0, page, size)
+	who := int64(0)
+	if a := currentAdmin(c); !a.IsSuperAdmin() {
+		who = a.ID
+	}
+	p, err := s.e.Meta.ListLoginLogs(c.Request.Context(), who, page, size)
 	if err != nil {
 		s.fail(c, err)
 		return
@@ -17,10 +21,14 @@ func (s *Server) loginLogs(c *gin.Context) {
 	httpx.OK(c, httpx.NewPage(p.Total, size, nonNil(p.Rows)))
 }
 
-// opLogs 分页列出操作记录（新的在前）。
+// opLogs 分页列出操作记录（新的在前）。普通用户只看得到自己的记录。
 func (s *Server) opLogs(c *gin.Context) {
 	page, size := httpx.PageParams(c)
-	p, err := s.e.Meta.ListOpLogs(c.Request.Context(), page, size)
+	who := int64(0)
+	if a := currentAdmin(c); !a.IsSuperAdmin() {
+		who = a.ID
+	}
+	p, err := s.e.Meta.ListOpLogsByAdmin(c.Request.Context(), who, page, size)
 	if err != nil {
 		s.fail(c, err)
 		return

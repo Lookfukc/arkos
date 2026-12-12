@@ -1,16 +1,20 @@
 import { Button, Card, Col, Descriptions, Progress, Row, Table, Tag, Tooltip } from "antd";
-import { CloudServerOutlined, DatabaseOutlined, KeyOutlined, ReloadOutlined, TeamOutlined } from "@ant-design/icons";
+import { CloudServerOutlined, DatabaseOutlined, KeyOutlined, ReloadOutlined, TeamOutlined, UsergroupAddOutlined } from "@ant-design/icons";
 import { useCallback, useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import bucketService from "@/api/service/bucketService";
 import overviewService from "@/api/service/overviewService";
+import { useAuthStore } from "@/stores";
 import type { Bucket, Overview as OverviewData } from "@/types";
 import { formatSize } from "@/utils/formatSize";
+import { isSuperAdmin } from "@/utils/perm";
 import { formatTime, formatUptime } from "@/utils/time";
 import "../console.scss";
 
 const Overview: React.FC = () => {
   const navigate = useNavigate();
+  const me = useAuthStore((s) => s.user);
+  const superUser = isSuperAdmin(me);
   const [data, setData] = useState<OverviewData | null>(null);
   const [buckets, setBuckets] = useState<Bucket[]>([]);
   const [loading, setLoading] = useState(false);
@@ -38,9 +42,10 @@ const Overview: React.FC = () => {
       ? Math.min(100, Math.round((data.usedBytes / data.capacityBytes) * 1000) / 10)
       : 0;
 
-  const tiles: { label: string; value: string; sub?: string; to?: string; icon: React.ReactNode }[] = [
+  // 普通用户看到的是自己有权限的那部分：能访问的桶、自己名下的密钥
+  const tiles: { label: string; value: string; sub?: string; to?: string; superOnly?: boolean; icon: React.ReactNode }[] = [
     {
-      label: "存储桶",
+      label: superUser ? "存储桶" : "可访问的存储桶",
       value: String(data?.bucketCount ?? "—"),
       to: "/buckets",
       icon: <DatabaseOutlined />,
@@ -57,23 +62,13 @@ const Overview: React.FC = () => {
       icon: <CloudServerOutlined />,
     },
     {
-      label: "访问密钥",
+      label: superUser ? "访问密钥" : "我的访问密钥",
       value: String(data?.accessKeys ?? "—"),
       to: "/keys",
       icon: <KeyOutlined />,
     },
-    {
-      label: "管理员",
-      value: String(data?.admins ?? "—"),
-      to: "/admins",
-      icon: <TeamOutlined />,
-    },
-    {
-      label: "运行时长",
-      value: data ? formatUptime(data.uptime) : "—",
-      sub: data?.startedAt ? `启动于 ${formatTime(data.startedAt)}` : undefined,
-      icon: <CloudServerOutlined />,
-    },
+    { label: "用户", value: String(data?.users ?? "—"), to: "/users", icon: <TeamOutlined />, superOnly: true },
+    { label: "用户组", value: String(data?.groups ?? "—"), to: "/groups", icon: <UsergroupAddOutlined />, superOnly: true },
   ];
 
   return (
@@ -86,7 +81,9 @@ const Overview: React.FC = () => {
       </div>
 
       <div className="kpi-grid">
-        {tiles.map((tile) => {
+        {tiles
+          .filter((tile) => !tile.superOnly || superUser)
+          .map((tile) => {
           const body = (
             <>
               <div className="kpi-label">
@@ -123,6 +120,12 @@ const Overview: React.FC = () => {
                 { key: "endpoint", label: "S3 地址", children: <span className="mono">{data?.s3Endpoint || "未配置 ARKOS_PUBLIC_URL"}</span> },
                 { key: "region", label: "区域", children: <span className="mono">{data?.region || "—"}</span> },
                 { key: "version", label: "版本", children: data?.version || "—" },
+                // 六个数字块正好排满一行，运行时长放在这里，不然会单独掉到第二行
+                {
+                  key: "uptime",
+                  label: "运行时长",
+                  children: data ? `${formatUptime(data.uptime)}（启动于 ${formatTime(data.startedAt)}）` : "—",
+                },
               ]}
             />
           </Card>
@@ -143,7 +146,7 @@ const Overview: React.FC = () => {
               rowKey="name"
               size="small"
               dataSource={buckets}
-              pagination={false}
+              pagination={{ defaultPageSize: 10, hideOnSinglePage: true }}
               locale={{ emptyText: "还没有存储桶" }}
               onRow={(record) => ({
                 onClick: () => navigate(`/buckets/${encodeURIComponent(record.name)}`),

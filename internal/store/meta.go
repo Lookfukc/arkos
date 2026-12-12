@@ -5,10 +5,11 @@ import (
 	"time"
 )
 
-// Bucket 是一个存储桶。
+// Bucket 是一个存储桶。QuotaBytes 为 0 表示不限制容量。
 type Bucket struct {
 	Name       string    `json:"name"`
 	PublicRead bool      `json:"publicRead"`
+	QuotaBytes int64     `json:"quotaBytes"`
 	CreatedAt  time.Time `json:"createTime"`
 }
 
@@ -50,19 +51,44 @@ type Usage struct {
 	Size    int64 `json:"size"`
 }
 
-// Admin 是管理口（控制台）的登录账号。只有一种角色，不细分权限。
+const (
+	RoleSuperAdmin = "super_admin"
+	RoleUser       = "user"
+)
+
+// Admin 是管理口（控制台）的登录账号（支持超级管理员 super_admin 与普通用户 user）。
 type Admin struct {
-	ID            int64      `json:"id"`
-	UserName      string     `json:"userName"`
-	PasswordHash  string     `json:"-"`
-	NickName      string     `json:"nickName"`
-	RealName      string     `json:"realName"`
-	Avatar        string     `json:"avatar"`
-	Status        int        `json:"status"` // 1 启用，0 停用
-	MustChangePwd bool       `json:"mustChangePwd"`
-	TokenVersion  int        `json:"-"`
-	CreatedAt     time.Time  `json:"createTime"`
-	LastLoginAt   *time.Time `json:"lastLoginTime"`
+	ID           int64   `json:"id"`
+	UserName     string  `json:"userName"`
+	PasswordHash string  `json:"-"`
+	Role         string  `json:"role"`   // super_admin | user
+	Grants       []Grant `json:"grants"` // 普通用户的直接授权；超级管理员忽略此字段
+	// EffectiveGrants 只在登录、刷新、个人资料的响应里带出：直接授权加上所属用户组的授权。
+	// 前端靠它决定给密钥选哪些桶、文件页要不要显示写操作；不落库。
+	EffectiveGrants []Grant    `json:"effectiveGrants,omitempty"`
+	NickName        string     `json:"nickName"`
+	RealName        string     `json:"realName"`
+	Avatar          string     `json:"avatar"`
+	Status          int        `json:"status"` // 1 启用，0 停用
+	MustChangePwd   bool       `json:"mustChangePwd"`
+	TokenVersion    int        `json:"-"`
+	CreatedAt       time.Time  `json:"createTime"`
+	LastLoginAt     *time.Time `json:"lastLoginTime"`
+}
+
+// IsSuperAdmin 判断该账号是否为超级管理员（兼容历史空值按超级管理员处理）。
+func (a Admin) IsSuperAdmin() bool {
+	return a.Role == "" || a.Role == RoleSuperAdmin
+}
+
+// UserGroup 是用户组：组内成员继承该组的所有授权规则。
+type UserGroup struct {
+	ID          int64     `json:"id"`
+	Name        string    `json:"name"`
+	Description string    `json:"description"`
+	Grants      []Grant   `json:"grants"`
+	MemberIDs   []int64   `json:"memberIds"`
+	CreatedAt   time.Time `json:"createTime"`
 }
 
 // Session 是管理口的一次登录。refresh token 的哈希存在这里，登出即删。
@@ -91,6 +117,7 @@ type AccessKey struct {
 	Grants     []Grant    `json:"grants"`
 	Enabled    bool       `json:"enabled"`
 	ExpiresAt  *time.Time `json:"expiresAt"`
+	OwnerID    int64      `json:"ownerId"`
 	CreatedBy  string     `json:"createdBy"`
 	CreatedAt  time.Time  `json:"createTime"`
 	LastUsedAt *time.Time `json:"lastUsedTime"`
@@ -137,6 +164,7 @@ type Meta interface {
 	GetBucket(ctx context.Context, name string) (Bucket, error)
 	ListBuckets(ctx context.Context) ([]Bucket, error)
 	SetBucketPublic(ctx context.Context, name string, public bool) error
+	SetBucketQuota(ctx context.Context, name string, quotaBytes int64) error
 	CountObjects(ctx context.Context, bucket, prefix string) (int64, error)
 
 	// 对象
@@ -165,6 +193,7 @@ type Meta interface {
 	GetAdminByName(ctx context.Context, name string) (Admin, error)
 	ListAdmins(ctx context.Context) ([]Admin, error)
 	UpdateAdminProfile(ctx context.Context, id int64, nickName, realName, avatar string) error
+	UpdateAdminRoleGrants(ctx context.Context, id int64, role string, grants []Grant) error
 	UpdateAdminStatus(ctx context.Context, id int64, status int) error
 	// UpdateAdminPassword 改密码并让该账号已签发的全部 token 失效。
 	UpdateAdminPassword(ctx context.Context, id int64, hash string, mustChange bool) error
@@ -183,7 +212,17 @@ type Meta interface {
 	ListKeys(ctx context.Context) ([]AccessKey, error)
 	UpdateKey(ctx context.Context, k *AccessKey) error
 	DeleteKey(ctx context.Context, accessKey string) error
+	DisableKeysByOwner(ctx context.Context, ownerID int64) (int64, error)
 	TouchKey(ctx context.Context, accessKey string, t time.Time) error
+
+	// 用户组
+	InsertGroup(ctx context.Context, g *UserGroup) error
+	GetGroup(ctx context.Context, id int64) (UserGroup, error)
+	ListGroups(ctx context.Context) ([]UserGroup, error)
+	// UpdateGroup 改名称、说明和授权；g.MemberIDs 不为 nil 时连成员一起整体替换。
+	UpdateGroup(ctx context.Context, g *UserGroup) error
+	DeleteGroup(ctx context.Context, id int64) error
+	ListUserGroups(ctx context.Context, userID int64) ([]UserGroup, error)
 
 	// 日志与设置
 	InsertLoginLog(ctx context.Context, l LoginLog) error
@@ -191,6 +230,7 @@ type Meta interface {
 	ListLoginLogs(ctx context.Context, adminID int64, page, pageSize int) (Page[LoginLog], error)
 	InsertOpLog(ctx context.Context, l OpLog) error
 	ListOpLogs(ctx context.Context, page, pageSize int) (Page[OpLog], error)
+	ListOpLogsByAdmin(ctx context.Context, adminID int64, page, pageSize int) (Page[OpLog], error)
 	PruneLogs(ctx context.Context, before time.Time) (int64, error)
 	GetSetting(ctx context.Context, key string) (string, error)
 	SetSetting(ctx context.Context, key, value string) error

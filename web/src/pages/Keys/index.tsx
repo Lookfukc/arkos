@@ -1,93 +1,30 @@
-import {
-  Button,
-  Card,
-  Form,
-  Input,
-  Modal,
-  Popconfirm,
-  Select,
-  Space,
-  Switch,
-  Table,
-  Tag,
-  Tooltip,
-  Typography,
-  message,
-  type TableProps,
-} from "antd";
-import { CopyOutlined, KeyOutlined, MinusCircleOutlined, PlusOutlined, ReloadOutlined } from "@ant-design/icons";
+import { Button, Card, Form, Input, Modal, Popconfirm, Select, Space, Switch, Table, Tag, Tooltip, Typography, message, type TableProps } from "antd";
+import { CopyOutlined, KeyOutlined, PlusOutlined, ReloadOutlined } from "@ant-design/icons";
 import { useCallback, useEffect, useState } from "react";
 import bucketService from "@/api/service/bucketService";
 import keyService from "@/api/service/keyService";
-import type { AccessKey, Grant, Perm } from "@/types";
+import GrantEditor from "@/components/GrantEditor";
+import GrantTags from "@/components/GrantTags";
+import { useAuthStore } from "@/stores";
+import type { AccessKey, Grant } from "@/types";
 import { copyText } from "@/utils";
+import { maxPermWithin } from "@/utils/grants";
+import { effectiveGrants, isSuperAdmin } from "@/utils/perm";
 import { formatTime } from "@/utils/time";
 import "../console.scss";
-
-const PERM_OPTIONS: { value: Perm; label: string }[] = [
-  { value: "readonly", label: "只读", },
-  { value: "readwrite", label: "读写", },
-  { value: "admin", label: "管理", },
-];
-
-const PERM_COLOR: Record<string, string> = {
-  readonly: "green",
-  readwrite: "blue",
-  admin: "purple",
-};
-
-// 每条授权一行的编辑器。选「管理」就是全部桶的全部权限，桶和前缀不让再填
-function GrantRow({
-  index,
-  buckets,
-  onRemove,
-}: {
-  index: number;
-  buckets: string[];
-  onRemove: () => void;
-}) {
-  const form = Form.useFormInstance<KeyForm>();
-  const perm = Form.useWatch(["grants", index, "perm"], form);
-
-  return (
-    <Space align="baseline" wrap>
-      <Form.Item
-        name={[index, "bucket"]}
-        rules={[{ required: true, message: "选一个桶" }]}
-        style={{ marginBottom: 8 }}
-      >
-        <Select
-          style={{ width: 180 }}
-          disabled={perm === "admin"}
-          options={[{ value: "*", label: "全部存储桶" }, ...buckets.map((b) => ({ value: b }))]}
-        />
-      </Form.Item>
-      <Form.Item name={[index, "prefix"]} style={{ marginBottom: 8 }}>
-        <Input style={{ width: 200 }} placeholder="前缀，留空 = 整个桶" disabled={perm === "admin"} />
-      </Form.Item>
-      <Form.Item name={[index, "perm"]} rules={[{ required: true }]} style={{ marginBottom: 8 }}>
-        <Select
-          style={{ width: 100 }}
-          options={PERM_OPTIONS}
-          onChange={(value: Perm) => {
-            if (value !== "admin") return;
-            form.setFields([
-              { name: ["grants", index, "bucket"], value: "*" },
-              { name: ["grants", index, "prefix"], value: "" },
-            ]);
-          }}
-        />
-      </Form.Item>
-      <Button type="text" danger icon={<MinusCircleOutlined />} onClick={onRemove} />
-    </Space>
-  );
-}
 
 interface KeyForm {
   name: string;
   grants: Grant[];
   expiryKind: "never" | "days";
   expiresDays?: number;
+}
+
+// 新建密钥时的第一条授权：挑一个自己用得了的桶，权限取这个桶上的最高一级（普通用户最高到读写）
+function blankGrant(buckets: string[], limits?: Grant[]): Grant {
+  const bucket = buckets.find((b) => maxPermWithin(limits, b, "") !== null) ?? (maxPermWithin(limits, "*", "") ? "*" : buckets[0] ?? "*");
+  const top = maxPermWithin(limits, bucket, "") ?? "readonly";
+  return { bucket, prefix: "", perm: top === "admin" ? "readonly" : top };
 }
 
 const Keys: React.FC = () => {
@@ -101,6 +38,10 @@ const Keys: React.FC = () => {
   // 刚创建出来的密钥：私钥只有这一次机会给人看
   const [created, setCreated] = useState<AccessKey | null>(null);
   const [form] = Form.useForm<KeyForm>();
+  const me = useAuthStore((s) => s.user);
+  // 普通用户签发的密钥不能超出自己的权限：给编辑器一份上限，选项就只在这份权限里
+  const superUser = isSuperAdmin(me);
+  const limits = superUser ? undefined : effectiveGrants(me);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -122,9 +63,10 @@ const Keys: React.FC = () => {
 
   const openCreate = () => {
     setEditing(null);
+    // 有上限时默认那一行取自己权限里最高的那一级，由编辑器的「添加一条授权」给出同样的默认值
     form.setFieldsValue({
       name: "",
-      grants: [{ bucket: buckets[0] ?? "*", prefix: "", perm: "readonly" }],
+      grants: [blankGrant(buckets, limits)],
       expiryKind: "never",
       expiresDays: 90,
     });
@@ -137,7 +79,7 @@ const Keys: React.FC = () => {
     const stillValid = !!expiresAt && expiresAt.getTime() > Date.now();
     form.setFieldsValue({
       name: row.name,
-      grants: row.grants?.length ? row.grants : [{ bucket: "*", prefix: "", perm: "readonly" }],
+      grants: row.grants?.length ? row.grants : [blankGrant(buckets, limits)],
       expiryKind: stillValid ? "days" : "never",
       // 已经过期的密钥，编辑时按「永久」显示；再填天数就是从现在算
       expiresDays: stillValid ? Math.max(1, Math.ceil((expiresAt!.getTime() - Date.now()) / 86400000)) : 90,
@@ -220,17 +162,20 @@ const Keys: React.FC = () => {
     {
       title: "权限",
       dataIndex: "grants",
-      render: (grants: Grant[]) => (
-        <Space size={[4, 4]} wrap>
-          {(grants ?? []).map((g, i) => (
-            <Tag key={i} color={PERM_COLOR[g.perm] || "default"}>
-              {g.perm === "admin" || g.bucket === "*" ? "全部存储桶" : g.bucket}
-              {g.prefix ? ` / ${g.prefix}` : ""} · {PERM_OPTIONS.find((p) => p.value === g.perm)?.label ?? g.perm}
-            </Tag>
-          ))}
-        </Space>
-      ),
+      render: (grants: Grant[]) => <GrantTags grants={grants} />,
     },
+    // 普通用户的列表里只有自己的密钥，「属主」一列就不用显示了
+    ...(superUser
+      ? [
+          {
+            title: "属主" as const,
+            dataIndex: "createdBy" as const,
+            width: 140,
+            ellipsis: true,
+            render: (v: string) => v || "—",
+          },
+        ]
+      : []),
     {
       title: "启用",
       dataIndex: "enabled",
@@ -289,7 +234,14 @@ const Keys: React.FC = () => {
     <div>
       {contextHolder}
       <div className="page-head">
-        <h2>访问密钥</h2>
+        <div>
+          <h2>访问密钥</h2>
+          {superUser ? (
+            <p>程序（S3 客户端、SDK）靠它来读写存储桶，不能用来登录控制台。</p>
+          ) : (
+            <p>程序（S3 客户端、SDK）靠它来读写存储桶。你能签发的权限不能超出你自己的权限。</p>
+          )}
+        </div>
         <Space>
           <Button icon={<ReloadOutlined />} onClick={() => void load()} loading={loading}>
             刷新
@@ -306,8 +258,13 @@ const Keys: React.FC = () => {
           loading={loading}
           dataSource={rows}
           columns={columns}
-          pagination={false}
-          scroll={{ x: 1000 }}
+          pagination={{
+            defaultPageSize: 10,
+            showSizeChanger: true,
+            pageSizeOptions: [10, 20, 50, 100],
+            showTotal: (t) => `共 ${t} 条`,
+          }}
+          scroll={{ x: superUser ? 1150 : 1000 }}
           locale={{ emptyText: "还没有访问密钥。程序（S3 客户端、SDK）靠它来读写存储桶" }}
         />
       </Card>
@@ -332,27 +289,13 @@ const Keys: React.FC = () => {
           >
             <Input placeholder="用途说明" />
           </Form.Item>
-          <Form.Item label="权限" required>
-            <Form.List name="grants">
-              {(fields, { add, remove }) => (
-                <>
-                  {fields.map((f) => (
-                    <GrantRow key={f.key} index={f.name} buckets={buckets} onRemove={() => remove(f.name)} />
-                  ))}
-                  <Button
-                    type="dashed"
-                    icon={<PlusOutlined />}
-                    onClick={() => add({ bucket: buckets[0] ?? "*", prefix: "", perm: "readonly" })}
-                    disabled={!buckets.length}
-                  >
-                    添加一条授权
-                  </Button>
-                </>
-              )}
-            </Form.List>
+          <Form.Item label="权限" required style={{ marginBottom: 8 }}>
+            <GrantEditor buckets={buckets} allowAdmin={superUser} limits={limits} />
           </Form.Item>
           <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: -8 }}>
-            只读：能列出和下载。读写：还能上传、删除。管理：全部存储桶的全部权限，包括建桶和删桶。
+            只读：能列出和下载。读写：还能上传、删除。
+            {superUser && " 管理：全部存储桶的全部权限，包括建桶和删桶。"}
+            {!superUser && " 一条授权都没有的密钥什么都做不了。"}
           </Typography.Paragraph>
           <Space size={16} align="start">
             <Form.Item label="有效期" name="expiryKind">

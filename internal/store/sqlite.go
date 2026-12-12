@@ -135,6 +135,25 @@ CREATE TABLE settings (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
 ) WITHOUT ROWID;
+`, `
+ALTER TABLE buckets ADD COLUMN quota_bytes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE admins ADD COLUMN role TEXT NOT NULL DEFAULT 'super_admin';
+ALTER TABLE admins ADD COLUMN grants TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE access_keys ADD COLUMN owner_id INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE user_groups (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  name        TEXT NOT NULL UNIQUE,
+  description TEXT NOT NULL DEFAULT '',
+  grants      TEXT NOT NULL DEFAULT '[]',
+  created_at  TEXT NOT NULL
+);
+CREATE TABLE user_group_members (
+  group_id INTEGER NOT NULL,
+  user_id  INTEGER NOT NULL,
+  PRIMARY KEY (group_id, user_id)
+) WITHOUT ROWID;
+CREATE INDEX idx_group_members_user ON user_group_members(user_id);
+CREATE INDEX idx_op_logs_admin ON op_logs(admin_id, id);
 `}
 
 func (m *sqliteMeta) migrate() error {
@@ -292,15 +311,15 @@ func scanPart(row interface{ Scan(...any) error }) (Part, error) {
 }
 
 const (
-	keyCols   = `access_key, secret_key, name, grants, enabled, expires_at, created_by, created_at, last_used_at`
-	adminCols = `id, user_name, password_hash, nick_name, real_name, avatar, status, must_change_pwd, token_version, created_at, last_login_at`
+	keyCols   = `access_key, secret_key, name, grants, enabled, expires_at, owner_id, created_by, created_at, last_used_at`
+	adminCols = `id, user_name, password_hash, role, grants, nick_name, real_name, avatar, status, must_change_pwd, token_version, created_at, last_login_at`
 )
 
 func scanKey(row interface{ Scan(...any) error }) (AccessKey, error) {
 	var k AccessKey
 	var grants, exp, created, last string
 	var enabled int
-	err := row.Scan(&k.AccessKey, &k.SecretKey, &k.Name, &grants, &enabled, &exp, &k.CreatedBy, &created, &last)
+	err := row.Scan(&k.AccessKey, &k.SecretKey, &k.Name, &grants, &enabled, &exp, &k.OwnerID, &k.CreatedBy, &created, &last)
 	if err != nil {
 		return k, err
 	}
@@ -314,12 +333,16 @@ func scanKey(row interface{ Scan(...any) error }) (AccessKey, error) {
 
 func scanAdmin(row interface{ Scan(...any) error }) (Admin, error) {
 	var a Admin
-	var created, last string
+	var grants, created, last string
 	var must int
-	err := row.Scan(&a.ID, &a.UserName, &a.PasswordHash, &a.NickName, &a.RealName, &a.Avatar, &a.Status, &must, &a.TokenVersion, &created, &last)
+	err := row.Scan(&a.ID, &a.UserName, &a.PasswordHash, &a.Role, &grants, &a.NickName, &a.RealName, &a.Avatar, &a.Status, &must, &a.TokenVersion, &created, &last)
 	if err != nil {
 		return a, err
 	}
+	if a.Role == "" {
+		a.Role = RoleSuperAdmin
+	}
+	a.Grants = decodeGrants(grants)
 	a.MustChangePwd = must != 0
 	a.CreatedAt = parseTime(created)
 	a.LastLoginAt = parseOpt(last)

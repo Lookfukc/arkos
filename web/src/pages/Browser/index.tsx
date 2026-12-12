@@ -5,6 +5,7 @@ import {
     CloudUploadOutlined,
     CopyOutlined,
     DeleteOutlined,
+    EyeOutlined,
     FileAddOutlined,
     FileExcelOutlined,
     FileImageOutlined,
@@ -43,11 +44,13 @@ import bucketService from "@/api/service/bucketService";
 import objectService from "@/api/service/objectService";
 import overviewService from "@/api/service/overviewService";
 import Preview from "@/components/Preview";
+import {useAuthStore} from "@/stores";
 import type {Bucket, ObjectPage, StoreObject} from "@/types";
 import {enqueue, UPLOADED_EVENT} from "@/utils/uploader";
 import {collectDropped, type DroppedFile} from "@/utils/drop";
 import {copyText, isPreviewable} from "@/utils";
 import {formatSize} from "@/utils/formatSize";
+import {canWriteBucket} from "@/utils/perm";
 import {formatTime} from "@/utils/time";
 import "../console.scss";
 
@@ -125,6 +128,9 @@ const Browser: React.FC = () => {
     const [params, setParams] = useSearchParams();
     const prefix = params.get("prefix") ?? "";
     const [messageApi, contextHolder] = message.useMessage();
+    // 只读权限的人在这个桶里只能看、下载、分享，不能改任何东西
+    const me = useAuthStore((s) => s.user);
+    const writable = canWriteBucket(me, bucket);
 
     const [info, setInfo] = useState<Bucket | null>(null);
     const [s3Endpoint, setS3Endpoint] = useState("");
@@ -460,10 +466,12 @@ const Browser: React.FC = () => {
             width: 310,
             render: (_: unknown, row) =>
                 row.dir ? (
-                    <Button type="link" size="small" danger icon={<DeleteOutlined/>}
-                            onClick={() => confirmRemove([row.key], "文件夹")}>
-                        删除
-                    </Button>
+                    writable ? (
+                        <Button type="link" size="small" danger icon={<DeleteOutlined/>}
+                                onClick={() => confirmRemove([row.key], "文件夹")}>
+                            删除
+                        </Button>
+                    ) : null
                 ) : (
                     <Space size={0}>
                         {isPreviewable(row.contentType || "", row.key) && (
@@ -484,7 +492,8 @@ const Browser: React.FC = () => {
                                     }] : []),
                                     {key: "VIEW", label: "浏览链接（浏览器直接打开看图/PDF）"},
                                     {key: "DOWNLOAD", label: "下载链接（强制下载文件）"},
-                                    {key: "PUT", label: "上传链接（谁拿到都能覆盖这个文件）"},
+                                    // 上传链接等于把写入权限送出去，只读的人不能发
+                                    ...(writable ? [{key: "PUT", label: "上传链接（谁拿到都能覆盖这个文件）"}] : []),
                                 ],
                                 onClick: ({key}) => void share(row, key as "PUBLIC" | "VIEW" | "DOWNLOAD" | "PUT"),
                             }}
@@ -493,13 +502,17 @@ const Browser: React.FC = () => {
                                 链接
                             </Button>
                         </Dropdown>
-                        <Button type="link" size="small" icon={<CopyOutlined/>} onClick={() => void openCopy(row)}>
-                            复制
-                        </Button>
-                        <Button type="link" size="small" danger icon={<DeleteOutlined/>}
-                                onClick={() => confirmRemove([row.key], "文件")}>
-                            删除
-                        </Button>
+                        {writable && (
+                            <>
+                                <Button type="link" size="small" icon={<CopyOutlined/>} onClick={() => void openCopy(row)}>
+                                    复制
+                                </Button>
+                                <Button type="link" size="small" danger icon={<DeleteOutlined/>}
+                                        onClick={() => confirmRemove([row.key], "文件")}>
+                                    删除
+                                </Button>
+                            </>
+                        )}
                     </Space>
                 ),
         },
@@ -509,16 +522,16 @@ const Browser: React.FC = () => {
 
     return (
         <div
-            onDragOver={(e) => {
+            onDragOver={writable ? (e) => {
                 e.preventDefault();
                 setDropOver(true);
-            }}
-            onDragLeave={(e) => {
+            } : undefined}
+            onDragLeave={writable ? (e) => {
                 // 拖到子元素上也会触发 dragleave，只有真的拖出整个页面才收起提示
                 if (e.currentTarget.contains(e.relatedTarget as Node)) return;
                 setDropOver(false);
-            }}
-            onDrop={(e) => void onDrop(e)}
+            } : undefined}
+            onDrop={writable ? (e) => void onDrop(e) : undefined}
         >
             {contextHolder}
             <div className="page-head">
@@ -546,51 +559,69 @@ const Browser: React.FC = () => {
                 </Space>
             </div>
 
-            <div className="toolbar">
-                <Button type="primary" icon={<CloudUploadOutlined/>} onClick={() => fileRef.current?.click()}>
-                    上传文件
-                </Button>
-                <Button icon={<CloudUploadOutlined/>} onClick={() => dirRef.current?.click()}>
-                    上传文件夹
-                </Button>
-                <Button icon={<FolderAddOutlined/>} onClick={() => setFolderOpen(true)}>
-                    新建文件夹
-                </Button>
-                <Button danger disabled={!selected.length} icon={<DeleteOutlined/>}
-                        onClick={() => confirmRemove(selected, "选中的项")}>
-                    删除选中{selected.length ? `（${selected.length}）` : ""}
-                </Button>
-                <div className="toolbar-spacer"/>
-                <Input
-                    allowClear
-                    prefix={<SearchOutlined/>}
-                    placeholder="按文件名开头搜索（含子目录）"
-                    value={searchInput}
-                    onChange={(e) => setSearchInput(e.target.value)}
-                    style={{width: 260}}
-                />
-                <input ref={fileRef} type="file" multiple hidden onChange={(e) => onPicked(e.target.files, false)}/>
-                <input
-                    ref={(el) => {
-                        dirRef.current = el;
-                        // React 的类型里没有 webkitdirectory 这个属性，只能直接设在元素上（选整个文件夹用）
-                        if (el) el.setAttribute("webkitdirectory", "");
-                    }}
-                    type="file"
-                    multiple
-                    hidden
-                    onChange={(e) => onPicked(e.target.files, true)}
-                />
-            </div>
+            {writable ? (
+                <>
+                    <div className="toolbar">
+                        <Button type="primary" icon={<CloudUploadOutlined/>} onClick={() => fileRef.current?.click()}>
+                            上传文件
+                        </Button>
+                        <Button icon={<CloudUploadOutlined/>} onClick={() => dirRef.current?.click()}>
+                            上传文件夹
+                        </Button>
+                        <Button icon={<FolderAddOutlined/>} onClick={() => setFolderOpen(true)}>
+                            新建文件夹
+                        </Button>
+                        <Button danger disabled={!selected.length} icon={<DeleteOutlined/>}
+                                onClick={() => confirmRemove(selected, "选中的项")}>
+                            删除选中{selected.length ? `（${selected.length}）` : ""}
+                        </Button>
+                        <div className="toolbar-spacer"/>
+                        <Input
+                            allowClear
+                            prefix={<SearchOutlined/>}
+                            placeholder="按文件名开头搜索（含子目录）"
+                            value={searchInput}
+                            onChange={(e) => setSearchInput(e.target.value)}
+                            style={{width: 260}}
+                        />
+                        <input ref={fileRef} type="file" multiple hidden onChange={(e) => onPicked(e.target.files, false)}/>
+                        <input
+                            ref={(el) => {
+                                dirRef.current = el;
+                                // React 的类型里没有 webkitdirectory 这个属性，只能直接设在元素上（选整个文件夹用）
+                                if (el) el.setAttribute("webkitdirectory", "");
+                            }}
+                            type="file"
+                            multiple
+                            hidden
+                            onChange={(e) => onPicked(e.target.files, true)}
+                        />
+                    </div>
 
-            <div
-                className={`dropzone${dropOver ? " over" : ""}`}
-                onClick={() => fileRef.current?.click()}
-                role="button"
-                tabIndex={0}
-            >
-                把文件或文件夹拖到这里上传，或点这里选择文件。同名文件会被覆盖。
-            </div>
+                    <div
+                        className={`dropzone${dropOver ? " over" : ""}`}
+                        onClick={() => fileRef.current?.click()}
+                        role="button"
+                        tabIndex={0}
+                    >
+                        把文件或文件夹拖到这里上传，或点这里选择文件。同名文件会被覆盖。
+                    </div>
+                </>
+            ) : (
+                <div className="toolbar">
+                    <Tag icon={<EyeOutlined/>}>只读</Tag>
+                    <span className="browser-readonly-tip">你在这个桶里只有读取权限，可以下载和分享，不能上传、复制或删除。</span>
+                    <div className="toolbar-spacer"/>
+                    <Input
+                        allowClear
+                        prefix={<SearchOutlined/>}
+                        placeholder="按文件名开头搜索（含子目录）"
+                        value={searchInput}
+                        onChange={(e) => setSearchInput(e.target.value)}
+                        style={{width: 260}}
+                    />
+                </div>
+            )}
 
             <div className="breadcrumb-row">
                 <Breadcrumb
@@ -631,16 +662,24 @@ const Browser: React.FC = () => {
                 loading={loading}
                 dataSource={list}
                 columns={columns}
-                pagination={false}
+                pagination={{
+                    defaultPageSize: 10,
+                    showSizeChanger: true,
+                    pageSizeOptions: [10, 20, 50, 100],
+                    showTotal: (t) => `共 ${t} 项`,
+                }}
                 scroll={{x: 1000}}
-                rowSelection={{
+                // 勾选只用于批量删除，只读的人没必要勾
+                rowSelection={writable ? {
                     selectedRowKeys: selected,
                     onChange: (keys) => setSelected(keys.map(String)),
-                }}
+                } : undefined}
                 locale={{
                     emptyText: search
                         ? "没有匹配的文件"
-                        : "这个目录是空的。把文件拖到上面那块，或者点「上传文件」",
+                        : writable
+                            ? "这个目录是空的。把文件拖到上面那块，或者点「上传文件」"
+                            : "这个目录是空的。",
                 }}
                 summary={() =>
                     truncated ? (

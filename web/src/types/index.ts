@@ -22,7 +22,9 @@ export interface ReqPage {
   pageSize?: number;
 }
 
-/** 管理员（控制台登录账号，只有一种身份，不细分权限） */
+export type Role = "super_admin" | "user";
+
+/** 控制台登录账号。超级管理员能做任何事；普通用户只能看到被授权的存储桶和路径 */
 export interface Admin {
   id: number;
   userName: string;
@@ -33,6 +35,14 @@ export interface Admin {
   status: number;
   /** 为 true 时必须先改密码，其余接口一律不放行 */
   mustChangePwd: boolean;
+  /** 改造前的老账号没有这个字段，按超级管理员处理 */
+  role?: Role;
+  /** 普通用户的直接授权；超级管理员恒为空 */
+  grants: Grant[];
+  /** 最终生效的权限（直接授权 + 所属用户组的授权）。只有登录、刷新、个人资料的响应里带 */
+  effectiveGrants?: Grant[];
+  /** 所属用户组的名字。只有用户列表的响应里带 */
+  groupNames?: string[];
   createTime: string;
   lastLoginTime: string | null;
 }
@@ -57,7 +67,9 @@ export interface Overview {
   capacityBytes: number;
   freeBytes: number;
   accessKeys: number;
-  admins: number;
+  /** 全站用户数、用户组数。普通用户的响应里恒为 0 */
+  users: number;
+  groups: number;
   startedAt: string;
   /** 已运行秒数 */
   uptime: number;
@@ -68,6 +80,8 @@ export interface Overview {
 export interface Bucket {
   name: string;
   publicRead: boolean;
+  /** 容量配额（字节）。0 表示不限 */
+  quotaBytes: number;
   createTime: string;
   objects: number;
   size: number;
@@ -110,8 +124,20 @@ export interface AccessKey {
   /** null 表示永不过期 */
   expiresAt: string | null;
   createdBy: string;
+  /** 属主的用户编号。改造前发的密钥是 0，只有超级管理员看得到 */
+  ownerId: number;
   createTime: string;
   lastUsedTime: string | null;
+}
+
+/** 用户组：一组人共享同一份授权。加进组的人自动得到组的权限 */
+export interface UserGroup {
+  id: number;
+  name: string;
+  description: string;
+  grants: Grant[];
+  memberIds: number[];
+  createTime: string;
 }
 
 export interface LoginLog {

@@ -1,0 +1,260 @@
+import { Button, Card, Form, Input, Modal, Popconfirm, Select, Space, Table, Tag, Tooltip, message, type TableProps } from "antd";
+import { PlusOutlined, ReloadOutlined, TeamOutlined } from "@ant-design/icons";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import userService from "@/api/service/userService";
+import bucketService from "@/api/service/bucketService";
+import groupService, { type GroupPayload } from "@/api/service/groupService";
+import GrantEditor from "@/components/GrantEditor";
+import GrantTags from "@/components/GrantTags";
+import type { Admin, Grant, UserGroup } from "@/types";
+import { formatTime } from "@/utils/time";
+import "../console.scss";
+
+interface GroupForm {
+  name: string;
+  description: string;
+  grants: Grant[];
+  memberIds: number[];
+}
+
+const Groups: React.FC = () => {
+  const [messageApi, contextHolder] = message.useMessage();
+  const [rows, setRows] = useState<UserGroup[]>([]);
+  const [users, setUsers] = useState<Admin[]>([]);
+  const [buckets, setBuckets] = useState<string[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [open, setOpen] = useState(false);
+  const [editing, setEditing] = useState<UserGroup | null>(null);
+  const [form] = Form.useForm<GroupForm>();
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await groupService.list();
+      if (res?.code === 200 && Array.isArray(res.data)) setRows(res.data);
+      else if (res) messageApi.error(res.msg || "读取用户组失败");
+    } finally {
+      setLoading(false);
+    }
+  }, [messageApi]);
+
+  useEffect(() => {
+    void load();
+    userService.list().then((res) => {
+      if (res?.code === 200 && Array.isArray(res.data)) setUsers(res.data);
+    });
+    bucketService.list().then((res) => {
+      if (res?.code === 200 && Array.isArray(res.data)) setBuckets(res.data.map((b) => b.name));
+    });
+  }, [load]);
+
+  // 超级管理员不需要进组：他的权限本来就不受授权限制
+  const memberOptions = useMemo(
+    () => users.filter((u) => u.role === "user").map((u) => ({ value: u.id, label: u.userName })),
+    [users],
+  );
+  const nameOf = (id: number) => users.find((u) => u.id === id)?.userName ?? `#${id}`;
+
+  const openCreate = () => {
+    setEditing(null);
+    form.setFieldsValue({ name: "", description: "", grants: [], memberIds: [] });
+    setOpen(true);
+  };
+
+  const openEdit = (row: UserGroup) => {
+    setEditing(row);
+    form.setFieldsValue({
+      name: row.name,
+      description: row.description ?? "",
+      grants: row.grants ?? [],
+      memberIds: row.memberIds ?? [],
+    });
+    setOpen(true);
+  };
+
+  const onSubmit = async (values: GroupForm) => {
+    const payload: GroupPayload = {
+      name: values.name.trim(),
+      description: values.description?.trim() ?? "",
+      grants: values.grants ?? [],
+      memberIds: values.memberIds ?? [],
+    };
+    setSaving(true);
+    try {
+      const res = editing ? await groupService.update(editing.id, payload) : await groupService.create(payload);
+      if (res?.code === 200) {
+        messageApi.success("用户组已保存");
+        setOpen(false);
+        void load();
+      } else if (res) {
+        messageApi.error(res.msg || "保存失败");
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const onDelete = async (row: UserGroup) => {
+    const res = await groupService.remove(row.id);
+    if (res?.code === 200) {
+      messageApi.success("用户组已删除");
+      void load();
+    } else if (res) {
+      messageApi.error(res.msg || "删除失败");
+    }
+  };
+
+  const columns: TableProps<UserGroup>["columns"] = [
+    {
+      title: "名称",
+      dataIndex: "name",
+      width: 200,
+      render: (name: string) => (
+        <Space size={6}>
+          <TeamOutlined />
+          <span>{name}</span>
+        </Space>
+      ),
+    },
+    { title: "说明", dataIndex: "description", width: 220, ellipsis: true, render: (v: string) => v || "—" },
+    {
+      title: "成员",
+      dataIndex: "memberIds",
+      width: 260,
+      render: (ids: number[]) => {
+        const names = (ids ?? []).map(nameOf);
+        if (!names.length) return "—";
+        return (
+          <Tooltip title={names.join("、")}>
+            <Space size={[4, 4]} wrap>
+              {names.slice(0, 3).map((n) => (
+                <Tag key={n} style={{ marginInlineEnd: 0 }}>
+                  {n}
+                </Tag>
+              ))}
+              {names.length > 3 && <Tag style={{ marginInlineEnd: 0 }}>+{names.length - 3}</Tag>}
+            </Space>
+          </Tooltip>
+        );
+      },
+    },
+    {
+      title: "授权",
+      dataIndex: "grants",
+      width: 320,
+      render: (grants: Grant[]) => <GrantTags grants={grants} />,
+    },
+    { title: "创建时间", dataIndex: "createTime", width: 170, render: (t: string) => formatTime(t) },
+    {
+      title: "操作",
+      key: "actions",
+      width: 140,
+      fixed: "right",
+      render: (_: unknown, row) => (
+        <Space size={0}>
+          <Button type="link" size="small" onClick={() => openEdit(row)}>
+            编辑
+          </Button>
+          <Popconfirm
+            title={`删除用户组「${row.name}」？`}
+            description="成员会失去这个组给的权限，名下超出剩余权限的访问密钥会被自动停用。"
+            okText="删除"
+            okButtonProps={{ danger: true }}
+            cancelText="取消"
+            onConfirm={() => void onDelete(row)}
+          >
+            <Button type="link" size="small" danger>
+              删除
+            </Button>
+          </Popconfirm>
+        </Space>
+      ),
+    },
+  ];
+
+  return (
+    <div>
+      {contextHolder}
+      <div className="page-head">
+        <div>
+          <h2>用户组</h2>
+          <p>把同一份授权发给一组人。成员最终能做什么，取他自己直接授权和所属各个组授权的并集。</p>
+        </div>
+        <Space>
+          <Button icon={<ReloadOutlined />} onClick={() => void load()} loading={loading}>
+            刷新
+          </Button>
+          <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>
+            新建用户组
+          </Button>
+        </Space>
+      </div>
+      <Card>
+        <Table<UserGroup>
+          rowKey="id"
+          size="middle"
+          loading={loading}
+          dataSource={rows}
+          columns={columns}
+          pagination={{
+            defaultPageSize: 10,
+            showSizeChanger: true,
+            pageSizeOptions: [10, 20, 50, 100],
+            showTotal: (t) => `共 ${t} 条`,
+          }}
+          scroll={{ x: 1100 }}
+          locale={{ emptyText: "还没有用户组。适合「所有人都只能读某个桶」「运维组能写某个目录」这类共用权限" }}
+        />
+      </Card>
+
+      <Modal
+        title={editing ? "编辑用户组" : "新建用户组"}
+        open={open}
+        onCancel={() => setOpen(false)}
+        onOk={() => form.submit()}
+        okText="保存"
+        cancelText="取消"
+        confirmLoading={saving}
+        width={720}
+        destroyOnHidden
+      >
+        <Form form={form} layout="vertical" requiredMark={false} onFinish={(v) => void onSubmit(v)} style={{ marginTop: 16 }}>
+          <Space size={16} style={{ display: "flex" }}>
+            <Form.Item
+              label="名称"
+              name="name"
+              rules={[
+                { required: true, message: "请输入用户组名称" },
+                { max: 64, message: "名称最多 64 个字" },
+              ]}
+              normalize={(v: string) => v.trim()}
+              style={{ flex: 1 }}
+            >
+              <Input placeholder="例如 ops" autoFocus />
+            </Form.Item>
+            <Form.Item label="说明" name="description" rules={[{ max: 128, message: "说明最多 128 个字" }]} style={{ flex: 1 }}>
+              <Input placeholder="这个组是做什么的" />
+            </Form.Item>
+          </Space>
+          <Form.Item label="成员">
+            <Form.Item name="memberIds" noStyle>
+              <Select
+                mode="multiple"
+                placeholder="选要加进这个组的普通用户"
+                options={memberOptions}
+                optionFilterProp="label"
+                maxTagCount="responsive"
+              />
+            </Form.Item>
+          </Form.Item>
+          <Form.Item label="授权" style={{ marginBottom: 8 }}>
+            <GrantEditor buckets={buckets} allowAdmin={false} />
+          </Form.Item>
+        </Form>
+      </Modal>
+    </div>
+  );
+};
+
+export default Groups;

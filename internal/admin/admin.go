@@ -114,10 +114,10 @@ func (s *Server) Routes(console http.Handler) http.Handler {
 	a.GET("/overview", s.overview)
 
 	a.GET("/buckets", s.listBuckets)
-	a.POST("/buckets", s.createBucket)
+	a.POST("/buckets", s.requireSuperAdmin, s.createBucket)
 	a.GET("/buckets/:name", s.bucketDetail)
-	a.PUT("/buckets/:name", s.updateBucket)
-	a.DELETE("/buckets/:name", s.deleteBucket)
+	a.PUT("/buckets/:name", s.requireSuperAdmin, s.updateBucket)
+	a.DELETE("/buckets/:name", s.requireSuperAdmin, s.deleteBucket)
 	a.GET("/buckets/:name/objects", s.listObjects)
 	a.DELETE("/buckets/:name/objects", s.deleteObject)
 	a.POST("/buckets/:name/objects/delete", s.deleteObjects)
@@ -133,11 +133,18 @@ func (s *Server) Routes(console http.Handler) http.Handler {
 	a.PUT("/keys/:accessKey", s.updateKey)
 	a.DELETE("/keys/:accessKey", s.deleteKey)
 
-	a.GET("/admins", s.listAdmins)
-	a.POST("/admins", s.withAdminLock(s.createAdmin))
-	a.PUT("/admins/:id", s.withAdminLock(s.updateAdmin))
-	a.PUT("/admins/:id/password", s.withAdminLock(s.resetAdminPassword))
-	a.DELETE("/admins/:id", s.withAdminLock(s.deleteAdmin))
+	// 用户管理；仅超级管理员可访问
+	a.GET("/users", s.requireSuperAdmin, s.listAdmins)
+	a.POST("/users", s.requireSuperAdmin, s.withAdminLock(s.createAdmin))
+	a.PUT("/users/:id", s.requireSuperAdmin, s.withAdminLock(s.updateAdmin))
+	a.PUT("/users/:id/password", s.requireSuperAdmin, s.withAdminLock(s.resetAdminPassword))
+	a.DELETE("/users/:id", s.requireSuperAdmin, s.withAdminLock(s.deleteAdmin))
+
+	// 用户组管理（仅超级管理员）
+	a.GET("/groups", s.requireSuperAdmin, s.listGroups)
+	a.POST("/groups", s.requireSuperAdmin, s.createGroup)
+	a.PUT("/groups/:id", s.requireSuperAdmin, s.updateGroup)
+	a.DELETE("/groups/:id", s.requireSuperAdmin, s.deleteGroup)
 
 	a.GET("/logs/logins", s.loginLogs)
 	a.GET("/logs/ops", s.opLogs)

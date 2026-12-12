@@ -24,7 +24,7 @@ export async function copyText(text: string): Promise<boolean> {
 // 去掉了容易看错的字符（O/0、I/l/1）
 const PASSWORD_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
 
-/** 生成随机密码，用在「给新管理员/新密钥设初始密码」这类只需要出现一次的场景 */
+/** 生成随机密码，用在「给新用户设初始密码」这类只需要出现一次的场景 */
 export function randomPassword(length = 16): string {
   const buf = new Uint32Array(length);
   crypto.getRandomValues(buf);

@@ -6,13 +6,13 @@ import type { LoginLog, PageData, ReqPage } from "@/types";
 import { formatTime } from "@/utils/time";
 import "../console.scss";
 
-// 登录记录只有管理员看得到：谁在什么时候用哪个 IP 登进来过、失败的原因是什么。
+// 登录记录：谁在什么时候用哪个 IP 登进来过、失败的原因是什么。超级管理员看所有人的，普通用户只看自己的。
 // 记录保留 180 天，过期由服务端自动清理。
 const LoginLogs: React.FC = () => {
   const [messageApi, contextHolder] = message.useMessage();
   const [rows, setRows] = useState<LoginLog[]>([]);
   const [total, setTotal] = useState(0);
-  const [query, setQuery] = useState<ReqPage>({ page: 1, pageSize: 20 });
+  const [query, setQuery] = useState<ReqPage>({ page: 1, pageSize: 10 });
   const [loading, setLoading] = useState(false);
 
   const load = useCallback(async () => {

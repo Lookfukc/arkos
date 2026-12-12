@@ -12,6 +12,7 @@ import {
   MoonOutlined,
   SunOutlined,
   TeamOutlined,
+  UsergroupAddOutlined,
   UserOutlined,
 } from "@ant-design/icons";
 import { Outlet, useLocation, useNavigate } from "react-router-dom";
@@ -23,6 +24,7 @@ import UploadPanel from "@/components/UploadPanel";
 import { useTabContextMenu } from "@/hooks/useTabContextMenu";
 import { useTheme } from "@/hooks/useTheme";
 import { useAuthStore } from "@/stores";
+import { isSuperAdmin } from "@/utils/perm";
 
 const { Header, Sider, Content } = Layout;
 
@@ -32,12 +34,13 @@ interface TabItem {
   closable?: boolean;
 }
 
-// 左侧菜单写死在前端：控制台只有管理员一种身份，不需要按权限动态下发
-const NAV: { key: string; label: string; icon: React.ReactNode }[] = [
+// 左侧菜单。用户管理和用户组只有超级管理员才显示，其余按登录身份显示
+const NAV: { key: string; label: string; icon: React.ReactNode; superOnly?: boolean }[] = [
   { key: "/overview", label: "概览", icon: <DashboardOutlined /> },
   { key: "/buckets", label: "存储桶", icon: <DatabaseOutlined /> },
   { key: "/keys", label: "访问密钥", icon: <KeyOutlined /> },
-  { key: "/admins", label: "管理员", icon: <TeamOutlined /> },
+  { key: "/users", label: "用户管理", icon: <TeamOutlined />, superOnly: true },
+  { key: "/groups", label: "用户组", icon: <UsergroupAddOutlined />, superOnly: true },
   { key: "/logins", label: "登录记录", icon: <FileSearchOutlined /> },
   { key: "/ops", label: "操作记录", icon: <AuditOutlined /> },
 ];
@@ -65,6 +68,7 @@ const Container: React.FC = () => {
   const [collapsed, setCollapsed] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
   const [tabs, setTabs] = useState<TabItem[]>([HOME_TAB]);
+  const superUser = isSuperAdmin(user);
 
   // 进到一个新页面就开一个标签；同一个桶页面只开一个标签，桶内换目录不增加
   useEffect(() => {
@@ -122,7 +126,11 @@ const Container: React.FC = () => {
     navigate("/login", { replace: true });
   };
 
-  const menuItems: MenuProps["items"] = NAV.map((n) => ({ key: n.key, icon: n.icon, label: n.label }));
+  const menuItems: MenuProps["items"] = NAV.filter((n) => !n.superOnly || superUser).map((n) => ({
+    key: n.key,
+    icon: n.icon,
+    label: n.label,
+  }));
   // 桶页面在菜单上归属「存储桶」
   const selectedKey = pathname.startsWith("/buckets/") ? "/buckets" : pathname;
   const displayName = user?.nickName || user?.realName || user?.userName || "管理员";

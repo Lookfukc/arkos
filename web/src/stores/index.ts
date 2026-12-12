@@ -1,4 +1,5 @@
-// 登录态。只存一次会话（访问令牌、刷新令牌、当前管理员），不存角色和权限：控制台只有管理员一种身份。
+// 登录态。只存一次会话（访问令牌、刷新令牌、当前用户）。角色（超级管理员/普通用户）跟着用户信息走，
+// 权限只认后端：页面上按用户信息隐藏入口只是为了让界面清爽，每个接口自己都会再判一次。
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import type { Admin, AuthResult } from "@/types";

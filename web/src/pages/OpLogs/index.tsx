@@ -10,13 +10,13 @@ import "../console.scss";
 const RFC3339 = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[+-]\d{2}:\d{2}|Z)/g;
 const prettyDetail = (v: string) => v.replace(RFC3339, (t) => formatTime(t));
 
-// 操作记录：管理员在控制台里做过的每个会改动数据的动作（建桶、删文件、发密钥……）。
-// 记录保留 180 天，过期由服务端自动清理。
+// 操作记录：在控制台里做过的每个会改动数据的动作（建桶、删文件、发密钥……）。
+// 超级管理员看所有人的，普通用户只看自己的。记录保留 180 天，过期由服务端自动清理。
 const OpLogs: React.FC = () => {
   const [messageApi, contextHolder] = message.useMessage();
   const [rows, setRows] = useState<OpLog[]>([]);
   const [total, setTotal] = useState(0);
-  const [query, setQuery] = useState<ReqPage>({ page: 1, pageSize: 20 });
+  const [query, setQuery] = useState<ReqPage>({ page: 1, pageSize: 10 });
   const [loading, setLoading] = useState(false);
 
   const load = useCallback(async () => {

@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -660,7 +661,7 @@ func TestBucketAndObjectFlow(t *testing.T) {
 	// 概览与操作记录跟着对得上。
 	var ov overviewVO
 	en.do(http.MethodGet, "/api/v1/overview", tok, nil).want(t, http.StatusOK, &ov)
-	if ov.BucketCount != 0 || ov.ObjectCount != 0 || ov.UsedBytes != 0 || ov.AccessKeys != 0 || ov.Admins != 1 ||
+	if ov.BucketCount != 0 || ov.ObjectCount != 0 || ov.UsedBytes != 0 || ov.AccessKeys != 0 || ov.Users != 1 || ov.Groups != 0 ||
 		ov.Version != "test" || ov.Region != testRegion || ov.CapacityBytes <= 0 || ov.FreeBytes <= 0 || ov.FreeBytes > ov.CapacityBytes {
 		t.Fatalf("概览不对：%+v", ov)
 	}
@@ -881,7 +882,7 @@ func (en *env) s3DoAnon(method, url string) *httptest.ResponseRecorder {
 func TestAdminManagement(t *testing.T) {
 	en := newEnv(t)
 	tok := en.signIn()
-	const api = "/api/v1/admins"
+	const api = "/api/v1/users"
 	profile := func(token string) reply { return en.do(http.MethodGet, "/api/v1/auth/profile", token, nil) }
 
 	// 用户名和密码不合规的都拒掉。
@@ -928,14 +929,19 @@ func TestAdminManagement(t *testing.T) {
 		t.Fatal("启用后不该再要求改密码")
 	}
 
-	// 管理员可以停用、删除别的管理员；谁都不能停用或删除自己。
+	// 管理员可以停用别的用户；普通用户看不到也碰不了用户管理接口（默认新建的是普通用户）。
 	var carol store.Admin
 	en.do(http.MethodPost, api, tok, map[string]string{"userName": "carol", "password": "carol-password"}).want(t, http.StatusOK, &carol)
+	if carol.Role != store.RoleUser {
+		t.Fatalf("未指定角色时应为普通用户，实际 %q", carol.Role)
+	}
 	en.do(http.MethodPut, api+id(carol.ID), tok, map[string]int{"status": 0}).want(t, http.StatusOK, nil)
-	en.do(http.MethodPut, api+id(bob.ID), b.AccessToken, map[string]int{"status": 0}).want(t, http.StatusBadRequest, nil)
-	en.do(http.MethodDelete, api+id(bob.ID), b.AccessToken, nil).want(t, http.StatusBadRequest, nil)
-	// bob 改自己的资料。
-	en.do(http.MethodPut, api+id(bob.ID), b.AccessToken, map[string]string{"nickName": "Bobby", "realName": "Bob B"}).want(t, http.StatusOK, &bob)
+	en.do(http.MethodGet, api, b.AccessToken, nil).want(t, http.StatusForbidden, nil)
+	en.do(http.MethodPut, api+id(carol.ID), b.AccessToken, map[string]int{"status": 0}).want(t, http.StatusForbidden, nil)
+	en.do(http.MethodDelete, api+id(bob.ID), b.AccessToken, nil).want(t, http.StatusForbidden, nil)
+	// bob 只能通过个人资料接口改自己的昵称。
+	en.do(http.MethodPut, "/api/v1/auth/profile", b.AccessToken, map[string]string{"nickName": "Bobby", "realName": "Bob B"}).want(t, http.StatusOK, nil)
+	profile(b.AccessToken).want(t, http.StatusOK, &bob)
 	if bob.NickName != "Bobby" || bob.RealName != "Bob B" || bob.Status != 1 {
 		t.Fatalf("改资料结果不对：%+v", bob)
 	}
@@ -956,6 +962,320 @@ func TestAdminManagement(t *testing.T) {
 	en.do(http.MethodGet, api, tok, nil).want(t, http.StatusOK, &list)
 	if len(list) != 2 || list[0].UserName != "admin" || list[1].UserName != "bob" {
 		t.Fatalf("删除后列表不对：%+v", list)
+	}
+}
+
+// ---------------------------------------------------------------- 大团队：角色、授权、用户组、配额
+
+type grantMap = map[string]string
+
+func TestTeamPermissions(t *testing.T) {
+	en := newEnv(t)
+	tok := en.signIn()
+	const users, groups = "/api/v1/users", "/api/v1/groups"
+
+	en.do(http.MethodGet, "/api/v1/users", tok, nil).want(t, http.StatusOK, nil)
+
+	for _, name := range []string{"team", "secret"} {
+		en.do(http.MethodPost, "/api/v1/buckets", tok, map[string]string{"name": name}).want(t, http.StatusOK, nil)
+	}
+	en.upload(tok, "team", "docs/a.txt", "a.txt", []byte("hello"), "text/plain").want(t, http.StatusOK, nil)
+	en.upload(tok, "team", "private/b.txt", "b.txt", []byte("secret!"), "text/plain").want(t, http.StatusOK, nil)
+
+	// 新建普通用户并直接授权：team 桶的 docs/ 前缀可读写。
+	var dev store.Admin
+	en.do(http.MethodPost, users, tok, map[string]any{
+		"userName": "dev", "password": "dev-password", "role": "user",
+		"grants": []grantMap{{"bucket": "team", "prefix": "docs/", "perm": "readwrite"}},
+	}).want(t, http.StatusOK, &dev)
+	if dev.Role != store.RoleUser || len(dev.Grants) != 1 {
+		t.Fatalf("新建用户结果不对：%+v", dev)
+	}
+	// 角色名乱填、超级管理员带授权都拒掉或忽略。
+	en.do(http.MethodPost, users, tok, map[string]string{"userName": "x1", "password": "dev-password", "role": "boss"}).want(t, http.StatusBadRequest, nil)
+	en.do(http.MethodPost, users, tok, map[string]string{"userName": "x2", "password": "dev-password", "role": "bogus"}).want(t, http.StatusBadRequest, nil)
+	// 普通用户不能带管理授权——否则他能据此签出一把管理全部存储桶的密钥。
+	en.do(http.MethodPost, users, tok, map[string]any{
+		"userName": "x3", "password": "dev-password", "role": "user",
+		"grants": []grantMap{{"bucket": "*", "perm": "admin"}},
+	}).want(t, http.StatusBadRequest, nil)
+	en.do(http.MethodPut, users+id(dev.ID), tok, map[string]any{
+		"grants": []grantMap{{"bucket": "team", "prefix": "docs/", "perm": "admin"}},
+	}).want(t, http.StatusBadRequest, nil)
+
+	d := en.login("dev", "dev-password")
+	en.changePassword(d.AccessToken, "dev-password", "dev-changed")
+	d = en.login("dev", "dev-changed")
+	dt := d.AccessToken
+	if d.Profile.Role != store.RoleUser {
+		t.Fatalf("登录结果应带角色：%+v", d.Profile)
+	}
+
+	// 只看得到被授权的桶；概览只统计自己看得到的桶和自己的密钥。
+	var buckets []bucketVO
+	en.do(http.MethodGet, "/api/v1/buckets", dt, nil).want(t, http.StatusOK, &buckets)
+	if len(buckets) != 1 || buckets[0].Name != "team" {
+		t.Fatalf("普通用户的桶列表不对：%+v", buckets)
+	}
+	var ov overviewVO
+	en.do(http.MethodGet, "/api/v1/overview", dt, nil).want(t, http.StatusOK, &ov)
+	if ov.BucketCount != 1 || ov.ObjectCount != 2 || ov.Users != 0 || ov.Groups != 0 {
+		t.Fatalf("普通用户的概览不对：%+v", ov)
+	}
+
+	// 越权的操作一律 403。
+	en.do(http.MethodGet, "/api/v1/buckets/secret", dt, nil).want(t, http.StatusForbidden, nil)
+	en.do(http.MethodGet, "/api/v1/buckets/secret/objects", dt, nil).want(t, http.StatusForbidden, nil)
+	en.do(http.MethodPost, "/api/v1/buckets", dt, map[string]string{"name": "mine"}).want(t, http.StatusForbidden, nil)
+	en.do(http.MethodPut, "/api/v1/buckets/team", dt, map[string]any{"publicRead": true}).want(t, http.StatusForbidden, nil)
+	en.do(http.MethodDelete, "/api/v1/buckets/team", dt, nil).want(t, http.StatusForbidden, nil)
+	en.do(http.MethodGet, users, dt, nil).want(t, http.StatusForbidden, nil)
+	en.do(http.MethodGet, groups, dt, nil).want(t, http.StatusForbidden, nil)
+
+	// 列表按前缀过滤：根目录只看得到 docs/，看不到 private/。
+	var page objectPageVO
+	en.do(http.MethodGet, "/api/v1/buckets/team/objects", dt, nil).want(t, http.StatusOK, &page)
+	if len(page.Objects) != 0 || len(page.Prefixes) != 1 || page.Prefixes[0] != "docs/" {
+		t.Fatalf("根目录列表应只有 docs/：%+v", page)
+	}
+	en.do(http.MethodGet, "/api/v1/buckets/team/objects?prefix=private/", dt, nil).want(t, http.StatusOK, &page)
+	if len(page.Objects) != 0 {
+		t.Fatalf("private/ 下的对象不该出现：%+v", page)
+	}
+
+	// 授权前缀内可以上传、下载，前缀外不行。
+	en.upload(dt, "team", "docs/c.txt", "c.txt", []byte("new"), "text/plain").want(t, http.StatusOK, nil)
+	en.upload(dt, "team", "private/c.txt", "c.txt", []byte("new"), "text/plain").want(t, http.StatusForbidden, nil)
+	en.do(http.MethodDelete, "/api/v1/buckets/team/objects?key=docs/a.txt", dt, nil).want(t, http.StatusOK, nil)
+	en.do(http.MethodDelete, "/api/v1/buckets/team/objects?key=private/b.txt", dt, nil).want(t, http.StatusForbidden, nil)
+	en.do(http.MethodPost, "/api/v1/buckets/team/objects/ticket", dt, map[string]string{"key": "docs/c.txt"}).want(t, http.StatusOK, nil)
+	en.do(http.MethodPost, "/api/v1/buckets/team/objects/ticket", dt, map[string]string{"key": "private/b.txt"}).want(t, http.StatusForbidden, nil)
+	// 分片上传：任务开始不了；别人开的任务也碰不了。
+	en.do(http.MethodPost, "/api/v1/buckets/team/objects/uploads", dt, map[string]string{"key": "private/big.bin"}).want(t, http.StatusForbidden, nil)
+	en.do(http.MethodPost, "/api/v1/buckets/team/objects/uploads", dt, map[string]string{"key": "docs/big.bin"}).want(t, http.StatusOK, nil)
+	en.do(http.MethodDelete, "/api/v1/buckets/team/objects/uploads/no-such-id", dt, nil).want(t, http.StatusNotFound, nil)
+
+	// 密钥归属：只能签发自己权限范围内的密钥，只看得到自己名下的密钥。
+	en.do(http.MethodPost, "/api/v1/keys", dt, map[string]any{
+		"name": "too-wide", "grants": []grantMap{{"bucket": "*", "perm": "readonly"}},
+	}).want(t, http.StatusForbidden, nil)
+	en.do(http.MethodPost, "/api/v1/keys", dt, map[string]any{
+		"name": "too-deep", "grants": []grantMap{{"bucket": "team", "prefix": "", "perm": "readonly"}},
+	}).want(t, http.StatusForbidden, nil)
+	en.do(http.MethodPost, "/api/v1/keys", dt, map[string]any{
+		"name": "too-strong", "grants": []grantMap{{"bucket": "team", "prefix": "docs/", "perm": "admin"}},
+	}).want(t, http.StatusForbidden, nil)
+	var dk store.AccessKey
+	en.do(http.MethodPost, "/api/v1/keys", dt, map[string]any{
+		"name": "dev-docs", "grants": []grantMap{{"bucket": "team", "prefix": "docs/", "perm": "readonly"}},
+	}).want(t, http.StatusOK, &dk)
+	if dk.OwnerID != dev.ID || dk.SecretKey == "" {
+		t.Fatalf("密钥归属不对：%+v", dk)
+	}
+	var myKeys, allKeys []store.AccessKey
+	en.do(http.MethodGet, "/api/v1/keys", dt, nil).want(t, http.StatusOK, &myKeys)
+	if len(myKeys) != 1 || myKeys[0].AccessKey != dk.AccessKey || myKeys[0].SecretKey != "" {
+		t.Fatalf("普通用户的密钥列表不对：%+v", myKeys)
+	}
+	en.do(http.MethodPost, "/api/v1/keys", tok, map[string]any{
+		"name": "root-key", "grants": []grantMap{{"bucket": "*", "perm": "admin"}},
+	}).want(t, http.StatusOK, nil)
+	en.do(http.MethodGet, "/api/v1/keys", tok, nil).want(t, http.StatusOK, &allKeys)
+	if len(allKeys) != 2 {
+		t.Fatalf("超级管理员应看到全部密钥：%+v", allKeys)
+	}
+	// 挑一把不是 dev 自己的密钥（列表顺序不保证）。
+	other := allKeys[0]
+	if other.AccessKey == dk.AccessKey {
+		other = allKeys[1]
+	}
+	en.do(http.MethodDelete, "/api/v1/keys/"+other.AccessKey, dt, nil).want(t, http.StatusForbidden, nil)
+	en.do(http.MethodPut, "/api/v1/keys/"+other.AccessKey, dt, map[string]any{"enabled": false}).want(t, http.StatusForbidden, nil)
+
+	// 用 dev 的密钥走 S3 接口：授权前缀内可读，前缀外不可读。
+	en.wantCode(en.s3Do(http.MethodGet, "/team/docs/c.txt", dk.AccessKey, dk.SecretKey, "", nil), http.StatusOK)
+	en.wantCode(en.s3Do(http.MethodGet, "/team/private/b.txt", dk.AccessKey, dk.SecretKey, "", nil), http.StatusForbidden)
+
+	// 日志：普通用户只看得到自己的。
+	en.do(http.MethodGet, "/api/v1/logs/logins", dt, nil).want(t, http.StatusOK, nil)
+	en.do(http.MethodGet, "/api/v1/logs/ops", dt, nil).want(t, http.StatusOK, nil)
+
+	// 用户组：dev 加入 viewers 后继承「secret 桶只读」。
+	var g store.UserGroup
+	en.do(http.MethodPost, groups, tok, map[string]any{
+		"name": "viewers", "description": "只读", "memberIds": []int64{dev.ID},
+		"grants": []grantMap{{"bucket": "secret", "perm": "readonly"}},
+	}).want(t, http.StatusOK, &g)
+	en.do(http.MethodPost, groups, tok, map[string]any{"name": "viewers", "grants": []grantMap{}}).want(t, http.StatusConflict, nil)
+	// 用户组同样不能带管理授权；成员必须是存在的普通用户。
+	en.do(http.MethodPost, groups, tok, map[string]any{
+		"name": "bosses", "memberIds": []int64{dev.ID}, "grants": []grantMap{{"bucket": "*", "perm": "admin"}},
+	}).want(t, http.StatusBadRequest, nil)
+	en.do(http.MethodPost, groups, tok, map[string]any{"name": "bosses", "memberIds": []int64{1}}).want(t, http.StatusBadRequest, nil)
+	en.do(http.MethodPost, groups, tok, map[string]any{"name": "bosses", "memberIds": []int64{9999}}).want(t, http.StatusBadRequest, nil)
+	// 被拒的修改不能留下半截状态：授权和成员在同一个事务里，校验不过就什么都没改。
+	en.do(http.MethodPut, groups+id(g.ID), tok, map[string]any{
+		"name": "renamed", "grants": []grantMap{}, "memberIds": []int64{9999},
+	}).want(t, http.StatusBadRequest, nil)
+	en.do(http.MethodPut, groups+id(g.ID), tok, map[string]any{
+		"name": "viewers", "grants": []grantMap{{"bucket": "secret", "perm": "admin"}}, "memberIds": []int64{dev.ID},
+	}).want(t, http.StatusBadRequest, nil)
+	if gs, err := en.e.Meta.ListGroups(context.Background()); err != nil || len(gs) != 1 || gs[0].Name != "viewers" || len(gs[0].Grants) != 1 || len(gs[0].MemberIDs) != 1 {
+		t.Fatalf("被拒的修改不应留下任何改动：%+v %v", gs, err)
+	}
+	en.do(http.MethodGet, "/api/v1/buckets", dt, nil).want(t, http.StatusOK, &buckets)
+	if len(buckets) != 2 {
+		t.Fatalf("加入用户组后应多看得到一个桶：%+v", buckets)
+	}
+	en.do(http.MethodGet, "/api/v1/buckets/secret/objects", dt, nil).want(t, http.StatusOK, nil)
+	en.upload(dt, "secret", "x.txt", "x.txt", []byte("x"), "text/plain").want(t, http.StatusForbidden, nil)
+	en.do(http.MethodPost, "/api/v1/buckets/secret/objects/ticket", dt, map[string]string{"key": "x.txt"}).want(t, http.StatusOK, nil)
+	var users2 []struct {
+		store.Admin
+		GroupNames []string `json:"groupNames"`
+	}
+	en.do(http.MethodGet, users, tok, nil).want(t, http.StatusOK, &users2)
+	if len(users2) != 2 || len(users2[1].GroupNames) != 1 || users2[1].GroupNames[0] != "viewers" {
+		t.Fatalf("用户列表应带出所属用户组：%+v", users2)
+	}
+
+	// 组授权收紧后：桶仍可见，但前缀外的对象碰不了。
+	en.do(http.MethodPut, groups+id(g.ID), tok, map[string]any{
+		"name": "viewers", "grants": []grantMap{{"bucket": "secret", "prefix": "public/", "perm": "readonly"}}, "memberIds": []int64{dev.ID},
+	}).want(t, http.StatusOK, nil)
+	en.do(http.MethodGet, "/api/v1/buckets", dt, nil).want(t, http.StatusOK, &buckets)
+	if len(buckets) != 2 {
+		t.Fatalf("组授权收紧后 secret 桶仍应可见：%+v", buckets)
+	}
+	en.do(http.MethodPost, "/api/v1/buckets/secret/objects/ticket", dt, map[string]string{"key": "x.txt"}).want(t, http.StatusForbidden, nil)
+	en.wantCode(en.s3Do(http.MethodGet, "/team/docs/c.txt", dk.AccessKey, dk.SecretKey, "", nil), http.StatusOK)
+
+	// 收回 dev 的直接授权：名下超出权限的密钥随之停用。
+	en.do(http.MethodPut, users+id(dev.ID), tok, map[string]any{"role": "user", "grants": []grantMap{}}).want(t, http.StatusOK, nil)
+	if k, err := en.e.Meta.GetKey(context.Background(), dk.AccessKey); err != nil || k.Enabled {
+		t.Fatalf("收回授权后密钥应被停用：%+v %v", k, err)
+	}
+
+	// 不能改自己的角色；超级管理员可以停用别的超级管理员，但谁都不能停用自己。
+	en.do(http.MethodPut, "/api/v1/users/1", tok, map[string]any{"role": "user"}).want(t, http.StatusBadRequest, nil)
+	var root2 store.Admin
+	en.do(http.MethodPost, users, tok, map[string]any{"userName": "root2", "password": "root2-pass", "role": "super_admin"}).want(t, http.StatusOK, &root2)
+	en.do(http.MethodGet, groups, tok, nil).want(t, http.StatusOK, nil)
+	r2 := en.changePassword(en.login("root2", "root2-pass").AccessToken, "root2-pass", "root2-changed").AccessToken
+	en.do(http.MethodPut, "/api/v1/users/1", r2, map[string]int{"status": 0}).want(t, http.StatusOK, nil)
+	en.do(http.MethodPut, users+id(root2.ID), r2, map[string]int{"status": 0}).want(t, http.StatusBadRequest, nil)
+	en.do(http.MethodPut, users+id(root2.ID), r2, map[string]any{"role": "user"}).want(t, http.StatusBadRequest, nil)
+	en.do(http.MethodPut, "/api/v1/users/1", r2, map[string]int{"status": 1}).want(t, http.StatusOK, nil)
+	// admin 被停用过，旧会话已失效，重新登录。
+	tok = en.login(rootUser, changedPass).AccessToken
+
+	// 停用用户：会话失效，名下密钥一起停；删除用户：名下密钥一并删除。
+	var eve store.Admin
+	en.do(http.MethodPost, users, tok, map[string]any{
+		"userName": "eve", "password": "eve-password", "role": "user",
+		"grants": []grantMap{{"bucket": "secret", "perm": "readonly"}},
+	}).want(t, http.StatusOK, &eve)
+	e := en.changePassword(en.login("eve", "eve-password").AccessToken, "eve-password", "eve-changed")
+	var ek store.AccessKey
+	en.do(http.MethodPost, "/api/v1/keys", e.AccessToken, map[string]any{
+		"name": "eve-key", "grants": []grantMap{{"bucket": "secret", "perm": "readonly"}},
+	}).want(t, http.StatusOK, &ek)
+	en.do(http.MethodPut, users+id(dev.ID), tok, map[string]int{"status": 0}).want(t, http.StatusOK, nil)
+	en.do(http.MethodGet, "/api/v1/auth/profile", dt, nil).want(t, http.StatusUnauthorized, nil)
+	en.do(http.MethodPut, users+id(eve.ID), tok, map[string]int{"status": 0}).want(t, http.StatusOK, nil)
+	en.do(http.MethodGet, "/api/v1/auth/profile", e.AccessToken, nil).want(t, http.StatusUnauthorized, nil)
+	if k, err := en.e.Meta.GetKey(context.Background(), ek.AccessKey); err != nil || k.Enabled {
+		t.Fatalf("停用用户后其密钥应被停用：%+v %v", k, err)
+	}
+	en.do(http.MethodDelete, users+id(eve.ID), tok, nil).want(t, http.StatusOK, nil)
+	if _, err := en.e.Meta.GetKey(context.Background(), ek.AccessKey); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("删除用户后其密钥应被删除：%v", err)
+	}
+	// 只靠用户组拿到权限的人：组删掉以后，他的密钥跟着失效。
+	var frank store.Admin
+	en.do(http.MethodPost, users, tok, map[string]any{
+		"userName": "frank", "password": "frank-password", "role": "user",
+	}).want(t, http.StatusOK, &frank)
+	en.do(http.MethodPut, groups+id(g.ID), tok, map[string]any{
+		"name": "viewers", "grants": []grantMap{{"bucket": "secret", "prefix": "public/", "perm": "readonly"}}, "memberIds": []int64{dev.ID, frank.ID},
+	}).want(t, http.StatusOK, nil)
+	f := en.changePassword(en.login("frank", "frank-password").AccessToken, "frank-password", "frank-changed")
+	var fk store.AccessKey
+	en.do(http.MethodPost, "/api/v1/keys", f.AccessToken, map[string]any{
+		"name": "frank-key", "grants": []grantMap{{"bucket": "secret", "prefix": "public/", "perm": "readonly"}},
+	}).want(t, http.StatusOK, &fk)
+	// 把 frank 移出用户组：他名下只靠这个组拿到权限的密钥要跟着停掉。
+	en.do(http.MethodPut, groups+id(g.ID), tok, map[string]any{
+		"name": "viewers", "grants": []grantMap{{"bucket": "secret", "prefix": "public/", "perm": "readonly"}}, "memberIds": []int64{dev.ID},
+	}).want(t, http.StatusOK, nil)
+	if k, err := en.e.Meta.GetKey(context.Background(), fk.AccessKey); err != nil || k.Enabled {
+		t.Fatalf("被移出用户组后密钥应被停用：%+v %v", k, err)
+	}
+	// 不传成员表示不改成员，只改说明。
+	var g3 store.UserGroup
+	en.do(http.MethodPut, groups+id(g.ID), tok, map[string]any{
+		"name": "viewers", "description": "只读", "grants": []grantMap{{"bucket": "secret", "prefix": "public/", "perm": "readonly"}},
+	}).want(t, http.StatusOK, &g3)
+	if len(g3.MemberIDs) != 1 || g3.MemberIDs[0] != dev.ID || g3.Description != "只读" {
+		t.Fatalf("不传成员时不应改动成员：%+v", g3)
+	}
+	// frank 重新入组，密钥手动恢复，接着验证删组。
+	en.do(http.MethodPut, groups+id(g.ID), tok, map[string]any{
+		"name": "viewers", "grants": []grantMap{{"bucket": "secret", "prefix": "public/", "perm": "readonly"}}, "memberIds": []int64{dev.ID, frank.ID, frank.ID},
+	}).want(t, http.StatusOK, &g3)
+	if len(g3.MemberIDs) != 2 {
+		t.Fatalf("重复的成员应只算一个：%+v", g3)
+	}
+	en.do(http.MethodPut, "/api/v1/keys/"+fk.AccessKey, tok, map[string]any{"enabled": true}).want(t, http.StatusOK, nil)
+	en.do(http.MethodDelete, groups+id(g.ID), tok, nil).want(t, http.StatusOK, nil)
+	if k, err := en.e.Meta.GetKey(context.Background(), fk.AccessKey); err != nil || k.Enabled {
+		t.Fatalf("删除用户组后只靠该组授权的密钥应被停用：%+v %v", k, err)
+	}
+	en.do(http.MethodGet, "/api/v1/buckets", dt, nil).want(t, http.StatusUnauthorized, nil)
+}
+
+func TestBucketQuota(t *testing.T) {
+	en := newEnv(t)
+	tok := en.signIn()
+	en.do(http.MethodPost, "/api/v1/buckets", tok, map[string]any{"name": "quota", "quotaBytes": 10}).want(t, http.StatusOK, nil)
+	en.do(http.MethodPost, "/api/v1/buckets", tok, map[string]any{"name": "bad", "quotaBytes": -1}).want(t, http.StatusBadRequest, nil)
+
+	var b bucketVO
+	en.do(http.MethodGet, "/api/v1/buckets/quota", tok, nil).want(t, http.StatusOK, &b)
+	if b.QuotaBytes != 10 {
+		t.Fatalf("配额没存上：%+v", b)
+	}
+	en.upload(tok, "quota", "a.txt", "a.txt", []byte("1234"), "").want(t, http.StatusOK, nil)
+	en.upload(tok, "quota", "b.txt", "b.txt", []byte("1234"), "").want(t, http.StatusOK, nil)
+	r := en.upload(tok, "quota", "c.txt", "c.txt", []byte("123"), "")
+	r.want(t, http.StatusForbidden, nil)
+	if r.Msg != "存储桶容量不足：已用 8B，配额 10B，这次还要多占 3B" {
+		t.Fatalf("配额提示应带上数字：%q", r.Msg)
+	}
+	// 覆盖同名对象按差值计：同样大小或更小可以，变大超过配额不行。
+	en.upload(tok, "quota", "a.txt", "a.txt", []byte("4321"), "").want(t, http.StatusOK, nil)
+	en.upload(tok, "quota", "a.txt", "a.txt", []byte("12345678"), "").want(t, http.StatusForbidden, nil)
+	// 复制受配额约束；删除后腾出空间就能复制了。
+	en.do(http.MethodPost, "/api/v1/buckets/quota/objects/copy", tok, map[string]string{"sourceKey": "a.txt", "targetKey": "copy.txt"}).want(t, http.StatusForbidden, nil)
+	en.do(http.MethodDelete, "/api/v1/buckets/quota/objects?key=b.txt", tok, nil).want(t, http.StatusOK, nil)
+	en.do(http.MethodPost, "/api/v1/buckets/quota/objects/copy", tok, map[string]string{"sourceKey": "a.txt", "targetKey": "copy.txt"}).want(t, http.StatusOK, nil)
+	// 超出配额的对象不会被登记。
+	if n, err := en.e.Meta.CountObjects(context.Background(), "quota", ""); err != nil || n != 2 {
+		t.Fatalf("配额内的对象数不对：%d %v", n, err)
+	}
+	// 调大配额、放开配额（0）后又能写了。
+	en.upload(tok, "quota", "big.bin", "big.bin", []byte("12345678901"), "").want(t, http.StatusForbidden, nil)
+	en.do(http.MethodPut, "/api/v1/buckets/quota", tok, map[string]any{"quotaBytes": 0}).want(t, http.StatusOK, nil)
+	en.upload(tok, "quota", "big.bin", "big.bin", []byte("12345678901"), "").want(t, http.StatusOK, nil)
+	// S3 接口上的配额错误码。
+	var k store.AccessKey
+	en.do(http.MethodPost, "/api/v1/keys", tok, map[string]any{"name": "k", "grants": []grantMap{{"bucket": "*", "perm": "readwrite"}}}).want(t, http.StatusOK, &k)
+	en.do(http.MethodPut, "/api/v1/buckets/quota", tok, map[string]any{"quotaBytes": 20}).want(t, http.StatusOK, nil)
+	body := "this is a long enough body to overflow the quota"
+	w := en.s3Do(http.MethodPut, "/quota/overflow.bin", k.AccessKey, k.SecretKey, body, nil)
+	en.wantCode(w, http.StatusForbidden)
+	if !strings.Contains(w.Body.String(), "QuotaExceeded") || !strings.Contains(w.Body.String(), "used 19 of 20 bytes, this write adds 48 bytes") {
+		t.Fatalf("S3 配额错误码或数字不对：%s", w.Body.String())
 	}
 }
 
