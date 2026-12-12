@@ -55,6 +55,19 @@ export interface AuthResult {
   profile: Admin;
 }
 
+export interface TrafficPoint {
+  label: string;
+  ingressBytes: number;
+  egressBytes: number;
+  requests: number;
+}
+
+export interface BucketDistItem {
+  name: string;
+  objects: number;
+  size: number;
+}
+
 export interface Overview {
   version: string;
   region: string;
@@ -64,14 +77,19 @@ export interface Overview {
   capacityBytes: number;
   freeBytes: number;
   accessKeys: number;
-  /** 全站用户数、用户组数。普通用户的响应里恒为 0 */
+  /** 全站用户数、用户组数，普通用户响应中为 0 */
   users: number;
   groups: number;
   startedAt: string;
   /** 已运行秒数 */
   uptime: number;
-  /** S3 数据口的对外地址（ARKOS_PUBLIC_URL），没配时为空串 */
+  /** S3 数据口对外地址（ARKOS_PUBLIC_URL），未配置时为空 */
   s3Endpoint: string;
+  todayIngress: number;
+  todayEgress: number;
+  todayRequests: number;
+  trafficSeries: TrafficPoint[];
+  bucketDist: BucketDistItem[];
 }
 
 export interface Bucket {

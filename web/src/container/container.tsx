@@ -13,7 +13,6 @@ import {
   SunOutlined,
   TeamOutlined,
   UsergroupAddOutlined,
-  UserOutlined,
 } from "@ant-design/icons";
 import { Outlet, useLocation, useNavigate } from "react-router-dom";
 import { Suspense, useEffect, useState } from "react";
@@ -50,7 +49,7 @@ const HOME_TAB: TabItem = { key: "/overview", label: "概览", closable: false }
 // 路径 → 标签标题；不认识的路径不开标签
 function titleOf(pathname: string): string | undefined {
   if (pathname === HOME_TAB.key) return HOME_TAB.label;
-  if (pathname === "/account") return "个人中心";
+  if (pathname === "/change-password") return "修改密码";
   const nav = NAV.find((n) => n.key === pathname);
   if (nav) return nav.label;
   const bucket = /^\/buckets\/([^/]+)$/.exec(pathname);
@@ -157,10 +156,10 @@ const Container: React.FC = () => {
             menu={{
               items: [
                 {
-                  key: "account",
-                  icon: <UserOutlined />,
-                  label: "个人中心",
-                  onClick: () => navigate("/account"),
+                  key: "change-password",
+                  icon: <KeyOutlined />,
+                  label: "修改密码",
+                  onClick: () => navigate("/change-password"),
                 },
                 { type: "divider" },
                 { key: "logout", icon: <LogoutOutlined />, label: "退出登录", onClick: onLogout },

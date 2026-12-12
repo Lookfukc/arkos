@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -8,6 +9,21 @@ import (
 	"arkos/internal/httpx"
 	"arkos/internal/store"
 )
+
+// trafficPoint 是概览页流量趋势图的单个时间点。
+type trafficPoint struct {
+	Label        string `json:"label"`
+	IngressBytes int64  `json:"ingressBytes"`
+	EgressBytes  int64  `json:"egressBytes"`
+	Requests     int64  `json:"requests"`
+}
+
+// bucketDistItem 是存储桶容量分布项。
+type bucketDistItem struct {
+	Name    string `json:"name"`
+	Objects int64  `json:"objects"`
+	Size    int64  `json:"size"`
+}
 
 // overviewVO 是概览页的数据。
 type overviewVO struct {
@@ -25,7 +41,12 @@ type overviewVO struct {
 	StartedAt string `json:"startedAt"`
 	Uptime    int64  `json:"uptime"`
 	// S3Endpoint 是数据口的对外地址（ARKOS_PUBLIC_URL）；没配时为空，页面上提示按实际部署填。
-	S3Endpoint string `json:"s3Endpoint"`
+	S3Endpoint    string           `json:"s3Endpoint"`
+	TodayIngress  int64            `json:"todayIngress"`
+	TodayEgress   int64            `json:"todayEgress"`
+	TodayRequests int64            `json:"todayRequests"`
+	TrafficSeries []trafficPoint   `json:"trafficSeries"`
+	BucketDist    []bucketDistItem `json:"bucketDist"`
 }
 
 // overview 给概览页：桶和对象的数量、占用的空间、数据目录所在磁盘的容量。
@@ -99,14 +120,88 @@ func (s *Server) overview(c *gin.Context) {
 		total, free = 0, 0
 	}
 	now := s.now()
+	rangeParam := c.DefaultQuery("range", "24h")
+	todayIn, todayOut, todayReq, series := s.buildTraffic(ctx, now, rangeParam)
+	dist := make([]bucketDistItem, 0, len(buckets))
+	for _, b := range buckets {
+		u := usage[b.Name]
+		dist = append(dist, bucketDistItem{
+			Name:    b.Name,
+			Objects: u.Objects,
+			Size:    u.Size,
+		})
+	}
 	httpx.OK(c, overviewVO{
 		Version: s.version, Region: s.cfg.Region,
 		BucketCount: len(buckets), ObjectCount: objects, UsedBytes: used,
 		CapacityBytes: total, FreeBytes: free,
 		AccessKeys: len(keys), Users: userCount, Groups: groupCount,
 		StartedAt: s.startedAt.UTC().Format(time.RFC3339), Uptime: int64(now.Sub(s.startedAt).Seconds()),
-		S3Endpoint: s.cfg.PublicURL,
+		S3Endpoint:    s.cfg.PublicURL,
+		TodayIngress:  todayIn,
+		TodayEgress:   todayOut,
+		TodayRequests: todayReq,
+		TrafficSeries: series,
+		BucketDist:    dist,
 	})
+}
+
+func (s *Server) buildTraffic(ctx context.Context, now time.Time, rangeParam string) (todayIn, todayOut, todayReq int64, series []trafficPoint) {
+	days := 1
+	if rangeParam == "7d" {
+		days = 7
+	}
+	since := now.UTC().Truncate(time.Hour).Add(-time.Duration(days*24) * time.Hour)
+	rows, err := s.e.Meta.QueryTraffic(ctx, since)
+	if err != nil {
+		s.log.Warn("查询流量统计失败", "err", err)
+		return 0, 0, 0, []trafficPoint{}
+	}
+	byHour := make(map[string]store.TrafficBucket, len(rows))
+	todayPrefix := now.UTC().Format("2006-01-02")
+	for _, r := range rows {
+		byHour[r.Hour] = r
+		if len(r.Hour) >= 10 && r.Hour[:10] == todayPrefix {
+			todayIn += r.IngressBytes
+			todayOut += r.EgressBytes
+			todayReq += r.Requests
+		}
+	}
+	if days == 1 {
+		start := now.Truncate(time.Hour).Add(-23 * time.Hour)
+		series = make([]trafficPoint, 0, 24)
+		for i := 0; i < 24; i++ {
+			t := start.Add(time.Duration(i) * time.Hour)
+			b := byHour[t.UTC().Format("2006-01-02T15")]
+			series = append(series, trafficPoint{
+				Label:        t.Format("15:00"),
+				IngressBytes: b.IngressBytes,
+				EgressBytes:  b.EgressBytes,
+				Requests:     b.Requests,
+			})
+		}
+		return todayIn, todayOut, todayReq, series
+	}
+	// 7 天按日汇总
+	series = make([]trafficPoint, 0, 7)
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	for i := 6; i >= 0; i-- {
+		dayStart := today.AddDate(0, 0, -i)
+		var inSum, outSum, reqSum int64
+		for h := 0; h < 24; h++ {
+			b := byHour[dayStart.Add(time.Duration(h)*time.Hour).UTC().Format("2006-01-02T15")]
+			inSum += b.IngressBytes
+			outSum += b.EgressBytes
+			reqSum += b.Requests
+		}
+		series = append(series, trafficPoint{
+			Label:        dayStart.Format("01-02"),
+			IngressBytes: inSum,
+			EgressBytes:  outSum,
+			Requests:     reqSum,
+		})
+	}
+	return todayIn, todayOut, todayReq, series
 }
 
 func filterBuckets(all []store.Bucket, names []string) []store.Bucket {

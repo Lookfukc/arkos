@@ -151,6 +151,13 @@ CREATE TABLE user_group_members (
 ) WITHOUT ROWID;
 CREATE INDEX idx_group_members_user ON user_group_members(user_id);
 CREATE INDEX idx_op_logs_admin ON op_logs(admin_id, id);
+`, `
+CREATE TABLE traffic_stats (
+  bucket_hour   TEXT PRIMARY KEY,
+  ingress_bytes INTEGER NOT NULL DEFAULT 0,
+  egress_bytes  INTEGER NOT NULL DEFAULT 0,
+  requests      INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
 `}
 
 func (m *sqliteMeta) migrate() error {

@@ -128,15 +128,26 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c.ak = ak
 	if err := o.fn(h, rw, r, c); err != nil {
 		h.writeError(rw, r, c, err)
+		h.recordTraffic(r, rw.bytes)
 		return
 	}
+	h.recordTraffic(r, rw.bytes)
 	h.logRequest(r, c, rw.status)
 }
 
-// respWriter 记下真正发出去的状态码，并保住 net/http 的零拷贝下载路径。
+func (h *Handler) recordTraffic(r *http.Request, egress int64) {
+	var ingress int64
+	if r.ContentLength > 0 {
+		ingress = r.ContentLength
+	}
+	_ = h.e.Meta.RecordTraffic(context.Background(), h.now(), ingress, egress, 1)
+}
+
+// respWriter 记下真正发出去的状态码与字节数，并保住 net/http 的零拷贝下载路径。
 type respWriter struct {
 	http.ResponseWriter
 	status int
+	bytes  int64
 	sent   bool // 响应头已经发出去了
 }
 
@@ -149,17 +160,24 @@ func (w *respWriter) WriteHeader(code int) {
 
 func (w *respWriter) Write(b []byte) (int, error) {
 	w.sent = true
-	return w.ResponseWriter.Write(b)
+	n, err := w.ResponseWriter.Write(b)
+	w.bytes += int64(n)
+	return n, err
 }
 
 func (w *respWriter) ReadFrom(src interface{ Read([]byte) (int, error) }) (int64, error) {
 	w.sent = true
+	var n int64
+	var err error
 	if rf, ok := w.ResponseWriter.(interface {
 		ReadFrom(interface{ Read([]byte) (int, error) }) (int64, error)
 	}); ok {
-		return rf.ReadFrom(src)
+		n, err = rf.ReadFrom(src)
+	} else {
+		n, err = io.Copy(w.ResponseWriter, src)
 	}
-	return io.Copy(w.ResponseWriter, src)
+	w.bytes += n
+	return n, err
 }
 
 func (w *respWriter) Flush() {

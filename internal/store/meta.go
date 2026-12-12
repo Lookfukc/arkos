@@ -231,5 +231,17 @@ type Meta interface {
 	GetSetting(ctx context.Context, key string) (string, error)
 	SetSetting(ctx context.Context, key, value string) error
 
+	// 流量统计（按小时桶聚合）
+	RecordTraffic(ctx context.Context, at time.Time, ingressBytes, egressBytes, requests int64) error
+	QueryTraffic(ctx context.Context, since time.Time) ([]TrafficBucket, error)
+
 	Close() error
+}
+
+// TrafficBucket 表示单个小时桶的 S3 流量与请求聚合统计。
+type TrafficBucket struct {
+	Hour         string `json:"hour"` // UTC 小时键，格式 2006-01-02T15
+	IngressBytes int64  `json:"ingressBytes"`
+	EgressBytes  int64  `json:"egressBytes"`
+	Requests     int64  `json:"requests"`
 }
