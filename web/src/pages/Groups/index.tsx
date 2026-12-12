@@ -8,6 +8,7 @@ import GrantEditor from "@/components/GrantEditor";
 import GrantTags from "@/components/GrantTags";
 import type { Admin, Grant, UserGroup } from "@/types";
 import { formatTime } from "@/utils/time";
+import { useI18n } from "@/contexts/I18nContext";
 import "../console.scss";
 
 interface GroupForm {
@@ -18,6 +19,7 @@ interface GroupForm {
 }
 
 const Groups: React.FC = () => {
+  const { t } = useI18n();
   const [messageApi, contextHolder] = message.useMessage();
   const [rows, setRows] = useState<UserGroup[]>([]);
   const [users, setUsers] = useState<Admin[]>([]);
@@ -178,8 +180,8 @@ const Groups: React.FC = () => {
       {contextHolder}
       <div className="page-head">
         <div>
-          <h2>用户组</h2>
-          <p>管理用户组及批量授权策略，成员最终权限为个人授权与所属组授权的并集。</p>
+          <h2>{t("groups.title")}</h2>
+          <p>{t("groups.subtitle")}</p>
         </div>
         <Space>
           <Button icon={<ReloadOutlined />} onClick={() => void load()} loading={loading}>

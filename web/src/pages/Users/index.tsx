@@ -22,6 +22,7 @@ import bucketService from "@/api/service/bucketService";
 import GrantEditor from "@/components/GrantEditor";
 import GrantTags from "@/components/GrantTags";
 import { useAuthStore } from "@/stores";
+import { useI18n } from "@/contexts/I18nContext";
 import type { Admin, Grant, Role } from "@/types";
 import { randomPassword } from "@/utils";
 import { ROLE_LABEL } from "@/utils/perm";
@@ -52,6 +53,7 @@ const Users: React.FC = () => {
   const [editing, setEditing] = useState<Admin | null>(null);
   const [resetting, setResetting] = useState<Admin | null>(null);
   const me = useAuthStore((s) => s.user);
+  const { t } = useI18n();
   const [createForm] = Form.useForm<CreateForm>();
   const [editForm] = Form.useForm<EditForm>();
   const [resetForm] = Form.useForm<{ password: string }>();
@@ -287,8 +289,8 @@ const Users: React.FC = () => {
       {contextHolder}
       <div className="page-head">
         <div>
-          <h2>用户管理</h2>
-          <p>管理控制台登录账号与角色权限。</p>
+          <h2>{t("users.title")}</h2>
+          <p>{t("users.subtitle")}</p>
         </div>
         <Space>
           <Button icon={<ReloadOutlined />} onClick={() => void load()} loading={loading}>

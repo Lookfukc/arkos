@@ -13,6 +13,7 @@ import { Link, useNavigate } from "react-router-dom";
 import bucketService from "@/api/service/bucketService";
 import overviewService from "@/api/service/overviewService";
 import EChart from "@/components/EChart";
+import { useI18n } from "@/contexts/I18nContext";
 import { useThemeContext } from "@/contexts/ThemeContext";
 import { useAuthStore } from "@/stores";
 import type { Bucket, Overview as OverviewData } from "@/types";
@@ -26,6 +27,7 @@ const PIE_COLORS = ["#2563eb", "#0ea5e9", "#10b981", "#f59e0b", "#6366f1", "#647
 const Overview: React.FC = () => {
   const navigate = useNavigate();
   const { isDark } = useThemeContext();
+  const { t } = useI18n();
   const me = useAuthStore((s) => s.user);
   const superUser = isSuperAdmin(me);
   const [range, setRange] = useState<"24h" | "7d">("24h");
@@ -55,11 +57,11 @@ const Overview: React.FC = () => {
       ? Math.min(100, Math.round((data.usedBytes / data.capacityBytes) * 1000) / 10)
       : 0;
 
-  const axisColor = isDark ? "#9ca3af" : "#6b7280";
-  const splitLineColor = isDark ? "#262b33" : "#f0f1f3";
-  const tooltipBg = isDark ? "#1f2329" : "#ffffff";
-  const tooltipBorder = isDark ? "#373e4a" : "#e5e7eb";
-  const tooltipText = isDark ? "#f3f4f6" : "#111827";
+  const axisColor = isDark ? "#a1a1aa" : "#667085";
+  const splitLineColor = isDark ? "#222328" : "#f0f2f5";
+  const tooltipBg = isDark ? "#18191e" : "#ffffff";
+  const tooltipBorder = isDark ? "#27272a" : "#e4e7ec";
+  const tooltipText = isDark ? "#f4f4f5" : "#101828";
 
   const trafficOption = useMemo<EChartsOption>(() => {
     const series = data?.trafficSeries ?? [];
@@ -104,7 +106,7 @@ const Overview: React.FC = () => {
       },
       series: [
         {
-          name: "上传流量",
+          name: t("overview.uploadTraffic"),
           type: "line",
           smooth: true,
           showSymbol: false,
@@ -114,7 +116,7 @@ const Overview: React.FC = () => {
           areaStyle: { color: "rgba(37, 99, 235, 0.10)" },
         },
         {
-          name: "下载流量",
+          name: t("overview.downloadTraffic"),
           type: "line",
           smooth: true,
           showSymbol: false,
@@ -125,7 +127,7 @@ const Overview: React.FC = () => {
         },
       ],
     };
-  }, [data, axisColor, splitLineColor, tooltipBg, tooltipBorder, tooltipText]);
+  }, [data, axisColor, splitLineColor, tooltipBg, tooltipBorder, tooltipText, t]);
 
   const requestOption = useMemo<EChartsOption>(() => {
     const series = data?.trafficSeries ?? [];
@@ -151,7 +153,7 @@ const Overview: React.FC = () => {
       },
       series: [
         {
-          name: "请求数",
+          name: t("overview.requests"),
           type: "bar",
           barMaxWidth: 20,
           data: series.map((p) => p.requests),
@@ -159,7 +161,7 @@ const Overview: React.FC = () => {
         },
       ],
     };
-  }, [data, axisColor, splitLineColor, tooltipBg, tooltipBorder, tooltipText]);
+  }, [data, axisColor, splitLineColor, tooltipBg, tooltipBorder, tooltipText, t]);
 
   const distOption = useMemo<EChartsOption>(() => {
     const items = (data?.bucketDist ?? []).filter((b) => b.size > 0);
@@ -198,35 +200,35 @@ const Overview: React.FC = () => {
 
   const tiles: { label: string; value: string; sub?: string; to?: string; icon: React.ReactNode }[] = [
     {
-      label: superUser ? "存储桶" : "可访问存储桶",
+      label: superUser ? t("overview.buckets") : t("overview.accessibleBuckets"),
       value: String(data?.bucketCount ?? "—"),
       to: "/buckets",
       icon: <DatabaseOutlined />,
     },
     {
-      label: "对象总数",
+      label: t("overview.objects"),
       value: data ? data.objectCount.toLocaleString() : "—",
       icon: <CloudServerOutlined />,
     },
     {
-      label: "已用空间",
+      label: t("overview.usedSpace"),
       value: data ? formatSize(data.usedBytes) : "—",
-      sub: data && data.capacityBytes > 0 ? `共 ${formatSize(data.capacityBytes)} · ${usedPercent}%` : undefined,
+      sub: data && data.capacityBytes > 0 ? `${formatSize(data.capacityBytes)} · ${usedPercent}%` : undefined,
       icon: <CloudServerOutlined />,
     },
     {
-      label: "今日流量",
+      label: t("overview.todayTraffic"),
       value: data ? formatSize((data.todayIngress ?? 0) + (data.todayEgress ?? 0)) : "—",
       sub: data ? `↑ ${formatSize(data.todayIngress ?? 0)} / ↓ ${formatSize(data.todayEgress ?? 0)}` : undefined,
       icon: <SwapOutlined />,
     },
     {
-      label: "今日请求",
+      label: t("overview.todayRequests"),
       value: data ? (data.todayRequests ?? 0).toLocaleString() : "—",
       icon: <ApiOutlined />,
     },
     {
-      label: superUser ? "访问密钥" : "我的密钥",
+      label: superUser ? t("overview.accessKeys") : t("overview.myKeys"),
       value: String(data?.accessKeys ?? "—"),
       to: "/keys",
       icon: <KeyOutlined />,
@@ -236,19 +238,19 @@ const Overview: React.FC = () => {
   return (
     <div>
       <div className="page-head">
-        <h2>概览</h2>
+        <h2>{t("overview.title")}</h2>
         <Space size={8}>
           <Segmented
             size="small"
             value={range}
             onChange={(v) => setRange(v as "24h" | "7d")}
             options={[
-              { label: "近 24 小时", value: "24h" },
-              { label: "近 7 天", value: "7d" },
+              { label: t("overview.range24h"), value: "24h" },
+              { label: t("overview.range7d"), value: "7d" },
             ]}
           />
           <Button icon={<ReloadOutlined />} onClick={() => void load()} loading={loading}>
-            刷新
+            {t("common.refresh")}
           </Button>
         </Space>
       </div>
@@ -278,29 +280,29 @@ const Overview: React.FC = () => {
         })}
       </div>
 
-      <Row gutter={[12, 12]} style={{ marginBottom: 12 }}>
+      <Row gutter={[14, 14]} style={{ marginBottom: 14 }}>
         <Col xs={24} lg={14}>
-          <Card title="S3 流量趋势" size="small" loading={loading && !data}>
+          <Card title={t("overview.trafficTrend")} size="small" loading={loading && !data}>
             <EChart option={trafficOption} height={240} />
           </Card>
         </Col>
         <Col xs={24} lg={10}>
-          <Card title="S3 请求量" size="small" loading={loading && !data}>
+          <Card title={t("overview.requestVolume")} size="small" loading={loading && !data}>
             <EChart option={requestOption} height={240} />
           </Card>
         </Col>
       </Row>
 
-      <Row gutter={[12, 12]}>
+      <Row gutter={[14, 14]}>
         <Col xs={24} lg={10}>
-          <Card title="存储桶容量分布" size="small" style={{ marginBottom: 12 }} loading={loading && !data}>
+          <Card title={t("overview.bucketDist")} size="small" style={{ marginBottom: 14 }} loading={loading && !data}>
             {hasDistData ? (
               <EChart option={distOption} height={190} />
             ) : (
-              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无对象数据" style={{ margin: "32px 0" }} />
+              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t("overview.noObjects")} style={{ margin: "32px 0" }} />
             )}
           </Card>
-          <Card title="存储空间与服务状态" size="small" loading={loading && !data}>
+          <Card title={t("overview.storageAndService")} size="small" loading={loading && !data}>
             {data && data.capacityBytes > 0 && (
               <Progress
                 percent={usedPercent}
@@ -313,10 +315,10 @@ const Overview: React.FC = () => {
               column={1}
               size="small"
               items={[
-                { key: "used", label: "已用 / 可用", children: data ? `${formatSize(data.usedBytes)} / ${data.freeBytes > 0 ? formatSize(data.freeBytes) : "—"}` : "—" },
-                { key: "endpoint", label: "S3 地址", children: <span className="mono">{data?.s3Endpoint || "未配置 ARKOS_PUBLIC_URL"}</span> },
-                { key: "version", label: "版本 / 区域", children: data ? `${data.version} · ${data.region}` : "—" },
-                { key: "uptime", label: "运行时长", children: data ? `${formatUptime(data.uptime)}（启动于 ${formatTime(data.startedAt)}）` : "—" },
+                { key: "used", label: t("overview.usedFree"), children: data ? `${formatSize(data.usedBytes)} / ${data.freeBytes > 0 ? formatSize(data.freeBytes) : "—"}` : "—" },
+                { key: "endpoint", label: t("overview.s3Endpoint"), children: <span className="mono">{data?.s3Endpoint || t("overview.s3EndpointUnset")}</span> },
+                { key: "version", label: t("overview.versionRegion"), children: data ? `${data.version} · ${data.region}` : "—" },
+                { key: "uptime", label: t("overview.uptime"), children: data ? `${formatUptime(data.uptime)} (${t("overview.startedAt")} ${formatTime(data.startedAt)})` : "—" },
               ]}
             />
           </Card>
@@ -324,9 +326,9 @@ const Overview: React.FC = () => {
 
         <Col xs={24} lg={14}>
           <Card
-            title="存储桶"
+            title={t("overview.buckets")}
             size="small"
-            extra={<Link to="/buckets">全部存储桶</Link>}
+            extra={<Link to="/buckets">{t("overview.allBuckets")}</Link>}
             loading={loading && buckets.length === 0}
           >
             <Table
@@ -336,29 +338,29 @@ const Overview: React.FC = () => {
               pagination={{ pageSize: 10, showSizeChanger: true, pageSizeOptions: ["10", "20", "50"] }}
               columns={[
                 {
-                  title: "名称",
+                  title: t("common.name"),
                   dataIndex: "name",
                   render: (name: string) => (
-                    <Tooltip title="浏览对象">
+                    <Tooltip title={t("overview.browseObjects")}>
                       <a onClick={() => navigate(`/buckets/${encodeURIComponent(name)}`)}>{name}</a>
                     </Tooltip>
                   ),
                 },
                 {
-                  title: "访问权限",
+                  title: t("overview.access"),
                   dataIndex: "publicRead",
-                  width: 96,
-                  render: (pub: boolean) => (pub ? <Tag color="blue">公开读</Tag> : <Tag>私有</Tag>),
+                  width: 110,
+                  render: (pub: boolean) => (pub ? <Tag color="blue">{t("common.publicRead")}</Tag> : <Tag>{t("common.private")}</Tag>),
                 },
                 {
-                  title: "对象数",
+                  title: t("overview.objectCount"),
                   dataIndex: "objectCount",
                   width: 90,
                   align: "right",
                   render: (n: number) => n.toLocaleString(),
                 },
                 {
-                  title: "已用空间",
+                  title: t("overview.usedSpace"),
                   dataIndex: "size",
                   width: 110,
                   align: "right",

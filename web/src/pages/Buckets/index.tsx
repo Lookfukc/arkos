@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import bucketService from "@/api/service/bucketService";
 import { useAuthStore } from "@/stores";
+import { useI18n } from "@/contexts/I18nContext";
 import type { Bucket } from "@/types";
 import { formatSize } from "@/utils/formatSize";
 import { canWriteBucket, isSuperAdmin } from "@/utils/perm";
@@ -46,6 +47,7 @@ const Buckets: React.FC = () => {
   const navigate = useNavigate();
   const [messageApi, contextHolder] = message.useMessage();
   const me = useAuthStore((s) => s.user);
+  const { t } = useI18n();
   const superUser = isSuperAdmin(me);
   const [rows, setRows] = useState<Bucket[]>([]);
   const [loading, setLoading] = useState(false);
@@ -312,11 +314,11 @@ const Buckets: React.FC = () => {
       {contextHolder}
       <div className="page-head">
         <div>
-          <h2>存储桶</h2>
+          <h2>{t("buckets.title")}</h2>
           {superUser ? (
-            <p>管理对象存储桶及访问策略。</p>
+            <p>{t("buckets.subtitleAdmin")}</p>
           ) : (
-            <p>当前账号有权限访问的存储桶。</p>
+            <p>{t("buckets.subtitleUser")}</p>
           )}
         </div>
         {superUser && (

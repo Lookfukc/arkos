@@ -6,6 +6,7 @@ import keyService from "@/api/service/keyService";
 import GrantEditor from "@/components/GrantEditor";
 import GrantTags from "@/components/GrantTags";
 import { useAuthStore } from "@/stores";
+import { useI18n } from "@/contexts/I18nContext";
 import type { AccessKey, Grant } from "@/types";
 import { copyText } from "@/utils";
 import { maxPermWithin } from "@/utils/grants";
@@ -39,6 +40,7 @@ const Keys: React.FC = () => {
   const [created, setCreated] = useState<AccessKey | null>(null);
   const [form] = Form.useForm<KeyForm>();
   const me = useAuthStore((s) => s.user);
+  const { t } = useI18n();
   // 普通用户签发的密钥不能超出自己的权限：给编辑器一份上限，选项就只在这份权限里
   const superUser = isSuperAdmin(me);
   const limits = superUser ? undefined : effectiveGrants(me);
@@ -235,11 +237,11 @@ const Keys: React.FC = () => {
       {contextHolder}
       <div className="page-head">
         <div>
-          <h2>访问密钥</h2>
+          <h2>{t("keys.title")}</h2>
           {superUser ? (
-            <p>用于 S3 客户端及 SDK 访问对象存储接口，不用于控制台登录。</p>
+            <p>{t("keys.subtitleAdmin")}</p>
           ) : (
-            <p>用于 S3 客户端及 SDK 访问对象存储接口，签发权限不可超出当前账号权限。</p>
+            <p>{t("keys.subtitleUser")}</p>
           )}
         </div>
         <Space>
