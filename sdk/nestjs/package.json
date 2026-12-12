@@ -1,0 +1,16 @@
+{
+  "name": "@arkos/nestjs",
+  "version": "0.1.0",
+  "description": "NestJS module wrapper for @arkos/sdk object storage client",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc"
+  },
+  "dependencies": {
+    "@arkos/sdk": "file:../js"
+  },
+  "peerDependencies": {
+    "@nestjs/common": ">=9.0.0"
+  }
+}

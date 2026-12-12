@@ -206,15 +206,18 @@ aws --endpoint-url http://127.0.0.1:9000 s3 ls s3://assets/
 aws --endpoint-url http://127.0.0.1:9000 s3 cp ./hello.txt s3://assets/docs/hello.txt
 ```
 
-### 10.2 使用 Go（`minio-go`）
+### 10.2 使用 arkos 官方多语言 SDK（零依赖）
+
+仓库 `sdk/` 目录下提供了 **Go、TypeScript/JS、NestJS、Python、Java** 五套零第三方依赖的专属 SDK，内置大文件自动分片上传与预签名链接生成，完整用法见 [sdk/README.md](../sdk/README.md)。
+
+以 Go 为例：
 
 ```go
-client, err := minio.New("127.0.0.1:9000", &minio.Options{
-    Creds:        credentials.NewStaticV4("<YOUR_ACCESS_KEY>", "<YOUR_SECRET_KEY>", ""),
-    Secure:       false,
-    Region:       "us-east-1",
-    BucketLookup: minio.BucketLookupPath,
-})
+import arkos "arkos/sdk/go"
+
+client, err := arkos.New("http://127.0.0.1:9000", "<YOUR_ACCESS_KEY>", "<YOUR_SECRET_KEY>")
+_, err = client.PutFile(ctx, "assets", "docs/hello.txt", "./hello.txt")
+url := client.PresignGet("assets", "docs/hello.txt", time.Hour)
 ```
 
 > 更多环境变量、HTTPS 反向代理配置与生产部署建议请参考根目录的 [README.md](../README.md)。

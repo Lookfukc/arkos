@@ -265,7 +265,7 @@ const Keys: React.FC = () => {
             showTotal: (t) => `共 ${t} 条`,
           }}
           scroll={{ x: superUser ? 1150 : 1000 }}
-          locale={{ emptyText: "还没有访问密钥。程序（S3 客户端、SDK）靠它来读写存储桶" }}
+          locale={{ emptyText: "暂无访问密钥" }}
         />
       </Card>
 

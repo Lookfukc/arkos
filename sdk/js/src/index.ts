@@ -1,0 +1,352 @@
+import { createHash, createHmac } from "node:crypto";
+import { open, stat } from "node:fs/promises";
+
+export const DEFAULT_REGION = "us-east-1";
+export const DEFAULT_PART_SIZE = 8 * 1024 * 1024; // 8 MB
+export const DEFAULT_MULTIPART_THRESHOLD = 16 * 1024 * 1024; // 16 MB
+
+export interface ArkosOptions {
+  endpoint: string;
+  accessKey: string;
+  secretKey: string;
+  region?: string;
+  partSize?: number;
+  multipartThreshold?: number;
+}
+
+export interface ObjectInfo {
+  key: string;
+  size: number;
+  etag: string;
+  contentType?: string;
+  lastModified?: Date;
+}
+
+export interface PutOptions {
+  contentType?: string;
+  partSize?: number;
+  onProgress?: (uploaded: number, total: number) => void;
+}
+
+export interface CompletedPart {
+  partNumber: number;
+  etag: string;
+}
+
+export class ArkosClient {
+  private readonly endpoint: URL;
+  private readonly accessKey: string;
+  private readonly secretKey: string;
+  private readonly region: string;
+  private readonly partSize: number;
+  private readonly multipartThreshold: number;
+
+  constructor(opts: ArkosOptions) {
+    const raw = opts.endpoint.includes("://") ? opts.endpoint : `http://${opts.endpoint}`;
+    this.endpoint = new URL(raw.replace(/\/+$/, ""));
+    this.accessKey = opts.accessKey;
+    this.secretKey = opts.secretKey;
+    this.region = opts.region || DEFAULT_REGION;
+    this.partSize = opts.partSize && opts.partSize > 0 ? opts.partSize : DEFAULT_PART_SIZE;
+    this.multipartThreshold =
+      opts.multipartThreshold && opts.multipartThreshold > 0 ? opts.multipartThreshold : DEFAULT_MULTIPART_THRESHOLD;
+  }
+
+  async createBucket(bucket: string): Promise<void> {
+    const res = await this.request("PUT", `/${awsEncode(bucket)}`);
+    await ensureOk(res);
+  }
+
+  async deleteBucket(bucket: string): Promise<void> {
+    const res = await this.request("DELETE", `/${awsEncode(bucket)}`);
+    await ensureOk(res);
+  }
+
+  async put(bucket: string, key: string, data: Uint8Array | Buffer | string, opts: PutOptions = {}): Promise<ObjectInfo> {
+    const buf = typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data);
+    const contentType = opts.contentType || "application/octet-stream";
+    if (buf.byteLength >= this.multipartThreshold) {
+      return this.putBufferMultipart(bucket, key, buf, { ...opts, contentType });
+    }
+    const res = await this.request("PUT", objectPath(bucket, key), undefined, { "Content-Type": contentType }, buf);
+    await ensureOk(res);
+    opts.onProgress?.(buf.byteLength, buf.byteLength);
+    return {
+      key,
+      size: buf.byteLength,
+      etag: stripQuotes(res.headers.get("etag")),
+      contentType,
+    };
+  }
+
+  async putFile(bucket: string, key: string, filePath: string, opts: PutOptions = {}): Promise<ObjectInfo> {
+    const st = await stat(filePath);
+    const contentType = opts.contentType || "application/octet-stream";
+    const partSize = opts.partSize && opts.partSize > 0 ? opts.partSize : this.partSize;
+    const fh = await open(filePath, "r");
+    try {
+      if (st.size < this.multipartThreshold) {
+        const buf = Buffer.allocUnsafe(st.size);
+        await fh.read(buf, 0, st.size, 0);
+        return this.put(bucket, key, buf, { ...opts, contentType });
+      }
+      const uploadId = await this.initMultipart(bucket, key, contentType);
+      const parts: CompletedPart[] = [];
+      let offset = 0;
+      let partNumber = 1;
+      try {
+        while (offset < st.size) {
+          const len = Math.min(partSize, st.size - offset);
+          const chunk = Buffer.allocUnsafe(len);
+          await fh.read(chunk, 0, len, offset);
+          const part = await this.uploadPart(bucket, key, uploadId, partNumber++, chunk);
+          parts.push(part);
+          offset += len;
+          opts.onProgress?.(offset, st.size);
+        }
+        const info = await this.completeMultipart(bucket, key, uploadId, parts);
+        return { ...info, size: st.size, contentType };
+      } catch (err) {
+        await this.abortMultipart(bucket, key, uploadId).catch(() => {});
+        throw err;
+      }
+    } finally {
+      await fh.close();
+    }
+  }
+
+  async get(bucket: string, key: string): Promise<{ data: Buffer; info: ObjectInfo }> {
+    const res = await this.request("GET", objectPath(bucket, key));
+    await ensureOk(res);
+    const data = Buffer.from(await res.arrayBuffer());
+    return {
+      data,
+      info: {
+        key,
+        size: data.byteLength,
+        etag: stripQuotes(res.headers.get("etag")),
+        contentType: res.headers.get("content-type") || undefined,
+        lastModified: parseDate(res.headers.get("last-modified")),
+      },
+    };
+  }
+
+  async head(bucket: string, key: string): Promise<ObjectInfo> {
+    const res = await this.request("HEAD", objectPath(bucket, key));
+    await ensureOk(res);
+    return {
+      key,
+      size: Number(res.headers.get("content-length") || "0"),
+      etag: stripQuotes(res.headers.get("etag")),
+      contentType: res.headers.get("content-type") || undefined,
+      lastModified: parseDate(res.headers.get("last-modified")),
+    };
+  }
+
+  async delete(bucket: string, key: string): Promise<void> {
+    const res = await this.request("DELETE", objectPath(bucket, key));
+    await ensureOk(res);
+  }
+
+  async list(bucket: string, prefix = ""): Promise<ObjectInfo[]> {
+    const query: Record<string, string> = { "list-type": "2" };
+    if (prefix) query.prefix = prefix;
+    const res = await this.request("GET", `/${awsEncode(bucket)}`, query);
+    await ensureOk(res);
+    const xml = await res.text();
+    const out: ObjectInfo[] = [];
+    const blockRe = /<Contents>([\s\S]*?)<\/Contents>/g;
+    let m: RegExpExecArray | null;
+    while ((m = blockRe.exec(xml)) !== null) {
+      const b = m[1];
+      out.push({
+        key: xmlTag(b, "Key"),
+        size: Number(xmlTag(b, "Size") || "0"),
+        etag: stripQuotes(xmlTag(b, "ETag")),
+        lastModified: parseDate(xmlTag(b, "LastModified")),
+      });
+    }
+    return out;
+  }
+
+  // ---- 分片上传底层方法 ----
+
+  async initMultipart(bucket: string, key: string, contentType = "application/octet-stream"): Promise<string> {
+    const res = await this.request("POST", objectPath(bucket, key), { uploads: "" }, { "Content-Type": contentType });
+    await ensureOk(res);
+    const xml = await res.text();
+    const uploadId = xmlTag(xml, "UploadId");
+    if (!uploadId) throw new Error("arkos: empty UploadId");
+    return uploadId;
+  }
+
+  async uploadPart(bucket: string, key: string, uploadId: string, partNumber: number, data: Uint8Array | Buffer): Promise<CompletedPart> {
+    const buf = Buffer.from(data);
+    const res = await this.request(
+      "PUT",
+      objectPath(bucket, key),
+      { partNumber: String(partNumber), uploadId },
+      undefined,
+      buf,
+    );
+    await ensureOk(res);
+    return { partNumber, etag: stripQuotes(res.headers.get("etag")) };
+  }
+
+  async completeMultipart(bucket: string, key: string, uploadId: string, parts: CompletedPart[]): Promise<ObjectInfo> {
+    const body =
+      `<CompleteMultipartUpload>` +
+      parts.map((p) => `<Part><PartNumber>${p.partNumber}</PartNumber><ETag>"${stripQuotes(p.etag)}"</ETag></Part>`).join("") +
+      `</CompleteMultipartUpload>`;
+    const res = await this.request(
+      "POST",
+      objectPath(bucket, key),
+      { uploadId },
+      { "Content-Type": "application/xml" },
+      Buffer.from(body, "utf8"),
+    );
+    await ensureOk(res);
+    const xml = await res.text();
+    return { key, size: 0, etag: stripQuotes(xmlTag(xml, "ETag")) };
+  }
+
+  async abortMultipart(bucket: string, key: string, uploadId: string): Promise<void> {
+    const res = await this.request("DELETE", objectPath(bucket, key), { uploadId });
+    await ensureOk(res);
+  }
+
+  // ---- 预签名临时链接 ----
+
+  presignGet(bucket: string, key: string, expiresSeconds = 3600): string {
+    return this.presign("GET", bucket, key, expiresSeconds);
+  }
+
+  presignPut(bucket: string, key: string, expiresSeconds = 3600): string {
+    return this.presign("PUT", bucket, key, expiresSeconds);
+  }
+
+  private async putBufferMultipart(bucket: string, key: string, buf: Buffer, opts: PutOptions): Promise<ObjectInfo> {
+    const partSize = opts.partSize && opts.partSize > 0 ? opts.partSize : this.partSize;
+    const uploadId = await this.initMultipart(bucket, key, opts.contentType);
+    const parts: CompletedPart[] = [];
+    let offset = 0;
+    let partNumber = 1;
+    try {
+      while (offset < buf.byteLength) {
+        const end = Math.min(offset + partSize, buf.byteLength);
+        const part = await this.uploadPart(bucket, key, uploadId, partNumber++, buf.subarray(offset, end));
+        parts.push(part);
+        offset = end;
+        opts.onProgress?.(offset, buf.byteLength);
+      }
+      const info = await this.completeMultipart(bucket, key, uploadId, parts);
+      return { ...info, size: buf.byteLength, contentType: opts.contentType };
+    } catch (err) {
+      await this.abortMultipart(bucket, key, uploadId).catch(() => {});
+      throw err;
+    }
+  }
+
+  private presign(method: string, bucket: string, key: string, expiresSeconds: number): string {
+    const secs = expiresSeconds > 0 ? Math.floor(expiresSeconds) : 3600;
+    const { amzDate, dateStamp } = utcTimestamps();
+    const scope = `${dateStamp}/${this.region}/s3/aws4_request`;
+    const rawPath = objectPath(bucket, key);
+    const q: Record<string, string> = {
+      "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
+      "X-Amz-Credential": `${this.accessKey}/${scope}`,
+      "X-Amz-Date": amzDate,
+      "X-Amz-Expires": String(secs),
+      "X-Amz-SignedHeaders": "host",
+    };
+    const canonQuery = canonicalQuery(q);
+    const canonReq = [method, rawPath, canonQuery, `host:${this.endpoint.host}\n`, "host", "UNSIGNED-PAYLOAD"].join("\n");
+    const sts = ["AWS4-HMAC-SHA256", amzDate, scope, sha256Hex(canonReq)].join("\n");
+    const sig = hmac(signingKey(this.secretKey, dateStamp, this.region), sts).toString("hex");
+    return `${this.endpoint.origin}${rawPath}?${canonQuery}&X-Amz-Signature=${sig}`;
+  }
+
+  private async request(
+    method: string,
+    rawPath: string,
+    query?: Record<string, string>,
+    extraHeaders?: Record<string, string>,
+    body?: Buffer,
+  ): Promise<Response> {
+    const payloadHash = sha256Hex(body ?? Buffer.alloc(0));
+    const { amzDate, dateStamp } = utcTimestamps();
+    const scope = `${dateStamp}/${this.region}/s3/aws4_request`;
+    const canonQuery = query ? canonicalQuery(query) : "";
+    const canonHeaders = `host:${this.endpoint.host}\nx-amz-content-sha256:${payloadHash}\nx-amz-date:${amzDate}\n`;
+    const signedHeaders = "host;x-amz-content-sha256;x-amz-date";
+    const canonReq = [method, rawPath, canonQuery, canonHeaders, signedHeaders, payloadHash].join("\n");
+    const sts = ["AWS4-HMAC-SHA256", amzDate, scope, sha256Hex(canonReq)].join("\n");
+    const sig = hmac(signingKey(this.secretKey, dateStamp, this.region), sts).toString("hex");
+
+    const headers: Record<string, string> = {
+      ...(extraHeaders || {}),
+      "X-Amz-Date": amzDate,
+      "X-Amz-Content-Sha256": payloadHash,
+      Authorization: `AWS4-HMAC-SHA256 Credential=${this.accessKey}/${scope}, SignedHeaders=${signedHeaders}, Signature=${sig}`,
+    };
+    const url = `${this.endpoint.origin}${rawPath}${canonQuery ? `?${canonQuery}` : ""}`;
+    return fetch(url, { method, headers, body: body ? new Uint8Array(body) : undefined });
+  }
+}
+
+async function ensureOk(res: Response): Promise<void> {
+  if (res.ok) return;
+  const text = await res.text().catch(() => "");
+  throw new Error(`arkos: HTTP ${res.status}: ${text.trim()}`);
+}
+
+function objectPath(bucket: string, key: string): string {
+  const parts = key.replace(/^\/+/, "").split("/").map(awsEncode);
+  return `/${awsEncode(bucket)}/${parts.join("/")}`;
+}
+
+function awsEncode(s: string): string {
+  return encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+function canonicalQuery(q: Record<string, string>): string {
+  return Object.keys(q)
+    .sort()
+    .map((k) => `${awsEncode(k)}=${awsEncode(q[k])}`)
+    .join("&");
+}
+
+function utcTimestamps(): { amzDate: string; dateStamp: string } {
+  const iso = new Date().toISOString().replace(/[:-]|\.\d{3}/g, "");
+  return { amzDate: iso, dateStamp: iso.slice(0, 8) };
+}
+
+function sha256Hex(data: Buffer | string): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+function hmac(key: Buffer | string, data: string): Buffer {
+  return createHmac("sha256", key).update(data).digest();
+}
+
+function signingKey(secret: string, dateStamp: string, region: string): Buffer {
+  const kDate = hmac(`AWS4${secret}`, dateStamp);
+  const kRegion = hmac(kDate, region);
+  const kService = hmac(kRegion, "s3");
+  return hmac(kService, "aws4_request");
+}
+
+function stripQuotes(s: string | null | undefined): string {
+  return (s || "").replace(/^"+|"+$/g, "");
+}
+
+function parseDate(s: string | null | undefined): Date | undefined {
+  if (!s) return undefined;
+  const d = new Date(s);
+  return Number.isNaN(d.getTime()) ? undefined : d;
+}
+
+function xmlTag(xml: string, tag: string): string {
+  const m = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`).exec(xml);
+  return m ? m[1].replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"') : "";
+}
