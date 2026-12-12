@@ -37,7 +37,7 @@ export function baseName(key: string): string {
   return parts[parts.length - 1] || key;
 }
 
-const OFFICE_EXT = /\.(docx|xlsx|xls|csv)$/i;
+const OFFICE_EXT = /\.(docx|xlsx|xls|csv|pptx)$/i;
 const TEXT_EXT = /\.(txt|md|markdown|json|xml|yaml|yml|log|ini|conf|toml|csv|ts|tsx|js|jsx|go|py|java|sh|sql|css|scss|html)$/i;
 
 /** 浏览器里能直接打开预览的类型：图片、音视频、PDF、Word(.docx)、Excel(.xlsx/.xls/.csv)、文本 */

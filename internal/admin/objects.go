@@ -406,8 +406,10 @@ func (s *Server) download(c *gin.Context) {
 		if safe := inlineSafe(ct); safe != "" {
 			typ = "inline"
 			if safe == "application/pdf" {
-				// 浏览器的 PDF 阅读器本身是隔离的，套了沙箱策略反而显示不了。
+				// 浏览器的 PDF 阅读器本身是隔离的，套了沙箱策略反而显示不了；
+				// 同时允许控制台同源 iframe 嵌入预览（覆盖全局的 X-Frame-Options: DENY）。
 				sandbox = false
+				h.Set("X-Frame-Options", "SAMEORIGIN")
 			}
 		}
 	}

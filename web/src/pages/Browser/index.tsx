@@ -1,17 +1,27 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
+  AudioOutlined,
   CloudUploadOutlined,
   CopyOutlined,
   DeleteOutlined,
   FileAddOutlined,
+  FileExcelOutlined,
+  FileImageOutlined,
+  FileMarkdownOutlined,
   FileOutlined,
+  FilePdfOutlined,
+  FilePptOutlined,
+  FileTextOutlined,
+  FileWordOutlined,
+  FileZipOutlined,
   FolderAddOutlined,
   FolderOutlined,
   FolderOpenOutlined,
   LinkOutlined,
   ReloadOutlined,
   SearchOutlined,
+  VideoCameraOutlined,
 } from "@ant-design/icons";
 import {
   Button,
@@ -52,6 +62,42 @@ const EXPIRY_OPTIONS = [
 ];
 
 const isDir = (key: string) => key.endsWith("/");
+
+function renderFileIcon(contentType: string, key: string): React.ReactNode {
+  const ct = (contentType || "").toLowerCase();
+  const ext = (key.split(".").pop() || "").toLowerCase();
+  if (ct.startsWith("image/") || /^(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/.test(ext)) {
+    return <FileImageOutlined className="obj-icon" style={{ color: "#38bdf8" }} />;
+  }
+  if (ct === "application/pdf" || ext === "pdf") {
+    return <FilePdfOutlined className="obj-icon" style={{ color: "#ef4444" }} />;
+  }
+  if (ct.includes("wordprocessingml") || ext === "doc" || ext === "docx") {
+    return <FileWordOutlined className="obj-icon" style={{ color: "#2563eb" }} />;
+  }
+  if (ct.includes("spreadsheetml") || ct === "application/vnd.ms-excel" || /^(xlsx|xls|csv)$/.test(ext)) {
+    return <FileExcelOutlined className="obj-icon" style={{ color: "#16a34a" }} />;
+  }
+  if (ct.includes("presentationml") || ct === "application/vnd.ms-powerpoint" || ext === "ppt" || ext === "pptx") {
+    return <FilePptOutlined className="obj-icon" style={{ color: "#ea580c" }} />;
+  }
+  if (ct === "text/markdown" || ext === "md" || ext === "markdown") {
+    return <FileMarkdownOutlined className="obj-icon" style={{ color: "#a855f7" }} />;
+  }
+  if (ct.startsWith("video/") || /^(mp4|webm|mov|mkv|avi|flv)$/.test(ext)) {
+    return <VideoCameraOutlined className="obj-icon" style={{ color: "#6366f1" }} />;
+  }
+  if (ct.startsWith("audio/") || /^(mp3|wav|ogg|flac|aac|m4a)$/.test(ext)) {
+    return <AudioOutlined className="obj-icon" style={{ color: "#ec4899" }} />;
+  }
+  if (/^(zip|tar|gz|tgz|rar|7z|bz2|xz)$/.test(ext) || ct.includes("zip") || ct.includes("compressed")) {
+    return <FileZipOutlined className="obj-icon" style={{ color: "#d97706" }} />;
+  }
+  if (ct.startsWith("text/") || ct.includes("json") || ct.includes("xml") || /^(txt|json|xml|yaml|yml|log|ini|conf|ts|tsx|js|jsx|go|py|java|sh|sql|css|html)$/.test(ext)) {
+    return <FileTextOutlined className="obj-icon" style={{ color: "#64748b" }} />;
+  }
+  return <FileOutlined className="obj-icon obj-icon-file" />;
+}
 
 // 表格里的一行：文件是完整的对象；文件夹来自 prefixes，只有一个带结尾 / 的 key
 type Row = Pick<StoreObject, "key" | "size" | "contentType" | "lastModified"> & { dir: boolean };
@@ -355,7 +401,7 @@ const Browser: React.FC = () => {
         }
         return (
           <span className="obj-name" onClick={() => clickObject(row)}>
-            <FileOutlined className="obj-icon obj-icon-file" />
+            {renderFileIcon(row.contentType || "", row.key)}
             <span className={search ? "mono" : undefined}>{label}</span>
           </span>
         );
