@@ -37,12 +37,21 @@ export function baseName(key: string): string {
   return parts[parts.length - 1] || key;
 }
 
-/** 浏览器里能直接打开预览的类型：图片、音视频、PDF、文本 */
-export function isPreviewable(contentType: string): boolean {
+const OFFICE_EXT = /\.(docx|xlsx|xls|csv)$/i;
+const TEXT_EXT = /\.(txt|md|markdown|json|xml|yaml|yml|log|ini|conf|toml|csv|ts|tsx|js|jsx|go|py|java|sh|sql|css|scss|html)$/i;
+
+/** 浏览器里能直接打开预览的类型：图片、音视频、PDF、Word(.docx)、Excel(.xlsx/.xls/.csv)、文本 */
+export function isPreviewable(contentType: string, key = ""): boolean {
   return (
     /^(image|audio|video)\//.test(contentType) ||
     contentType === "application/pdf" ||
     /^text\//.test(contentType) ||
-    contentType === "application/json"
+    contentType === "application/json" ||
+    contentType === "application/xml" ||
+    contentType === "application/vnd.openxmlformats-officedocument.wordprocessingml.document" ||
+    contentType === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" ||
+    contentType === "application/vnd.ms-excel" ||
+    OFFICE_EXT.test(key) ||
+    TEXT_EXT.test(key)
   );
 }

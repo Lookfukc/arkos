@@ -9,6 +9,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -231,9 +232,10 @@ func (s *Server) copyObject(c *gin.Context) {
 }
 
 type presignIn struct {
-	Key       string `json:"key"`
-	Method    string `json:"method"` // GET（下载，默认）或 PUT（上传）
-	ExpiresIn int    `json:"expiresIn"`
+	Key         string `json:"key"`
+	Method      string `json:"method"`      // GET（默认）或 PUT（上传）
+	Disposition string `json:"disposition"` // GET 时可选：inline（浏览器直接打开）或 attachment（强制下载）
+	ExpiresIn   int    `json:"expiresIn"`
 }
 
 // presign 生成一条带签名的分享链接。链接用的是数据口的地址和「公开读」无关，
@@ -255,6 +257,11 @@ func (s *Server) presign(c *gin.Context) {
 		httpx.Fail(c, httpx.Invalid("method 只支持 GET 或 PUT"))
 		return
 	}
+	disp := strings.ToLower(strings.TrimSpace(in.Disposition))
+	if disp != "" && disp != "inline" && disp != "attachment" {
+		httpx.Fail(c, httpx.Invalid("disposition 只支持 inline 或 attachment"))
+		return
+	}
 	expires := defaultPresignTTL
 	if in.ExpiresIn > 0 {
 		if in.ExpiresIn > int(maxPresignTTL.Seconds()) {
@@ -265,14 +272,21 @@ func (s *Server) presign(c *gin.Context) {
 	}
 	name := bucketName(c)
 	raw := strings.TrimRight(s.s3URL(c), "/") + "/" + name + "/" + pathEscape(in.Key)
+	if method == http.MethodGet && disp != "" {
+		val := disp
+		if disp == "attachment" {
+			val = mime.FormatMediaType("attachment", map[string]string{"filename": path.Base(in.Key)})
+		}
+		raw += "?response-content-disposition=" + url.QueryEscape(val)
+	}
 	now := s.now()
-	url, err := s3.Presign(method, raw, consoleAccessKey, s.ConsoleSecret(), s.cfg.Region, expires, now)
+	u, err := s3.Presign(method, raw, consoleAccessKey, s.ConsoleSecret(), s.cfg.Region, expires, now)
 	if err != nil {
 		s.fail(c, err)
 		return
 	}
 	s.audit(c, "生成分享链接", name+"/"+in.Key, fmt.Sprintf("%s，%s 过期", method, now.Add(expires).Format(time.RFC3339)))
-	httpx.OK(c, gin.H{"url": url, "expiresAt": now.Add(expires).Format(time.RFC3339), "expiresIn": int(expires.Seconds())})
+	httpx.OK(c, gin.H{"url": u, "expiresAt": now.Add(expires).Format(time.RFC3339), "expiresIn": int(expires.Seconds())})
 }
 
 // pathEscape 按对象存储的惯例转义路径里的对象名：逐字节转义，只放过 / 和 RFC 3986 的非保留字符。

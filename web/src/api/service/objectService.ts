@@ -37,9 +37,9 @@ const objectService = {
     return http.post<StoreObject>(`${base(bucket)}/copy`, data);
   },
 
-  /** 生成预签名链接：拿到链接的人不用登录，在有效期内可以下载（GET）或上传（PUT）这个对象 */
-  presign(bucket: string, key: string, method: "GET" | "PUT", expiresIn?: number) {
-    return http.post<PresignResult>(`${base(bucket)}/presign`, { key, method, expiresIn });
+  /** 生成预签名链接：拿到链接的人不用登录，在有效期内可以浏览（GET+inline）、下载（GET+attachment）或上传（PUT）这个对象 */
+  presign(bucket: string, key: string, method: "GET" | "PUT", expiresIn?: number, disposition?: "inline" | "attachment") {
+    return http.post<PresignResult>(`${base(bucket)}/presign`, { key, method, expiresIn, disposition });
   },
 
   /** 申请一张下载票（60 秒有效），浏览器凭票直接访问 downloadURL，不用带登录态 */

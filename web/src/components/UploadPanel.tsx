@@ -12,13 +12,13 @@ const UploadPanel: React.FC = () => {
   const clearFinished = useUploadStore((s) => s.clearFinished);
   const [open, setOpen] = useState(true);
 
-  // 全部传完、没有失败的，过两秒就把明细收起来只留标题行，免得一直挡着页面右下角
+  // 全部传完、没有失败的，过 3 秒自动清除已完成任务，整条浮层消失不挡界面
   const allDone = items.length > 0 && items.every((i) => i.status === "done");
   useEffect(() => {
     if (!allDone) return;
-    const timer = window.setTimeout(() => setOpen(false), 2000);
+    const timer = window.setTimeout(() => clearFinished(), 3000);
     return () => window.clearTimeout(timer);
-  }, [allDone]);
+  }, [allDone, clearFinished]);
 
   if (!items.length) return null;
 

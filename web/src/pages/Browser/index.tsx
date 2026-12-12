@@ -32,6 +32,7 @@ import {
 } from "antd";
 import bucketService from "@/api/service/bucketService";
 import objectService from "@/api/service/objectService";
+import overviewService from "@/api/service/overviewService";
 import Preview from "@/components/Preview";
 import type { Bucket, ObjectPage, StoreObject } from "@/types";
 import { UPLOADED_EVENT, enqueue } from "@/utils/uploader";
@@ -81,6 +82,7 @@ const Browser: React.FC = () => {
   const [messageApi, contextHolder] = message.useMessage();
 
   const [info, setInfo] = useState<Bucket | null>(null);
+  const [s3Endpoint, setS3Endpoint] = useState("");
   const [rows, setRows] = useState<Row[]>([]);
   // 「加载更多」接在后面的那部分
   const [extra, setExtra] = useState<Row[]>([]);
@@ -151,6 +153,12 @@ const Browser: React.FC = () => {
   useEffect(() => {
     void fetchList();
   }, [fetchList]);
+
+  useEffect(() => {
+    overviewService.get().then((res) => {
+      if (res?.code === 200 && res.data?.s3Endpoint) setS3Endpoint(res.data.s3Endpoint);
+    });
+  }, []);
 
   useEffect(() => {
     if (!bucket) return;
@@ -248,18 +256,37 @@ const Browser: React.FC = () => {
   };
 
   // 点文件名：能预览的就地预览，不能的直接下载
-  const clickObject = (obj: Row) => void openObject(obj, isPreviewable(obj.contentType || ""));
+  const clickObject = (obj: Row) => void openObject(obj, isPreviewable(obj.contentType || "", obj.key));
 
   // ===== 分享链接 =====
-  const share = async (obj: Row, method: "GET" | "PUT") => {
-    const res = await objectService.presign(bucket, obj.key, method, expiry);
-    if (res?.code !== 200 || !res.data) {
-      messageApi.error(res?.msg || "生成链接失败");
-      return;
+  const share = async (obj: Row, kind: "PUBLIC" | "VIEW" | "DOWNLOAD" | "PUT") => {
+    let url = "";
+    if (kind === "PUBLIC") {
+      const base = (s3Endpoint || `${window.location.protocol}//${window.location.hostname}:9000`).replace(/\/+$/, "");
+      const encodedKey = obj.key.split("/").map(encodeURIComponent).join("/");
+      url = `${base}/${encodeURIComponent(bucket)}/${encodedKey}`;
+    } else {
+      const method = kind === "PUT" ? "PUT" : "GET";
+      const disposition = kind === "VIEW" ? "inline" : kind === "DOWNLOAD" ? "attachment" : undefined;
+      const res = await objectService.presign(bucket, obj.key, method, expiry, disposition);
+      if (res?.code !== 200 || !res.data) {
+        messageApi.error(res?.msg || "生成链接失败");
+        return;
+      }
+      url = res.data.url;
     }
-    const copied = await copyText(res.data.url);
-    if (copied) messageApi.success("链接已复制。到期之前，谁拿到都能用");
-    else Modal.info({ title: "链接没能自动复制", content: <Typography.Paragraph className="mono">{res.data.url}</Typography.Paragraph> });
+    const copied = await copyText(url);
+    if (copied) {
+      messageApi.success(
+        kind === "PUBLIC"
+          ? "公开直链已复制（永久有效，无需签名）"
+          : kind === "VIEW"
+            ? "浏览链接已复制（浏览器打开可直接查看）"
+            : "链接已复制。到期之前，谁拿到都能用",
+      );
+    } else {
+      Modal.info({ title: "链接没能自动复制", content: <Typography.Paragraph className="mono">{url}</Typography.Paragraph> });
+    }
   };
 
   // ===== 复制 / 移动 =====
@@ -366,7 +393,7 @@ const Browser: React.FC = () => {
           </Button>
         ) : (
           <Space size={0}>
-            {isPreviewable(row.contentType || "") && (
+            {isPreviewable(row.contentType || "", row.key) && (
               <Button type="link" size="small" onClick={() => void openObject(row, true)}>
                 预览
               </Button>
@@ -378,10 +405,12 @@ const Browser: React.FC = () => {
               trigger={["click"]}
               menu={{
                 items: [
-                  { key: "GET", label: "下载链接（谁拿到都能下载）" },
+                  ...(info?.publicRead ? [{ key: "PUBLIC", label: "公开直链（永久有效，可直接当外链）" }] : []),
+                  { key: "VIEW", label: "浏览链接（浏览器直接打开看图/PDF）" },
+                  { key: "DOWNLOAD", label: "下载链接（强制下载文件）" },
                   { key: "PUT", label: "上传链接（谁拿到都能覆盖这个文件）" },
                 ],
-                onClick: ({ key }) => void share(row, key === "PUT" ? "PUT" : "GET"),
+                onClick: ({ key }) => void share(row, key as "PUBLIC" | "VIEW" | "DOWNLOAD" | "PUT"),
               }}
             >
               <Button type="link" size="small" icon={<LinkOutlined />}>
