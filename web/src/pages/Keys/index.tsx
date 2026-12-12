@@ -214,8 +214,8 @@ const Keys: React.FC = () => {
             编辑
           </Button>
           <Popconfirm
-            title="删除这把密钥？"
-            description="用它访问的程序会立刻失败。"
+            title="确认删除该访问密钥？"
+            description="删除后该密钥将立即失效。"
             okText="删除"
             okButtonProps={{ danger: true }}
             cancelText="取消"
@@ -237,9 +237,9 @@ const Keys: React.FC = () => {
         <div>
           <h2>访问密钥</h2>
           {superUser ? (
-            <p>程序（S3 客户端、SDK）靠它来读写存储桶，不能用来登录控制台。</p>
+            <p>用于 S3 客户端及 SDK 访问对象存储接口，不用于控制台登录。</p>
           ) : (
-            <p>程序（S3 客户端、SDK）靠它来读写存储桶。你能签发的权限不能超出你自己的权限。</p>
+            <p>用于 S3 客户端及 SDK 访问对象存储接口，签发权限不可超出当前账号权限。</p>
           )}
         </div>
         <Space>
@@ -284,7 +284,7 @@ const Keys: React.FC = () => {
           <Form.Item
             label="名称"
             name="name"
-            extra="写清楚是哪个程序在用，比如「相册后端」「备份脚本」。"
+            extra="用于标识调用方，例如 media-service、backup-job。"
             rules={[{ max: 64, message: "名称最多 64 个字" }]}
           >
             <Input placeholder="用途说明" />

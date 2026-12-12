@@ -4,7 +4,7 @@ import { RouterProvider } from "react-router-dom";
 import router from "./router";
 import { ThemeProvider, useThemeContext } from "./contexts/ThemeContext";
 
-// antd 主题随全局主题切换 深空深色 / 极光浅色
+// Ant Design 主题配置，随全局亮/暗主题切换。
 function ThemedApp() {
   const { isDark } = useThemeContext();
 
@@ -15,21 +15,25 @@ function ThemedApp() {
         algorithm: isDark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
         token: isDark
           ? {
-              colorPrimary: "#1E9AF5",
-              borderRadius: 8,
-              // 暗色基调向深空蓝靠拢
-              colorBgContainer: "#0d1a2e",
-              colorBgElevated: "#10203a",
-              colorBgLayout: "#060d1a",
-              colorBorder: "rgba(30, 154, 245, 0.25)",
-              colorBorderSecondary: "rgba(30, 154, 245, 0.14)",
-              colorText: "#eaf1fe",
-              colorTextSecondary: "rgba(234, 241, 254, 0.65)",
+              colorPrimary: "#3b82f6",
+              borderRadius: 6,
+              colorBgContainer: "#181b20",
+              colorBgElevated: "#1f2329",
+              colorBgLayout: "#111317",
+              colorBorder: "#2b303a",
+              colorBorderSecondary: "#232730",
+              colorText: "#e5e7eb",
+              colorTextSecondary: "#9ca3af",
             }
           : {
-              colorPrimary: "#1E9AF5",
-              borderRadius: 8,
-              colorBgLayout: "#f5f7fb",
+              colorPrimary: "#2563eb",
+              borderRadius: 6,
+              colorBgContainer: "#ffffff",
+              colorBgLayout: "#f7f8fa",
+              colorBorder: "#e5e7eb",
+              colorBorderSecondary: "#f0f1f3",
+              colorText: "#1f2937",
+              colorTextSecondary: "#6b7280",
             },
       }}
     >

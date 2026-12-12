@@ -157,8 +157,8 @@ const Groups: React.FC = () => {
             编辑
           </Button>
           <Popconfirm
-            title={`删除用户组「${row.name}」？`}
-            description="成员会失去这个组给的权限，名下超出剩余权限的访问密钥会被自动停用。"
+            title={`确认删除用户组「${row.name}」？`}
+            description="删除后成员将失去该组权限，名下超出剩余权限的访问密钥将被停用。"
             okText="删除"
             okButtonProps={{ danger: true }}
             cancelText="取消"
@@ -179,7 +179,7 @@ const Groups: React.FC = () => {
       <div className="page-head">
         <div>
           <h2>用户组</h2>
-          <p>把同一份授权发给一组人。成员最终能做什么，取他自己直接授权和所属各个组授权的并集。</p>
+          <p>管理用户组及批量授权策略，成员最终权限为个人授权与所属组授权的并集。</p>
         </div>
         <Space>
           <Button icon={<ReloadOutlined />} onClick={() => void load()} loading={loading}>
@@ -234,14 +234,14 @@ const Groups: React.FC = () => {
               <Input placeholder="例如 ops" autoFocus />
             </Form.Item>
             <Form.Item label="说明" name="description" rules={[{ max: 128, message: "说明最多 128 个字" }]} style={{ flex: 1 }}>
-              <Input placeholder="这个组是做什么的" />
+              <Input placeholder="组说明（可选）" />
             </Form.Item>
           </Space>
           <Form.Item label="成员">
             <Form.Item name="memberIds" noStyle>
               <Select
                 mode="multiple"
-                placeholder="选要加进这个组的普通用户"
+                placeholder="选择成员"
                 options={memberOptions}
                 optionFilterProp="label"
                 maxTagCount="responsive"

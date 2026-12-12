@@ -128,8 +128,8 @@ const Account: React.FC = () => {
               保存新密码
             </Button>
             <Popconfirm
-              title="确定让所有设备退出登录？"
-              description="当前浏览器也会立即退出，需要重新输入密码登录。"
+              title="确认强制下线所有设备？"
+              description="操作后当前会话也将立即退出，需重新登录。"
               okText="全部退出"
               cancelText="取消"
               onConfirm={onLogoutAll}

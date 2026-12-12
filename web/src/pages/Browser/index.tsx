@@ -551,7 +551,7 @@ const Browser: React.FC = () => {
                         value={expiry}
                         options={EXPIRY_OPTIONS}
                         onChange={changeExpiry}
-                        title="点「链接」生成的分享地址，到这个时间就失效"
+                        title="预签名下载链接有效期"
                     />
                     <Button icon={<ReloadOutlined/>} onClick={reload} loading={loading}>
                         刷新
@@ -579,7 +579,7 @@ const Browser: React.FC = () => {
                         <Input
                             allowClear
                             prefix={<SearchOutlined/>}
-                            placeholder="按文件名开头搜索（含子目录）"
+                            placeholder="按前缀搜索"
                             value={searchInput}
                             onChange={(e) => setSearchInput(e.target.value)}
                             style={{width: 260}}
@@ -615,7 +615,7 @@ const Browser: React.FC = () => {
                     <Input
                         allowClear
                         prefix={<SearchOutlined/>}
-                        placeholder="按文件名开头搜索（含子目录）"
+                        placeholder="按前缀搜索"
                         value={searchInput}
                         onChange={(e) => setSearchInput(e.target.value)}
                         style={{width: 260}}

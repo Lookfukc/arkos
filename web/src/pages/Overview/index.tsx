@@ -157,7 +157,7 @@ const Overview: React.FC = () => {
                   title: "名称",
                   dataIndex: "name",
                   render: (name: string) => (
-                    <Tooltip title="点进去浏览文件">
+                    <Tooltip title="浏览对象">
                       <span className="obj-name">
                         <DatabaseOutlined />
                         <span>{name}</span>

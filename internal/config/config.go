@@ -1,5 +1,4 @@
-// Package config 读取运行配置。全部来自环境变量（与 MinIO 的做法一致，不依赖配置文件），
-// 容器里一个镜像加几个 ARKOS_* 变量即可运行。
+// Package config 负责从环境变量加载并校验 arkos 运行时配置。
 package config
 
 import (

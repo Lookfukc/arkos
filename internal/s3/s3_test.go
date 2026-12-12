@@ -167,7 +167,7 @@ const (
 
 func TestCanonicalRequestShape(t *testing.T) {
 	// 规范请求的拼法：方法、路径、查询串、各签名的头（值两端空白去掉、连续空白压成一个）、
-	// 空行、签名头的名单、载荷哈希。与真实客户端是否一致由 minio_client_test.go 用 minio-go 对拍。
+	// 校验规范请求（空行、签名头列表、载荷哈希）；与第三方 S3 客户端的兼容对拍见集成测试。
 	now, _ := time.Parse(time.RFC3339, awsExampleTime)
 	r := httptest.NewRequest(http.MethodGet, "http://example.amazonaws.com/test.txt", nil)
 	r.Header.Set("Range", "bytes=0-9")

@@ -2,7 +2,7 @@
 
 `sdk/` 目录提供 **Go、TypeScript/JS、NestJS、Python、Java 8+** 五套 `arkos` 专属客户端 SDK：
 
-- **零第三方依赖**：不依赖 MinIO，也不依赖庞大的 AWS SDK，全部基于各语言标准库实现 SigV4 签名与 HTTP 通信；
+- **零第三方依赖**：不依赖外部对象存储 SDK，全部基于各语言标准库实现 SigV4 签名与 HTTP 通信；
 - **大文件自动分片**：`Put` / `PutFile` 超过阈值（默认 16 MB，可配置）自动走分片上传（Multipart Upload），失败自动中止清理残余分片；
 - **一步建桶并授权**：在 `Options` 中传入管理口地址与管理员账号后，即可直接调用 `CreateKey` / `CreateBucketWithKey` 一步完成建桶 + 签发专属访问密钥。
 

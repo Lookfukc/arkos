@@ -253,8 +253,8 @@ const Users: React.FC = () => {
           </Button>
           {me?.id !== row.id && (
             <Popconfirm
-              title={`删除用户「${row.userName}」？`}
-              description="对方的所有登录会立刻失效，名下的访问密钥会一并删除。"
+              title={`确认删除用户「${row.userName}」？`}
+              description="删除后该用户的所有会话将立即失效，名下访问密钥将一并删除。"
               okText="删除"
               okButtonProps={{ danger: true }}
               cancelText="取消"
@@ -288,7 +288,7 @@ const Users: React.FC = () => {
       <div className="page-head">
         <div>
           <h2>用户管理</h2>
-          <p>能登录控制台的人。超级管理员什么都能做；普通用户只能看到被授权的存储桶。程序访问 S3 接口请用「访问密钥」。</p>
+          <p>管理控制台登录账号与角色权限。</p>
         </div>
         <Space>
           <Button icon={<ReloadOutlined />} onClick={() => void load()} loading={loading}>
@@ -346,7 +346,7 @@ const Users: React.FC = () => {
           <Form.Item
             label="登录名"
             name="userName"
-            extra="3–32 位，小写字母、数字、点、下划线、短横线，以字母或数字开头。创建后不能改。"
+            extra="3–32 位小写字母、数字、点、下划线或短横线，以字母或数字开头，创建后不可修改。"
             normalize={(v: string) => v.trim().toLowerCase()}
             rules={[
               { required: true, message: "请输入登录名" },
@@ -358,7 +358,7 @@ const Users: React.FC = () => {
           <Form.Item
             label="初始密码"
             name="password"
-            extra="至少 8 位。对方首次登录时必须改掉。把密码通过安全的方式告诉对方。"
+            extra="至少 8 位字符，首次登录须修改密码。"
             rules={[
               { required: true, message: "请输入初始密码" },
               { min: 8, message: "密码至少 8 位" },
