@@ -1,5 +1,19 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
-  <rect width="64" height="64" rx="14" fill="#0F172A"/>
-  <path d="M32 12 50 22v20L32 52 14 42V22z" fill="none" stroke="#38BDF8" stroke-width="3" stroke-linejoin="round"/>
-  <path d="M14 22 32 32l18-10M32 32v20" fill="none" stroke="#38BDF8" stroke-width="3" stroke-linejoin="round"/>
+  <defs>
+    <linearGradient id="arkos-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="arkos-top" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.98"/>
+      <stop offset="100%" stop-color="#BAE6FD" stop-opacity="0.92"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#arkos-bg)"/>
+  <!-- 立体存储立方体（方舟核心） -->
+  <polygon points="32,11 51,21.5 32,32 13,21.5" fill="url(#arkos-top)"/>
+  <polygon points="13,24 30.5,33.5 30.5,52.5 13,43" fill="#FFFFFF" fill-opacity="0.72"/>
+  <polygon points="51,24 33.5,33.5 33.5,52.5 51,43" fill="#FFFFFF" fill-opacity="0.46"/>
+  <!-- 居中极简 A 字存储槽标识 -->
+  <path d="M25.5 22.2 L32 15.8 L38.5 22.2 M28.2 20.6 L35.8 20.6" fill="none" stroke="#0369A1" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

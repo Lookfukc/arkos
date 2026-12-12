@@ -50,6 +50,7 @@ const HOME_TAB: TabItem = { key: "/overview", label: "概览", closable: false }
 // 路径 → 标签标题；不认识的路径不开标签
 function titleOf(pathname: string): string | undefined {
   if (pathname === HOME_TAB.key) return HOME_TAB.label;
+  if (pathname === "/account") return "个人中心";
   const nav = NAV.find((n) => n.key === pathname);
   if (nav) return nav.label;
   const bucket = /^\/buckets\/([^/]+)$/.exec(pathname);
@@ -137,7 +138,8 @@ const Container: React.FC = () => {
   return (
     <Layout className="container-layout">
       <Header className="container-header">
-        <div className="header-left">
+        <div className="header-left" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <img src="/logo.svg" alt="arkos" style={{ width: 26, height: 26, borderRadius: 6 }} />
           <span className="logo-text">arkos 控制台</span>
         </div>
         <div className="header-right">
@@ -155,10 +157,10 @@ const Container: React.FC = () => {
             menu={{
               items: [
                 {
-                  key: "password",
-                  icon: <KeyOutlined />,
-                  label: "修改密码",
-                  onClick: () => navigate("/change-password"),
+                  key: "account",
+                  icon: <UserOutlined />,
+                  label: "个人中心",
+                  onClick: () => navigate("/account"),
                 },
                 { type: "divider" },
                 { key: "logout", icon: <LogoutOutlined />, label: "退出登录", onClick: onLogout },

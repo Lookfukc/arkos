@@ -84,7 +84,11 @@ const Login: React.FC = () => {
 
       <main className="login-main">
         <div className="login-brand anim anim-1">
-          <div className="brand-mark">A</div>
+          <img
+            src="/logo.svg"
+            alt="arkos"
+            style={{ width: 52, height: 52, borderRadius: 12, boxShadow: "0 8px 24px rgba(14, 165, 233, 0.35)" }}
+          />
           <span className="brand-name">arkos 控制台</span>
         </div>
 

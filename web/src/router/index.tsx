@@ -16,6 +16,7 @@ const Users = lazy(() => import("@/pages/Users"));
 const Groups = lazy(() => import("@/pages/Groups"));
 const LoginLogs = lazy(() => import("@/pages/LoginLogs"));
 const OpLogs = lazy(() => import("@/pages/OpLogs"));
+const Account = lazy(() => import("@/pages/Account"));
 const ChangePassword = lazy(() => import("@/pages/ChangePassword"));
 
 const router = createBrowserRouter([
@@ -36,6 +37,7 @@ const router = createBrowserRouter([
       { path: "groups", element: <SuperRoute><Groups /></SuperRoute> },
       { path: "logins", element: <LoginLogs /> },
       { path: "ops", element: <OpLogs /> },
+      { path: "account", element: <Account /> },
     ],
   },
   // 改密码要登录之后才能进；被强制改密的人在这里改完再回控制台
