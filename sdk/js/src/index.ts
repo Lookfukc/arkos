@@ -1,6 +1,9 @@
 import { createHash, createHmac } from "node:crypto";
 import { open, stat } from "node:fs/promises";
 
+export { ArkosAdminClient } from "./admin.js";
+export type { ArkosAdminOptions, CreatedKey, CreateKeyRequest, Grant } from "./admin.js";
+
 export const DEFAULT_REGION = "us-east-1";
 export const DEFAULT_PART_SIZE = 8 * 1024 * 1024; // 8 MB
 export const DEFAULT_MULTIPART_THRESHOLD = 16 * 1024 * 1024; // 16 MB

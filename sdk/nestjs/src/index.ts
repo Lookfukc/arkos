@@ -115,4 +115,5 @@ export class ArkosModule {
   }
 }
 
-export { ArkosClient, ArkosOptions, CompletedPart, ObjectInfo, PutOptions };
+export { ArkosAdminClient, ArkosClient, ArkosOptions, CompletedPart, ObjectInfo, PutOptions } from "@arkos/sdk";
+export type { ArkosAdminOptions, CreatedKey, CreateKeyRequest, Grant } from "@arkos/sdk";

@@ -114,5 +114,14 @@ import java.nio.file.Path;
 ArkosClient client = new ArkosClient("http://127.0.0.1:9000", "ACCESS_KEY", "SECRET_KEY");
 client.putFile("assets", "docs/report.pdf", Path.of("./report.pdf"), "application/pdf");
 byte[] data = client.get("assets", "docs/report.pdf");
-String url = client.presignGet("assets", "docs/report.pdf", 3600);
-```
+## 6. 代码一步建桶 + 创建访问密钥（AdminClient）
+
+数据口（`:9000`）不暴露管理接口；如需在业务初始化脚本或后台服务中**用代码同时创建存储桶并签发专属授权密钥**，使用各语言内置的 `AdminClient` 连接管理口（默认 `http://127.0.0.1:9001`）：
+
+- **Go**：`arkos.NewAdmin("http://127.0.0.1:9001", "admin", "password").CreateBucketWithKey(ctx, "app-uploads", "app-uploads-rw", "readwrite", false, 100*1024*1024, 30)`
+- **TypeScript / JS / NestJS**：`new ArkosAdminClient({ endpoint: "http://127.0.0.1:9001", username: "admin", password: "..." }).createBucketWithKey("app-uploads", { perm: "readwrite", expiresDays: 30 })`
+- **Python**：`ArkosAdminClient("http://127.0.0.1:9001", "admin", "...").create_bucket_with_key("app-uploads", perm="readwrite", expires_days=30)`
+- **Java**：`new ArkosAdminClient("http://127.0.0.1:9001", "admin", "...").createBucketWithKey("app-uploads", "app-uploads-rw", "readwrite", false, 0, 30)`
+
+返回值中包含该密钥的 `AccessKey` 与一次性 `SecretKey`，可直接传给 `ArkosClient` 连接数据口 `:9000` 上传/下载文件。
+
