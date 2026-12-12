@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"gitee.com/xie-fanlei/arkos/internal/store"
+	"arkos/internal/store"
 )
 
 // 访问令牌是 HS256 的 JWT，载荷 { sid 会话, uid 账号, tv 密码版本, exp 过期时刻 }。

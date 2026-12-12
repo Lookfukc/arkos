@@ -5,7 +5,7 @@ import (
 	"net/url"
 	"strconv"
 
-	"gitee.com/xie-fanlei/arkos/internal/store"
+	"arkos/internal/store"
 )
 
 // maxParts 是一个分片上传最多能有的分片数。

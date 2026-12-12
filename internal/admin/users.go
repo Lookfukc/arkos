@@ -10,8 +10,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
 
-	"gitee.com/xie-fanlei/arkos/internal/httpx"
-	"gitee.com/xie-fanlei/arkos/internal/store"
+	"arkos/internal/httpx"
+	"arkos/internal/store"
 )
 
 // userNameRule 是管理员用户名的规则，写出来是给报错信息用的。

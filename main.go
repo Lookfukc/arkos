@@ -18,12 +18,12 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"gitee.com/xie-fanlei/arkos/internal/admin"
-	"gitee.com/xie-fanlei/arkos/internal/config"
-	"gitee.com/xie-fanlei/arkos/internal/console"
-	"gitee.com/xie-fanlei/arkos/internal/logging"
-	"gitee.com/xie-fanlei/arkos/internal/s3"
-	"gitee.com/xie-fanlei/arkos/internal/store"
+	"arkos/internal/admin"
+	"arkos/internal/config"
+	"arkos/internal/console"
+	"arkos/internal/logging"
+	"arkos/internal/s3"
+	"arkos/internal/store"
 )
 
 // version 是版本号。构建时可以用 -ldflags "-X main.version=..." 覆盖，Dockerfile 里就是这样做的。

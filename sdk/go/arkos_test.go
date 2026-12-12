@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"gitee.com/xie-fanlei/arkos/internal/s3"
-	"gitee.com/xie-fanlei/arkos/internal/store"
-	arkos "gitee.com/xie-fanlei/arkos/sdk/go"
+	"arkos/internal/s3"
+	"arkos/internal/store"
+	arkos "arkos/sdk/go"
 )
 
 func startTestServer(t *testing.T) (*httptest.Server, string, string) {

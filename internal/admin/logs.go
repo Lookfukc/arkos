@@ -3,7 +3,7 @@ package admin
 import (
 	"github.com/gin-gonic/gin"
 
-	"gitee.com/xie-fanlei/arkos/internal/httpx"
+	"arkos/internal/httpx"
 )
 
 // loginLogs 分页列出登录记录（新的在前）。普通用户只看得到自己的记录。

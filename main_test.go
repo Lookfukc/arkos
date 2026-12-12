@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"gitee.com/xie-fanlei/arkos/internal/config"
-	"gitee.com/xie-fanlei/arkos/internal/s3"
+	"arkos/internal/config"
+	"arkos/internal/s3"
 )
 
 func newTestApp(t *testing.T) (*app, *config.Config) {

@@ -1,4 +1,4 @@
-module gitee.com/xie-fanlei/arkos
+module arkos
 
 go 1.26.0
 
