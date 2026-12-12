@@ -82,26 +82,27 @@ pip install ./path/to/arkos/sdk/python
 
 ---
 
-### 5. Java（`sdk/java`，兼容 Java 8 / 11 / 17 / 21）
+### 5. Java / Spring Boot（`sdk/java` 与 `sdk/spring-boot-starter`，兼容 Java 8+ / Spring Boot 2.x & 3.x）
 
 **方式 A：安装到本地 Maven 仓库（`~/.m2`）**
 ```bash
-cd sdk/java
-mvn clean install
+cd sdk/java && mvn clean install
+cd ../spring-boot-starter && mvn clean install
 ```
 **方式 B：发布到公司私有 Maven / Nexus**
 ```bash
-cd sdk/java
-mvn clean deploy
+cd sdk/java && mvn clean deploy
+cd ../spring-boot-starter && mvn clean deploy
 ```
-然后在你的 Java 业务项目 `pom.xml` 中加入依赖：
+在 Spring Boot 业务项目 `pom.xml` 中直接引入 Starter（会自动传递引入 `arkos-sdk`）：
 ```xml
 <dependency>
   <groupId>io.arkos</groupId>
-  <artifactId>arkos-sdk</artifactId>
+  <artifactId>arkos-spring-boot-starter</artifactId>
   <version>0.1.0</version>
 </dependency>
 ```
+如果是非 Spring 的纯 Java 项目，仅引入 `io.arkos:arkos-sdk:0.1.0` 即可。
 
 ---
 
@@ -194,7 +195,37 @@ admin = ArkosAdminClient("http://127.0.0.1:9001", "admin", "...")
 key = admin.create_bucket_with_key("app-uploads", perm="readwrite", expires_days=30)
 ```
 
-### 5. Java（Java 8+）
+### 5. Java / Spring Boot（Java 8+）
+
+**Spring Boot（固定配置 + 自动注入，支持 IDEA 配置提示）**
+```yaml
+# application.yml
+arkos:
+  endpoint: http://127.0.0.1:9000
+  access-key: YOUR_ACCESS_KEY
+  secret-key: YOUR_SECRET_KEY
+  region: us-east-1            # 可选，默认 us-east-1
+  part-size-mb: 8              # 可选，默认 8
+  multipart-threshold-mb: 16   # 可选，默认 16
+  # 可选：需要通过代码建桶或签发密钥时再配置
+  admin:
+    endpoint: http://127.0.0.1:9001
+    username: admin
+    password: your-password
+```
+```java
+@Service
+public class FileService {
+    @Autowired
+    private ArkosClient arkosClient;
+
+    public void upload(String key, Path file) throws IOException {
+        arkosClient.putFile("assets", key, file, "application/octet-stream");
+    }
+}
+```
+
+**纯 Java**
 ```java
 import io.arkos.ArkosClient;
 import io.arkos.ArkosAdminClient;

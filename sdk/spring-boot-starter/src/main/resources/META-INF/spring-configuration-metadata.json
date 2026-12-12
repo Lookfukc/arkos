@@ -1,0 +1,75 @@
+{
+  "groups": [
+    {
+      "name": "arkos",
+      "type": "io.arkos.spring.ArkosProperties",
+      "sourceType": "io.arkos.spring.ArkosProperties",
+      "description": "arkos 对象存储客户端配置"
+    },
+    {
+      "name": "arkos.admin",
+      "type": "io.arkos.spring.ArkosProperties$Admin",
+      "sourceType": "io.arkos.spring.ArkosProperties",
+      "description": "arkos 管理口配置（用于通过代码建桶和签发访问密钥）"
+    }
+  ],
+  "properties": [
+    {
+      "name": "arkos.endpoint",
+      "type": "java.lang.String",
+      "description": "S3 数据口地址，例如 http://127.0.0.1:9000",
+      "sourceType": "io.arkos.spring.ArkosProperties"
+    },
+    {
+      "name": "arkos.access-key",
+      "type": "java.lang.String",
+      "description": "S3 AccessKey",
+      "sourceType": "io.arkos.spring.ArkosProperties"
+    },
+    {
+      "name": "arkos.secret-key",
+      "type": "java.lang.String",
+      "description": "S3 SecretKey",
+      "sourceType": "io.arkos.spring.ArkosProperties"
+    },
+    {
+      "name": "arkos.region",
+      "type": "java.lang.String",
+      "description": "S3 区域",
+      "defaultValue": "us-east-1",
+      "sourceType": "io.arkos.spring.ArkosProperties"
+    },
+    {
+      "name": "arkos.part-size-mb",
+      "type": "java.lang.Integer",
+      "description": "分片上传单片大小（MB，最小 5）",
+      "defaultValue": 8,
+      "sourceType": "io.arkos.spring.ArkosProperties"
+    },
+    {
+      "name": "arkos.multipart-threshold-mb",
+      "type": "java.lang.Integer",
+      "description": "触发自动分片上传的文件阈值（MB）",
+      "defaultValue": 16,
+      "sourceType": "io.arkos.spring.ArkosProperties"
+    },
+    {
+      "name": "arkos.admin.endpoint",
+      "type": "java.lang.String",
+      "description": "管理口地址，例如 http://127.0.0.1:9001",
+      "sourceType": "io.arkos.spring.ArkosProperties$Admin"
+    },
+    {
+      "name": "arkos.admin.username",
+      "type": "java.lang.String",
+      "description": "管理口管理员登录名",
+      "sourceType": "io.arkos.spring.ArkosProperties$Admin"
+    },
+    {
+      "name": "arkos.admin.password",
+      "type": "java.lang.String",
+      "description": "管理口管理员密码",
+      "sourceType": "io.arkos.spring.ArkosProperties$Admin"
+    }
+  ]
+}
