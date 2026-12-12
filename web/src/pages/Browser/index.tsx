@@ -1,102 +1,101 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import {useCallback, useEffect, useMemo, useRef, useState} from "react";
+import {useNavigate, useParams, useSearchParams} from "react-router-dom";
 import {
-  AudioOutlined,
-  CloudUploadOutlined,
-  CopyOutlined,
-  DeleteOutlined,
-  FileAddOutlined,
-  FileExcelOutlined,
-  FileImageOutlined,
-  FileMarkdownOutlined,
-  FileOutlined,
-  FilePdfOutlined,
-  FilePptOutlined,
-  FileTextOutlined,
-  FileWordOutlined,
-  FileZipOutlined,
-  FolderAddOutlined,
-  FolderOutlined,
-  FolderOpenOutlined,
-  LinkOutlined,
-  ReloadOutlined,
-  SearchOutlined,
-  VideoCameraOutlined,
+    AudioOutlined,
+    CloudUploadOutlined,
+    CopyOutlined,
+    DeleteOutlined,
+    FileAddOutlined,
+    FileExcelOutlined,
+    FileImageOutlined,
+    FileMarkdownOutlined,
+    FileOutlined,
+    FilePdfOutlined,
+    FilePptOutlined,
+    FileTextOutlined,
+    FileWordOutlined,
+    FileZipOutlined,
+    FolderAddOutlined,
+    FolderOpenOutlined,
+    FolderOutlined,
+    LinkOutlined,
+    ReloadOutlined,
+    SearchOutlined,
+    VideoCameraOutlined,
 } from "@ant-design/icons";
 import {
-  Button,
-  Breadcrumb,
-  Checkbox,
-  Dropdown,
-  Form,
-  Input,
-  Modal,
-  Select,
-  Space,
-  Table,
-  Tag,
-  Tooltip,
-  Typography,
-  message,
-  type TableProps,
+    Breadcrumb,
+    Button,
+    Checkbox,
+    Dropdown,
+    Form,
+    Input,
+    message,
+    Modal,
+    Select,
+    Space,
+    Table,
+    type TableProps,
+    Tag,
+    Typography,
 } from "antd";
 import bucketService from "@/api/service/bucketService";
 import objectService from "@/api/service/objectService";
 import overviewService from "@/api/service/overviewService";
 import Preview from "@/components/Preview";
-import type { Bucket, ObjectPage, StoreObject } from "@/types";
-import { UPLOADED_EVENT, enqueue } from "@/utils/uploader";
-import { collectDropped, type DroppedFile } from "@/utils/drop";
-import { copyText, isPreviewable } from "@/utils";
-import { formatSize } from "@/utils/formatSize";
-import { formatTime } from "@/utils/time";
+import type {Bucket, ObjectPage, StoreObject} from "@/types";
+import {enqueue, UPLOADED_EVENT} from "@/utils/uploader";
+import {collectDropped, type DroppedFile} from "@/utils/drop";
+import {copyText, isPreviewable} from "@/utils";
+import {formatSize} from "@/utils/formatSize";
+import {formatTime} from "@/utils/time";
 import "../console.scss";
 
 // 一页取多少条；取不完时下面出现「加载更多」
 const PAGE = 300;
 // 分享链接的有效期（秒）
 const EXPIRY_OPTIONS = [
-  { value: 3600, label: "链接 1 小时内有效" },
-  { value: 3600 * 24, label: "链接 1 天内有效" },
-  { value: 3600 * 24 * 7, label: "链接 7 天内有效" },
+    {value: 3600, label: "链接 1 小时内有效"},
+    {value: 3600 * 24, label: "链接 1 天内有效"},
+    {value: 3600 * 24 * 7, label: "链接 7 天内有效"},
 ];
 
 const isDir = (key: string) => key.endsWith("/");
 
 function renderFileIcon(contentType: string, key: string): React.ReactNode {
-  const ct = (contentType || "").toLowerCase();
-  const ext = (key.split(".").pop() || "").toLowerCase();
-  if (ct.startsWith("image/") || /^(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/.test(ext)) {
-    return <FileImageOutlined className="obj-icon" style={{ color: "#38bdf8" }} />;
-  }
-  if (ct === "application/pdf" || ext === "pdf") {
-    return <FilePdfOutlined className="obj-icon" style={{ color: "#ef4444" }} />;
-  }
-  if (ct.includes("wordprocessingml") || ext === "doc" || ext === "docx") {
-    return <FileWordOutlined className="obj-icon" style={{ color: "#2563eb" }} />;
-  }
-  if (ct.includes("spreadsheetml") || ct === "application/vnd.ms-excel" || /^(xlsx|xls|csv)$/.test(ext)) {
-    return <FileExcelOutlined className="obj-icon" style={{ color: "#16a34a" }} />;
-  }
-  if (ct.includes("presentationml") || ct === "application/vnd.ms-powerpoint" || ext === "ppt" || ext === "pptx") {
-    return <FilePptOutlined className="obj-icon" style={{ color: "#ea580c" }} />;
-  }
-  if (ct === "text/markdown" || ext === "md" || ext === "markdown") {
-    return <FileMarkdownOutlined className="obj-icon" style={{ color: "#a855f7" }} />;
-  }
-  if (ct.startsWith("video/") || /^(mp4|webm|mov|mkv|avi|flv)$/.test(ext)) {
-    return <VideoCameraOutlined className="obj-icon" style={{ color: "#6366f1" }} />;
-  }
-  if (ct.startsWith("audio/") || /^(mp3|wav|ogg|flac|aac|m4a)$/.test(ext)) {
-    return <AudioOutlined className="obj-icon" style={{ color: "#ec4899" }} />;
-  }
-  if (/^(zip|tar|gz|tgz|rar|7z|bz2|xz)$/.test(ext) || ct.includes("zip") || ct.includes("compressed")) {
-    return <FileZipOutlined className="obj-icon" style={{ color: "#d97706" }} />;
-  }
-  if (ct.startsWith("text/") || ct.includes("json") || ct.includes("xml") || /^(txt|json|xml|yaml|yml|log|ini|conf|ts|tsx|js|jsx|go|py|java|sh|sql|css|html)$/.test(ext)) {
-    return <FileTextOutlined className="obj-icon" style={{ color: "#64748b" }} />;
-  }
-  return <FileOutlined className="obj-icon obj-icon-file" />;
+    const ct = (contentType || "").toLowerCase();
+    const ext = (key.split(".").pop() || "").toLowerCase();
+    if (ct.startsWith("image/") || /^(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/.test(ext)) {
+        return <FileImageOutlined className="obj-icon" style={{color: "#38bdf8"}}/>;
+    }
+    if (ct === "application/pdf" || ext === "pdf") {
+        return <FilePdfOutlined className="obj-icon" style={{color: "#ef4444"}}/>;
+    }
+    if (ct.includes("wordprocessingml") || ext === "doc" || ext === "docx") {
+        return <FileWordOutlined className="obj-icon" style={{color: "#2563eb"}}/>;
+    }
+    if (ct.includes("spreadsheetml") || ct === "application/vnd.ms-excel" || /^(xlsx|xls|csv)$/.test(ext)) {
+        return <FileExcelOutlined className="obj-icon" style={{color: "#16a34a"}}/>;
+    }
+    if (ct.includes("presentationml") || ct === "application/vnd.ms-powerpoint" || ext === "ppt" || ext === "pptx") {
+        return <FilePptOutlined className="obj-icon" style={{color: "#ea580c"}}/>;
+    }
+    if (ct === "text/markdown" || ext === "md" || ext === "markdown") {
+        return <FileMarkdownOutlined className="obj-icon" style={{color: "#a855f7"}}/>;
+    }
+    if (ct.startsWith("video/") || /^(mp4|webm|mov|mkv|avi|flv)$/.test(ext)) {
+        return <VideoCameraOutlined className="obj-icon" style={{color: "#6366f1"}}/>;
+    }
+    if (ct.startsWith("audio/") || /^(mp3|wav|ogg|flac|aac|m4a)$/.test(ext)) {
+        return <AudioOutlined className="obj-icon" style={{color: "#ec4899"}}/>;
+    }
+    if (/^(zip|tar|gz|tgz|rar|7z|bz2|xz)$/.test(ext) || ct.includes("zip") || ct.includes("compressed")) {
+        return <FileZipOutlined className="obj-icon" style={{color: "#d97706"}}/>;
+    }
+    if (ct.startsWith("text/") || ct.includes("json") || ct.includes("xml") || /^(txt|json|xml|yaml|yml|log|ini|conf|ts|tsx|js|jsx|go|py|java|sh|sql|css|html)$/.test(ext)) {
+        return <FileTextOutlined className="obj-icon" style={{color: "#64748b"}}/>;
+    }
+    return <FileOutlined className="obj-icon obj-icon-file"/>;
 }
 
 // 表格里的一行：文件是完整的对象；文件夹来自 prefixes，只有一个带结尾 / 的 key
@@ -105,585 +104,620 @@ type Row = Pick<StoreObject, "key" | "size" | "contentType" | "lastModified"> & 
 // 文件夹排在前面，和常见文件管理器的习惯一致
 // 当前目录自己的占位对象（key 就等于当前前缀，比如 docs/ 里的 docs/）不算一项，否则进文件夹会多出一行空名字
 const toRows = (page: ObjectPage, prefix: string): Row[] => [
-  ...(page.prefixes ?? []).map((key): Row => ({ key, dir: true, size: 0, contentType: "", lastModified: "" })),
-  ...(page.objects ?? [])
-    .filter((o) => o.key !== prefix)
-    .map((o): Row => ({ ...o, dir: false })),
+    ...(page.prefixes ?? []).map((key): Row => ({key, dir: true, size: 0, contentType: "", lastModified: ""})),
+    ...(page.objects ?? [])
+        .filter((o) => o.key !== prefix)
+        .map((o): Row => ({...o, dir: false})),
 ];
 
 function safeDecode(value: string): string {
-  try {
-    return decodeURIComponent(value);
-  } catch {
-    return value;
-  }
+    try {
+        return decodeURIComponent(value);
+    } catch {
+        return value;
+    }
 }
 
 const Browser: React.FC = () => {
-  const { name = "" } = useParams();
-  const bucket = safeDecode(name);
-  const navigate = useNavigate();
-  const [params, setParams] = useSearchParams();
-  const prefix = params.get("prefix") ?? "";
-  const [messageApi, contextHolder] = message.useMessage();
+    const {name = ""} = useParams();
+    const bucket = safeDecode(name);
+    const navigate = useNavigate();
+    const [params, setParams] = useSearchParams();
+    const prefix = params.get("prefix") ?? "";
+    const [messageApi, contextHolder] = message.useMessage();
 
-  const [info, setInfo] = useState<Bucket | null>(null);
-  const [s3Endpoint, setS3Endpoint] = useState("");
-  const [rows, setRows] = useState<Row[]>([]);
-  // 「加载更多」接在后面的那部分
-  const [extra, setExtra] = useState<Row[]>([]);
-  const [truncated, setTruncated] = useState(false);
-  const [nextToken, setNextToken] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [selected, setSelected] = useState<string[]>([]);
-  const [searchInput, setSearchInput] = useState("");
-  const [search, setSearch] = useState("");
-  const [dropOver, setDropOver] = useState(false);
-  const [preview, setPreview] = useState<(StoreObject & { url: string }) | null>(null);
-  const [expiry, setExpiry] = useState(3600 * 24);
-
-  const fileRef = useRef<HTMLInputElement>(null);
-  const dirRef = useRef<HTMLInputElement>(null);
-
-  // 新建文件夹
-  const [folderOpen, setFolderOpen] = useState(false);
-  const [folderName, setFolderName] = useState("");
-
-  // 复制 / 移动
-  const [copyOpen, setCopyOpen] = useState(false);
-  const [copySource, setCopySource] = useState<Row | null>(null);
-  const [allBuckets, setAllBuckets] = useState<string[]>([]);
-  const [copyForm] = Form.useForm<{ targetBucket: string; targetKey: string; move: boolean }>();
-
-  // 搜索框停顿一下再查，别每敲一个字就发一次请求
-  useEffect(() => {
-    const timer = window.setTimeout(() => setSearch(searchInput.trim()), 300);
-    return () => window.clearTimeout(timer);
-  }, [searchInput]);
-
-  // mode=auto：换了目录或刷新，整个列表替换；mode=more：接着上次的位置往下取
-  const fetchList = useCallback(
-    async (opts: { mode?: "auto" | "more"; token?: string } = {}) => {
-      const { mode = "auto" } = opts;
-      if (!bucket) return;
-      setLoading(true);
-      try {
-        const res = await objectService.list(bucket, {
-          prefix: prefix + search,
-          // 搜索时要把子目录里的文件也找出来，所以不按目录折叠
-          delimiter: search ? "" : "/",
-          limit: PAGE,
-          token: mode === "more" ? opts.token : undefined,
-        });
-        if (res?.code !== 200 || !res.data) {
-          if (res) messageApi.error(res.msg || "读取文件列表失败");
-          return;
+    const [info, setInfo] = useState<Bucket | null>(null);
+    const [s3Endpoint, setS3Endpoint] = useState("");
+    const [rows, setRows] = useState<Row[]>([]);
+    // 「加载更多」接在后面的那部分
+    const [extra, setExtra] = useState<Row[]>([]);
+    const [truncated, setTruncated] = useState(false);
+    const [nextToken, setNextToken] = useState("");
+    const [loading, setLoading] = useState(false);
+    const [selected, setSelected] = useState<string[]>([]);
+    const [searchInput, setSearchInput] = useState("");
+    const [search, setSearch] = useState("");
+    const [dropOver, setDropOver] = useState(false);
+    const [preview, setPreview] = useState<(StoreObject & { url: string }) | null>(null);
+    const [expiry, setExpiry] = useState<number>(() => {
+        try {
+            const saved = Number(localStorage.getItem("arkos.presignExpiry"));
+            if (EXPIRY_OPTIONS.some((o) => o.value === saved)) return saved;
+        } catch {
+            // 忽略隐私模式下 localStorage 不可用
         }
-        setTruncated(!!res.data.truncated);
-        setNextToken(res.data.nextToken ?? "");
-        if (mode === "more") {
-          setExtra((prev) => [...prev, ...toRows(res.data!, prefix)]);
-        } else {
-          setRows(toRows(res.data!, prefix));
-          setExtra([]);
-          setSelected([]);
+        return 3600 * 24;
+    });
+    const changeExpiry = (val: number) => {
+        setExpiry(val);
+        try {
+            localStorage.setItem("arkos.presignExpiry", String(val));
+        } catch {
+            // 忽略写入失败
         }
-      } finally {
-        setLoading(false);
-      }
-    },
-    [bucket, prefix, search, messageApi],
-  );
-
-  // 换桶、换目录、改搜索词都重新读
-  useEffect(() => {
-    void fetchList();
-  }, [fetchList]);
-
-  useEffect(() => {
-    overviewService.get().then((res) => {
-      if (res?.code === 200 && res.data?.s3Endpoint) setS3Endpoint(res.data.s3Endpoint);
-    });
-  }, []);
-
-  useEffect(() => {
-    if (!bucket) return;
-    bucketService.detail(bucket).then((res) => {
-      if (res?.code === 200 && res.data) setInfo(res.data);
-      else if (res) navigate("/buckets", { replace: true });
-    });
-  }, [bucket, navigate]);
-
-  // 上传面板里传完一个文件，就刷新一下它所在的目录
-  useEffect(() => {
-    const onUploaded = (e: Event) => {
-      const detail = (e as CustomEvent<{ bucket: string; prefix: string }>).detail;
-      if (detail?.bucket === bucket && (detail.prefix || "").startsWith(prefix)) void fetchList();
     };
-    window.addEventListener(UPLOADED_EVENT, onUploaded);
-    return () => window.removeEventListener(UPLOADED_EVENT, onUploaded);
-  }, [bucket, prefix, fetchList]);
 
-  const go = (next: string) => setParams(next ? { prefix: next } : {});
-  const reload = () => void fetchList();
+    const fileRef = useRef<HTMLInputElement>(null);
+    const dirRef = useRef<HTMLInputElement>(null);
 
-  const crumbs = useMemo(() => {
-    const parts = prefix.split("/").filter(Boolean);
-    return parts.map((label, i) => ({ label, path: parts.slice(0, i + 1).join("/") + "/" }));
-  }, [prefix]);
+    // 新建文件夹
+    const [folderOpen, setFolderOpen] = useState(false);
+    const [folderName, setFolderName] = useState("");
 
-  // ===== 上传 =====
-  const startUpload = (files: DroppedFile[]) => {
-    if (enqueue(bucket, prefix, files)) {
-      messageApi.info(`开始上传 ${files.length} 个文件`);
-    }
-  };
+    // 复制 / 移动
+    const [copyOpen, setCopyOpen] = useState(false);
+    const [copySource, setCopySource] = useState<Row | null>(null);
+    const [allBuckets, setAllBuckets] = useState<string[]>([]);
+    const [copyForm] = Form.useForm<{ targetBucket: string; targetKey: string; move: boolean }>();
 
-  const onPicked = (list: FileList | null, fromFolder: boolean) => {
-    const input = (fromFolder ? dirRef : fileRef).current;
-    // 先把文件拷出来，再清空选择框：list 和 input.files 是同一个对象，清空之后它就空了。
-    const files = list
-      ? Array.from(list).map((file) => ({
-          file,
-          key: prefix + (fromFolder && file.webkitRelativePath ? file.webkitRelativePath : file.name),
-        }))
-      : [];
-    if (input) input.value = "";
-    if (files.length) startUpload(files);
-  };
+    // 搜索框停顿一下再查，别每敲一个字就发一次请求
+    useEffect(() => {
+        const timer = window.setTimeout(() => setSearch(searchInput.trim()), 300);
+        return () => window.clearTimeout(timer);
+    }, [searchInput]);
 
-  const onDrop = async (e: React.DragEvent) => {
-    e.preventDefault();
-    setDropOver(false);
-    // 必须在 drop 事件里同步把 items 交出去：事件一结束，DataTransferItemList 就失效了
-    const files = await collectDropped(e.dataTransfer.items, prefix);
-    startUpload(files);
-  };
+    // mode=auto：换了目录或刷新，整个列表替换；mode=more：接着上次的位置往下取
+    const fetchList = useCallback(
+        async (opts: { mode?: "auto" | "more"; token?: string } = {}) => {
+            const {mode = "auto"} = opts;
+            if (!bucket) return;
+            setLoading(true);
+            try {
+                const res = await objectService.list(bucket, {
+                    prefix: prefix + search,
+                    // 搜索时要把子目录里的文件也找出来，所以不按目录折叠
+                    delimiter: search ? "" : "/",
+                    limit: PAGE,
+                    token: mode === "more" ? opts.token : undefined,
+                });
+                if (res?.code !== 200 || !res.data) {
+                    if (res) messageApi.error(res.msg || "读取文件列表失败");
+                    return;
+                }
+                setTruncated(!!res.data.truncated);
+                setNextToken(res.data.nextToken ?? "");
+                if (mode === "more") {
+                    setExtra((prev) => [...prev, ...toRows(res.data!, prefix)]);
+                } else {
+                    setRows(toRows(res.data!, prefix));
+                    setExtra([]);
+                    setSelected([]);
+                }
+            } finally {
+                setLoading(false);
+            }
+        },
+        [bucket, prefix, search, messageApi],
+    );
 
-  // ===== 删除 =====
-  const remove = async (keys: string[], what: string) => {
-    const res = await objectService.removeMany(bucket, keys, true);
-    if (res?.code === 200) {
-      messageApi.success(`${what}已删除`);
-      reload();
-    } else if (res) {
-      messageApi.error(res.msg || "删除失败");
-    }
-  };
+    // 换桶、换目录、改搜索词都重新读
+    useEffect(() => {
+        void fetchList();
+    }, [fetchList]);
 
-  const confirmRemove = (keys: string[], what: string) => {
-    const hasFolder = keys.some(isDir);
-    Modal.confirm({
-      title: `删除${what}`,
-      content: `${hasFolder ? "选中的文件夹会连同里面的内容一起删除，" : ""}删除后找不回来。确定吗？`,
-      okText: "删除",
-      okButtonProps: { danger: true },
-      cancelText: "取消",
-      onOk: () => remove(keys, what),
-    });
-  };
+    useEffect(() => {
+        overviewService.get().then((res) => {
+            if (res?.code === 200 && res.data?.s3Endpoint) setS3Endpoint(res.data.s3Endpoint);
+        });
+    }, []);
 
-  // ===== 下载与预览 =====
-  const openObject = async (obj: Row, inline: boolean) => {
-    const res = await objectService.ticket(bucket, obj.key);
-    if (res?.code !== 200 || !res.data) {
-      messageApi.error(res?.msg || "拿不到下载凭证");
-      return;
-    }
-    const url = objectService.downloadURL(bucket, obj.key, res.data.ticket, inline);
-    if (inline) {
-      setPreview({ bucket, key: obj.key, size: obj.size, etag: "", contentType: obj.contentType, lastModified: obj.lastModified, url });
-      return;
-    }
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = obj.key.split("/").pop() || obj.key;
-    a.click();
-  };
+    useEffect(() => {
+        if (!bucket) return;
+        bucketService.detail(bucket).then((res) => {
+            if (res?.code === 200 && res.data) setInfo(res.data);
+            else if (res) navigate("/buckets", {replace: true});
+        });
+    }, [bucket, navigate]);
 
-  // 点文件名：能预览的就地预览，不能的直接下载
-  const clickObject = (obj: Row) => void openObject(obj, isPreviewable(obj.contentType || "", obj.key));
+    // 上传面板里传完一个文件，就刷新一下它所在的目录
+    useEffect(() => {
+        const onUploaded = (e: Event) => {
+            const detail = (e as CustomEvent<{ bucket: string; prefix: string }>).detail;
+            if (detail?.bucket === bucket && (detail.prefix || "").startsWith(prefix)) void fetchList();
+        };
+        window.addEventListener(UPLOADED_EVENT, onUploaded);
+        return () => window.removeEventListener(UPLOADED_EVENT, onUploaded);
+    }, [bucket, prefix, fetchList]);
 
-  // ===== 分享链接 =====
-  const share = async (obj: Row, kind: "PUBLIC" | "VIEW" | "DOWNLOAD" | "PUT") => {
-    let url = "";
-    if (kind === "PUBLIC") {
-      const base = (s3Endpoint || `${window.location.protocol}//${window.location.hostname}:9000`).replace(/\/+$/, "");
-      const encodedKey = obj.key.split("/").map(encodeURIComponent).join("/");
-      url = `${base}/${encodeURIComponent(bucket)}/${encodedKey}`;
-    } else {
-      const method = kind === "PUT" ? "PUT" : "GET";
-      const disposition = kind === "VIEW" ? "inline" : kind === "DOWNLOAD" ? "attachment" : undefined;
-      const res = await objectService.presign(bucket, obj.key, method, expiry, disposition);
-      if (res?.code !== 200 || !res.data) {
-        messageApi.error(res?.msg || "生成链接失败");
-        return;
-      }
-      url = res.data.url;
-    }
-    const copied = await copyText(url);
-    if (copied) {
-      messageApi.success(
-        kind === "PUBLIC"
-          ? "公开直链已复制（永久有效，无需签名）"
-          : kind === "VIEW"
-            ? "浏览链接已复制（浏览器打开可直接查看）"
-            : "链接已复制。到期之前，谁拿到都能用",
-      );
-    } else {
-      Modal.info({ title: "链接没能自动复制", content: <Typography.Paragraph className="mono">{url}</Typography.Paragraph> });
-    }
-  };
+    const go = (next: string) => setParams(next ? {prefix: next} : {});
+    const reload = () => void fetchList();
 
-  // ===== 复制 / 移动 =====
-  const openCopy = async (obj: Row) => {
-    setCopySource(obj);
-    copyForm.setFieldsValue({ targetBucket: bucket, targetKey: obj.key, move: false });
-    setCopyOpen(true);
-    if (!allBuckets.length) {
-      const res = await bucketService.list();
-      if (res?.code === 200 && Array.isArray(res.data)) setAllBuckets(res.data.map((b) => b.name));
-    }
-  };
+    const crumbs = useMemo(() => {
+        const parts = prefix.split("/").filter(Boolean);
+        return parts.map((label, i) => ({label, path: parts.slice(0, i + 1).join("/") + "/"}));
+    }, [prefix]);
 
-  const doCopy = async (values: { targetBucket: string; targetKey: string; move: boolean }) => {
-    if (!copySource) return;
-    const targetKey = values.targetKey.trim();
-    const res = await objectService.copy(bucket, {
-      sourceKey: copySource.key,
-      targetBucket: values.targetBucket,
-      targetKey,
-    });
-    if (res?.code !== 200) {
-      messageApi.error(res?.msg || "复制失败");
-      return;
-    }
-    if (values.move) await objectService.remove(bucket, copySource.key);
-    messageApi.success(values.move ? "已移动" : "已复制");
-    setCopyOpen(false);
-    reload();
-  };
+    // ===== 上传 =====
+    const startUpload = (files: DroppedFile[]) => {
+        if (enqueue(bucket, prefix, files)) {
+            messageApi.info(`开始上传 ${files.length} 个文件`);
+        }
+    };
 
-  // ===== 新建文件夹 =====
-  const createFolder = async () => {
-    const name = folderName.trim();
-    if (!name || name.includes("/")) {
-      messageApi.error("文件夹名不能为空，也不能含有 /");
-      return;
-    }
-    const res = await objectService.createFolder(bucket, prefix + name);
-    if (res?.code === 200) {
-      messageApi.success("文件夹已创建");
-      setFolderOpen(false);
-      setFolderName("");
-      reload();
-    } else if (res) {
-      messageApi.error(res.msg || "创建失败");
-    }
-  };
+    const onPicked = (list: FileList | null, fromFolder: boolean) => {
+        const input = (fromFolder ? dirRef : fileRef).current;
+        // 先把文件拷出来，再清空选择框：list 和 input.files 是同一个对象，清空之后它就空了。
+        const files = list
+            ? Array.from(list).map((file) => ({
+                file,
+                key: prefix + (fromFolder && file.webkitRelativePath ? file.webkitRelativePath : file.name),
+            }))
+            : [];
+        if (input) input.value = "";
+        if (files.length) startUpload(files);
+    };
 
-  const list = useMemo(() => [...rows, ...extra], [rows, extra]);
+    const onDrop = async (e: React.DragEvent) => {
+        e.preventDefault();
+        setDropOver(false);
+        // 必须在 drop 事件里同步把 items 交出去：事件一结束，DataTransferItemList 就失效了
+        const files = await collectDropped(e.dataTransfer.items, prefix);
+        startUpload(files);
+    };
 
-  const columns: TableProps<Row>["columns"] = [
-    {
-      title: "名称",
-      key: "name",
-      render: (_: unknown, row) => {
-        // 搜索结果里没有文件夹这一层，显示从当前目录算起的完整路径
-        const label = row.key.slice(prefix.length);
-        if (row.dir) {
-          return (
-            <span className="obj-name" onClick={() => go(row.key)}>
-              <FolderOutlined className="obj-icon" />
+    // ===== 删除 =====
+    const remove = async (keys: string[], what: string) => {
+        const res = await objectService.removeMany(bucket, keys, true);
+        if (res?.code === 200) {
+            messageApi.success(`${what}已删除`);
+            reload();
+        } else if (res) {
+            messageApi.error(res.msg || "删除失败");
+        }
+    };
+
+    const confirmRemove = (keys: string[], what: string) => {
+        const hasFolder = keys.some(isDir);
+        Modal.confirm({
+            title: `删除${what}`,
+            content: `${hasFolder ? "选中的文件夹会连同里面的内容一起删除，" : ""}删除后找不回来。确定吗？`,
+            okText: "删除",
+            okButtonProps: {danger: true},
+            cancelText: "取消",
+            onOk: () => remove(keys, what),
+        });
+    };
+
+    // ===== 下载与预览 =====
+    const openObject = async (obj: Row, inline: boolean) => {
+        const res = await objectService.ticket(bucket, obj.key);
+        if (res?.code !== 200 || !res.data) {
+            messageApi.error(res?.msg || "拿不到下载凭证");
+            return;
+        }
+        const url = objectService.downloadURL(bucket, obj.key, res.data.ticket, inline);
+        if (inline) {
+            setPreview({
+                bucket,
+                key: obj.key,
+                size: obj.size,
+                etag: "",
+                contentType: obj.contentType,
+                lastModified: obj.lastModified,
+                url
+            });
+            return;
+        }
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = obj.key.split("/").pop() || obj.key;
+        a.click();
+    };
+
+    // 点文件名：能预览的就地预览，不能的直接下载
+    const clickObject = (obj: Row) => void openObject(obj, isPreviewable(obj.contentType || "", obj.key));
+
+    // ===== 分享链接 =====
+    const share = async (obj: Row, kind: "PUBLIC" | "VIEW" | "DOWNLOAD" | "PUT") => {
+        let url = "";
+        if (kind === "PUBLIC") {
+            const base = (s3Endpoint || `${window.location.protocol}//${window.location.hostname}:9000`).replace(/\/+$/, "");
+            const encodedKey = obj.key.split("/").map(encodeURIComponent).join("/");
+            url = `${base}/${encodeURIComponent(bucket)}/${encodedKey}`;
+        } else {
+            const method = kind === "PUT" ? "PUT" : "GET";
+            const disposition = kind === "VIEW" ? "inline" : kind === "DOWNLOAD" ? "attachment" : undefined;
+            const res = await objectService.presign(bucket, obj.key, method, expiry, disposition);
+            if (res?.code !== 200 || !res.data) {
+                messageApi.error(res?.msg || "生成链接失败");
+                return;
+            }
+            url = res.data.url;
+        }
+        const copied = await copyText(url);
+        if (copied) {
+            messageApi.success(
+                kind === "PUBLIC"
+                    ? "公开直链已复制（永久有效，无需签名）"
+                    : kind === "VIEW"
+                        ? "浏览链接已复制（浏览器打开可直接查看）"
+                        : "链接已复制。到期之前，谁拿到都能用",
+            );
+        } else {
+            Modal.info({
+                title: "链接没能自动复制",
+                content: <Typography.Paragraph className="mono">{url}</Typography.Paragraph>
+            });
+        }
+    };
+
+    // ===== 复制 / 移动 =====
+    const openCopy = async (obj: Row) => {
+        setCopySource(obj);
+        copyForm.setFieldsValue({targetBucket: bucket, targetKey: obj.key, move: false});
+        setCopyOpen(true);
+        if (!allBuckets.length) {
+            const res = await bucketService.list();
+            if (res?.code === 200 && Array.isArray(res.data)) setAllBuckets(res.data.map((b) => b.name));
+        }
+    };
+
+    const doCopy = async (values: { targetBucket: string; targetKey: string; move: boolean }) => {
+        if (!copySource) return;
+        const targetKey = values.targetKey.trim();
+        const res = await objectService.copy(bucket, {
+            sourceKey: copySource.key,
+            targetBucket: values.targetBucket,
+            targetKey,
+        });
+        if (res?.code !== 200) {
+            messageApi.error(res?.msg || "复制失败");
+            return;
+        }
+        if (values.move) await objectService.remove(bucket, copySource.key);
+        messageApi.success(values.move ? "已移动" : "已复制");
+        setCopyOpen(false);
+        reload();
+    };
+
+    // ===== 新建文件夹 =====
+    const createFolder = async () => {
+        const name = folderName.trim();
+        if (!name || name.includes("/")) {
+            messageApi.error("文件夹名不能为空，也不能含有 /");
+            return;
+        }
+        const res = await objectService.createFolder(bucket, prefix + name);
+        if (res?.code === 200) {
+            messageApi.success("文件夹已创建");
+            setFolderOpen(false);
+            setFolderName("");
+            reload();
+        } else if (res) {
+            messageApi.error(res.msg || "创建失败");
+        }
+    };
+
+    const list = useMemo(() => [...rows, ...extra], [rows, extra]);
+
+    const columns: TableProps<Row>["columns"] = [
+        {
+            title: "名称",
+            key: "name",
+            render: (_: unknown, row) => {
+                // 搜索结果里没有文件夹这一层，显示从当前目录算起的完整路径
+                const label = row.key.slice(prefix.length);
+                if (row.dir) {
+                    return (
+                        <span className="obj-name" onClick={() => go(row.key)}>
+              <FolderOutlined className="obj-icon"/>
               <span>{label.replace(/\/$/, "")}</span>
             </span>
-          );
-        }
-        return (
-          <span className="obj-name" onClick={() => clickObject(row)}>
+                    );
+                }
+                return (
+                    <span className="obj-name" onClick={() => clickObject(row)}>
             {renderFileIcon(row.contentType || "", row.key)}
-            <span className={search ? "mono" : undefined}>{label}</span>
+                        <span className={search ? "mono" : undefined}>{label}</span>
           </span>
-        );
-      },
-    },
-    {
-      title: "大小",
-      dataIndex: "size",
-      width: 110,
-      align: "right",
-      render: (size: number, row) => (row.dir ? "" : formatSize(size)),
-    },
-    {
-      title: "类型",
-      dataIndex: "contentType",
-      width: 170,
-      ellipsis: true,
-      render: (contentType: string, row) => (row.dir ? "" : contentType ? <Tag>{contentType}</Tag> : "—"),
-    },
-    {
-      title: "修改时间",
-      dataIndex: "lastModified",
-      width: 170,
-      render: (t: string, row) => (row.dir ? "" : formatTime(t)),
-    },
-    {
-      title: "操作",
-      key: "actions",
-      // 五个文字按钮（预览 下载 链接 复制 删除）连图标大约 292px，给少了最后一个会被裁掉
-      width: 310,
-      render: (_: unknown, row) =>
-        row.dir ? (
-          <Button type="link" size="small" danger icon={<DeleteOutlined />} onClick={() => confirmRemove([row.key], "文件夹")}>
-            删除
-          </Button>
-        ) : (
-          <Space size={0}>
-            {isPreviewable(row.contentType || "", row.key) && (
-              <Button type="link" size="small" onClick={() => void openObject(row, true)}>
-                预览
-              </Button>
-            )}
-            <Button type="link" size="small" onClick={() => void openObject(row, false)}>
-              下载
-            </Button>
-            <Dropdown
-              trigger={["click"]}
-              menu={{
-                items: [
-                  ...(info?.publicRead ? [{ key: "PUBLIC", label: "公开直链（永久有效，可直接当外链）" }] : []),
-                  { key: "VIEW", label: "浏览链接（浏览器直接打开看图/PDF）" },
-                  { key: "DOWNLOAD", label: "下载链接（强制下载文件）" },
-                  { key: "PUT", label: "上传链接（谁拿到都能覆盖这个文件）" },
-                ],
-                onClick: ({ key }) => void share(row, key as "PUBLIC" | "VIEW" | "DOWNLOAD" | "PUT"),
-              }}
-            >
-              <Button type="link" size="small" icon={<LinkOutlined />}>
-                链接
-              </Button>
-            </Dropdown>
-            <Button type="link" size="small" icon={<CopyOutlined />} onClick={() => void openCopy(row)}>
-              复制
-            </Button>
-            <Button type="link" size="small" danger icon={<DeleteOutlined />} onClick={() => confirmRemove([row.key], "文件")}>
-              删除
-            </Button>
-          </Space>
-        ),
-    },
-  ];
-
-  if (!bucket) return null;
-
-  return (
-    <div
-      onDragOver={(e) => {
-        e.preventDefault();
-        setDropOver(true);
-      }}
-      onDragLeave={(e) => {
-        // 拖到子元素上也会触发 dragleave，只有真的拖出整个页面才收起提示
-        if (e.currentTarget.contains(e.relatedTarget as Node)) return;
-        setDropOver(false);
-      }}
-      onDrop={(e) => void onDrop(e)}
-    >
-      {contextHolder}
-      <div className="page-head">
-        <div>
-          <h2>
-            <FolderOpenOutlined /> {bucket}
-          </h2>
-          {info?.publicRead && (
-            <p>
-              <Tag color="blue">公开读</Tag>
-              这个桶里的文件不签名也能下载，别放不想公开的东西。
-            </p>
-          )}
-        </div>
-        <Space wrap>
-          <Select
-            value={expiry}
-            options={EXPIRY_OPTIONS}
-            onChange={setExpiry}
-            title="点「链接」生成的分享地址，到这个时间就失效"
-          />
-          <Button icon={<ReloadOutlined />} onClick={reload} loading={loading}>
-            刷新
-          </Button>
-        </Space>
-      </div>
-
-      <div className="toolbar">
-        <Button type="primary" icon={<CloudUploadOutlined />} onClick={() => fileRef.current?.click()}>
-          上传文件
-        </Button>
-        <Button icon={<CloudUploadOutlined />} onClick={() => dirRef.current?.click()}>
-          上传文件夹
-        </Button>
-        <Button icon={<FolderAddOutlined />} onClick={() => setFolderOpen(true)}>
-          新建文件夹
-        </Button>
-        <Button danger disabled={!selected.length} icon={<DeleteOutlined />} onClick={() => confirmRemove(selected, "选中的项")}>
-          删除选中{selected.length ? `（${selected.length}）` : ""}
-        </Button>
-        <div className="toolbar-spacer" />
-        <Input
-          allowClear
-          prefix={<SearchOutlined />}
-          placeholder="按文件名开头搜索（含子目录）"
-          value={searchInput}
-          onChange={(e) => setSearchInput(e.target.value)}
-          style={{ width: 260 }}
-        />
-        <input ref={fileRef} type="file" multiple hidden onChange={(e) => onPicked(e.target.files, false)} />
-        <input
-          ref={(el) => {
-            dirRef.current = el;
-            // React 的类型里没有 webkitdirectory 这个属性，只能直接设在元素上（选整个文件夹用）
-            if (el) el.setAttribute("webkitdirectory", "");
-          }}
-          type="file"
-          multiple
-          hidden
-          onChange={(e) => onPicked(e.target.files, true)}
-        />
-      </div>
-
-      <div
-        className={`dropzone${dropOver ? " over" : ""}`}
-        onClick={() => fileRef.current?.click()}
-        role="button"
-        tabIndex={0}
-      >
-        把文件或文件夹拖到这里上传，或点这里选择文件。同名文件会被覆盖。
-      </div>
-
-      <div className="breadcrumb-row">
-        <Breadcrumb
-          items={[
-            {
-              title: (
-                <a onClick={() => navigate("/buckets")}>
-                  <FolderOpenOutlined /> 全部存储桶
-                </a>
-              ),
+                );
             },
-            {
-              title: (
-                <a onClick={() => go("")} className="mono">
-                  {bucket}
-                </a>
-              ),
-            },
-            ...crumbs.map((c) => ({
-              title: (
-                <a key={c.path} onClick={() => go(c.path)}>
-                  {c.label}
-                </a>
-              ),
-            })),
-          ]}
-        />
-        <div className="toolbar-spacer" />
-        <span className="browser-count">
-          {search ? `搜到 ${list.length}${truncated ? "+" : ""} 个文件` : `共 ${list.length}${truncated ? "+" : ""} 项`}
-          {info && info.objects > 0 && ` · 桶内 ${info.objects.toLocaleString()} 个文件，${formatSize(info.size)}`}
-        </span>
-      </div>
+        },
+        {
+            title: "大小",
+            dataIndex: "size",
+            width: 110,
+            align: "right",
+            render: (size: number, row) => (row.dir ? "" : formatSize(size)),
+        },
+        {
+            title: "类型",
+            dataIndex: "contentType",
+            width: 170,
+            ellipsis: true,
+            render: (contentType: string, row) => (row.dir ? "" : contentType ? <Tag>{contentType}</Tag> : "—"),
+        },
+        {
+            title: "修改时间",
+            dataIndex: "lastModified",
+            width: 170,
+            render: (t: string, row) => (row.dir ? "" : formatTime(t)),
+        },
+        {
+            title: "操作",
+            key: "actions",
+            // 五个文字按钮（预览 下载 链接 复制 删除）连图标大约 292px，给少了最后一个会被裁掉
+            width: 310,
+            render: (_: unknown, row) =>
+                row.dir ? (
+                    <Button type="link" size="small" danger icon={<DeleteOutlined/>}
+                            onClick={() => confirmRemove([row.key], "文件夹")}>
+                        删除
+                    </Button>
+                ) : (
+                    <Space size={0}>
+                        {isPreviewable(row.contentType || "", row.key) && (
+                            <Button type="link" size="small" onClick={() => void openObject(row, true)}>
+                                预览
+                            </Button>
+                        )}
+                        <Button type="link" size="small" onClick={() => void openObject(row, false)}>
+                            下载
+                        </Button>
+                        <Dropdown
+                            trigger={["click"]}
+                            menu={{
+                                items: [
+                                    ...(info?.publicRead ? [{
+                                        key: "PUBLIC",
+                                        label: "公开直链（永久有效，可直接当外链）"
+                                    }] : []),
+                                    {key: "VIEW", label: "浏览链接（浏览器直接打开看图/PDF）"},
+                                    {key: "DOWNLOAD", label: "下载链接（强制下载文件）"},
+                                    {key: "PUT", label: "上传链接（谁拿到都能覆盖这个文件）"},
+                                ],
+                                onClick: ({key}) => void share(row, key as "PUBLIC" | "VIEW" | "DOWNLOAD" | "PUT"),
+                            }}
+                        >
+                            <Button type="link" size="small" icon={<LinkOutlined/>}>
+                                链接
+                            </Button>
+                        </Dropdown>
+                        <Button type="link" size="small" icon={<CopyOutlined/>} onClick={() => void openCopy(row)}>
+                            复制
+                        </Button>
+                        <Button type="link" size="small" danger icon={<DeleteOutlined/>}
+                                onClick={() => confirmRemove([row.key], "文件")}>
+                            删除
+                        </Button>
+                    </Space>
+                ),
+        },
+    ];
 
-      <Table<Row>
-        rowKey="key"
-        size="middle"
-        loading={loading}
-        dataSource={list}
-        columns={columns}
-        pagination={false}
-        scroll={{ x: 1000 }}
-        rowSelection={{
-          selectedRowKeys: selected,
-          onChange: (keys) => setSelected(keys.map(String)),
-        }}
-        locale={{
-          emptyText: search
-            ? "没有匹配的文件"
-            : "这个目录是空的。把文件拖到上面那块，或者点「上传文件」",
-        }}
-        summary={() =>
-          truncated ? (
-            <Table.Summary.Row>
-              <Table.Summary.Cell index={0} colSpan={5}>
-                <div className="browser-more">
-                  <Button
-                    type="link"
-                    icon={<FileAddOutlined />}
-                    loading={loading}
-                    onClick={() => void fetchList({ mode: "more", token: nextToken })}
-                  >
-                    还有更多，接着加载
-                  </Button>
+    if (!bucket) return null;
+
+    return (
+        <div
+            onDragOver={(e) => {
+                e.preventDefault();
+                setDropOver(true);
+            }}
+            onDragLeave={(e) => {
+                // 拖到子元素上也会触发 dragleave，只有真的拖出整个页面才收起提示
+                if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+                setDropOver(false);
+            }}
+            onDrop={(e) => void onDrop(e)}
+        >
+            {contextHolder}
+            <div className="page-head">
+                <div className="browser-title">
+                    <h2>
+                        <FolderOpenOutlined/> {bucket}
+                    </h2>
+                    {info?.publicRead && (
+                        <span className="browser-public-tip">
+                            <Tag color="blue" style={{ marginInlineEnd: 0 }}>公开读</Tag>
+                            <span>这个桶里的文件不签名也能下载，别放不想公开的东西。</span>
+                        </span>
+                    )}
                 </div>
-              </Table.Summary.Cell>
-            </Table.Summary.Row>
-          ) : null
-        }
-      />
+                <Space wrap>
+                    <Select
+                        value={expiry}
+                        options={EXPIRY_OPTIONS}
+                        onChange={changeExpiry}
+                        title="点「链接」生成的分享地址，到这个时间就失效"
+                    />
+                    <Button icon={<ReloadOutlined/>} onClick={reload} loading={loading}>
+                        刷新
+                    </Button>
+                </Space>
+            </div>
 
-      {preview && <Preview object={preview} onClose={() => setPreview(null)} />}
+            <div className="toolbar">
+                <Button type="primary" icon={<CloudUploadOutlined/>} onClick={() => fileRef.current?.click()}>
+                    上传文件
+                </Button>
+                <Button icon={<CloudUploadOutlined/>} onClick={() => dirRef.current?.click()}>
+                    上传文件夹
+                </Button>
+                <Button icon={<FolderAddOutlined/>} onClick={() => setFolderOpen(true)}>
+                    新建文件夹
+                </Button>
+                <Button danger disabled={!selected.length} icon={<DeleteOutlined/>}
+                        onClick={() => confirmRemove(selected, "选中的项")}>
+                    删除选中{selected.length ? `（${selected.length}）` : ""}
+                </Button>
+                <div className="toolbar-spacer"/>
+                <Input
+                    allowClear
+                    prefix={<SearchOutlined/>}
+                    placeholder="按文件名开头搜索（含子目录）"
+                    value={searchInput}
+                    onChange={(e) => setSearchInput(e.target.value)}
+                    style={{width: 260}}
+                />
+                <input ref={fileRef} type="file" multiple hidden onChange={(e) => onPicked(e.target.files, false)}/>
+                <input
+                    ref={(el) => {
+                        dirRef.current = el;
+                        // React 的类型里没有 webkitdirectory 这个属性，只能直接设在元素上（选整个文件夹用）
+                        if (el) el.setAttribute("webkitdirectory", "");
+                    }}
+                    type="file"
+                    multiple
+                    hidden
+                    onChange={(e) => onPicked(e.target.files, true)}
+                />
+            </div>
 
-      <Modal
-        title="新建文件夹"
-        open={folderOpen}
-        onCancel={() => setFolderOpen(false)}
-        onOk={() => void createFolder()}
-        okText="创建"
-        cancelText="取消"
-        destroyOnHidden
-      >
-        <Input
-          placeholder="文件夹名"
-          value={folderName}
-          onChange={(e) => setFolderName(e.target.value)}
-          onPressEnter={() => void createFolder()}
-          prefix={prefix ? <span className="mono">{prefix}</span> : undefined}
-          autoFocus
-          style={{ marginTop: 16 }}
-        />
-      </Modal>
+            <div
+                className={`dropzone${dropOver ? " over" : ""}`}
+                onClick={() => fileRef.current?.click()}
+                role="button"
+                tabIndex={0}
+            >
+                把文件或文件夹拖到这里上传，或点这里选择文件。同名文件会被覆盖。
+            </div>
 
-      <Modal
-        title={
-          <span>
+            <div className="breadcrumb-row">
+                <Breadcrumb
+                    items={[
+                        {
+                            title: (
+                                <a onClick={() => navigate("/buckets")}>
+                                    <FolderOpenOutlined/> 全部存储桶
+                                </a>
+                            ),
+                        },
+                        {
+                            title: (
+                                <a onClick={() => go("")} className="mono">
+                                    {bucket}
+                                </a>
+                            ),
+                        },
+                        ...crumbs.map((c) => ({
+                            title: (
+                                <a key={c.path} onClick={() => go(c.path)}>
+                                    {c.label}
+                                </a>
+                            ),
+                        })),
+                    ]}
+                />
+                <div className="toolbar-spacer"/>
+                <span className="browser-count">
+          {search ? `搜到 ${list.length}${truncated ? "+" : ""} 个文件` : `共 ${list.length}${truncated ? "+" : ""} 项`}
+                    {info && info.objects > 0 && ` · 桶内 ${info.objects.toLocaleString()} 个文件，${formatSize(info.size)}`}
+        </span>
+            </div>
+
+            <Table<Row>
+                rowKey="key"
+                size="middle"
+                loading={loading}
+                dataSource={list}
+                columns={columns}
+                pagination={false}
+                scroll={{x: 1000}}
+                rowSelection={{
+                    selectedRowKeys: selected,
+                    onChange: (keys) => setSelected(keys.map(String)),
+                }}
+                locale={{
+                    emptyText: search
+                        ? "没有匹配的文件"
+                        : "这个目录是空的。把文件拖到上面那块，或者点「上传文件」",
+                }}
+                summary={() =>
+                    truncated ? (
+                        <Table.Summary.Row>
+                            <Table.Summary.Cell index={0} colSpan={5}>
+                                <div className="browser-more">
+                                    <Button
+                                        type="link"
+                                        icon={<FileAddOutlined/>}
+                                        loading={loading}
+                                        onClick={() => void fetchList({mode: "more", token: nextToken})}
+                                    >
+                                        还有更多，接着加载
+                                    </Button>
+                                </div>
+                            </Table.Summary.Cell>
+                        </Table.Summary.Row>
+                    ) : null
+                }
+            />
+
+            {preview && <Preview object={preview} onClose={() => setPreview(null)}/>}
+
+            <Modal
+                title="新建文件夹"
+                open={folderOpen}
+                onCancel={() => setFolderOpen(false)}
+                onOk={() => void createFolder()}
+                okText="创建"
+                cancelText="取消"
+                destroyOnHidden
+            >
+                <Input
+                    placeholder="文件夹名"
+                    value={folderName}
+                    onChange={(e) => setFolderName(e.target.value)}
+                    onPressEnter={() => void createFolder()}
+                    prefix={prefix ? <span className="mono">{prefix}</span> : undefined}
+                    autoFocus
+                    style={{marginTop: 16}}
+                />
+            </Modal>
+
+            <Modal
+                title={
+                    <span>
             {copyForm.getFieldValue("move") ? "移动" : "复制"} <span className="mono">{copySource?.key}</span>
           </span>
-        }
-        open={copyOpen}
-        onCancel={() => setCopyOpen(false)}
-        onOk={() => copyForm.submit()}
-        okText="确定"
-        cancelText="取消"
-        destroyOnHidden
-      >
-        <Form form={copyForm} layout="vertical" requiredMark={false} onFinish={(v) => void doCopy(v)} style={{ marginTop: 16 }}>
-          <Form.Item label="目标存储桶" name="targetBucket" rules={[{ required: true, message: "请选择存储桶" }]}>
-            <Select options={allBuckets.map((b) => ({ value: b, label: b }))} />
-          </Form.Item>
-          <Form.Item
-            label="目标路径"
-            name="targetKey"
-            extra="目标位置已有同名文件时会被覆盖。"
-            rules={[{ required: true, whitespace: true, message: "请输入目标路径" }]}
-          >
-            <Input placeholder="folder/name.txt" />
-          </Form.Item>
-          <Form.Item name="move" valuePropName="checked">
-            <Checkbox>完成后删除原文件（相当于移动）</Checkbox>
-          </Form.Item>
-        </Form>
-      </Modal>
-    </div>
-  );
+                }
+                open={copyOpen}
+                onCancel={() => setCopyOpen(false)}
+                onOk={() => copyForm.submit()}
+                okText="确定"
+                cancelText="取消"
+                destroyOnHidden
+            >
+                <Form form={copyForm} layout="vertical" requiredMark={false} onFinish={(v) => void doCopy(v)}
+                      style={{marginTop: 16}}>
+                    <Form.Item label="目标存储桶" name="targetBucket"
+                               rules={[{required: true, message: "请选择存储桶"}]}>
+                        <Select options={allBuckets.map((b) => ({value: b, label: b}))}/>
+                    </Form.Item>
+                    <Form.Item
+                        label="目标路径"
+                        name="targetKey"
+                        extra="目标位置已有同名文件时会被覆盖。"
+                        rules={[{required: true, whitespace: true, message: "请输入目标路径"}]}
+                    >
+                        <Input placeholder="folder/name.txt"/>
+                    </Form.Item>
+                    <Form.Item name="move" valuePropName="checked">
+                        <Checkbox>完成后删除原文件（相当于移动）</Checkbox>
+                    </Form.Item>
+                </Form>
+            </Modal>
+        </div>
+    );
 };
 
 export default Browser;
