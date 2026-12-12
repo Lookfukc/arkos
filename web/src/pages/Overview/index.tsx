@@ -354,17 +354,17 @@ const Overview: React.FC = () => {
                 },
                 {
                   title: t("overview.objectCount"),
-                  dataIndex: "objectCount",
+                  dataIndex: "objects",
                   width: 90,
                   align: "right",
-                  render: (n: number) => n.toLocaleString(),
+                  render: (n?: number) => (n ?? 0).toLocaleString(),
                 },
                 {
                   title: t("overview.usedSpace"),
                   dataIndex: "size",
                   width: 110,
                   align: "right",
-                  render: (s: number) => formatSize(s),
+                  render: (s?: number) => formatSize(s ?? 0),
                 },
               ]}
             />
