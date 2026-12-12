@@ -21,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	"arkos/internal/store"
+	"gitee.com/xie-fanlei/arkos/internal/store"
 )
 
 const (

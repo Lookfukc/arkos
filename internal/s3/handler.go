@@ -18,7 +18,7 @@ import (
 	"sync"
 	"time"
 
-	"arkos/internal/store"
+	"gitee.com/xie-fanlei/arkos/internal/store"
 )
 
 // Handler 是 S3 数据口。它自己就是 http.Handler，按路径分发，不依赖任何路由框架。

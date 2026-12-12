@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"arkos/internal/store"
+	"gitee.com/xie-fanlei/arkos/internal/store"
 )
 
 // maxXMLBody 是 XML 请求体（批量删除、完成分片）的上限。

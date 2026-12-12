@@ -5,7 +5,7 @@ import (
 	"errors"
 	"net/http"
 
-	"arkos/internal/store"
+	"gitee.com/xie-fanlei/arkos/internal/store"
 )
 
 // Error 是要回给客户端的 S3 错误。Status、Code 都取 S3 协议里规定的值，各个 SDK 靠 Code 分支。

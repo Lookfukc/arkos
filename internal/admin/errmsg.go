@@ -7,8 +7,8 @@ import (
 	"net/http"
 	"strings"
 
-	"arkos/internal/httpx"
-	"arkos/internal/store"
+	"gitee.com/xie-fanlei/arkos/internal/httpx"
+	"gitee.com/xie-fanlei/arkos/internal/store"
 )
 
 // storeMessage 把错误翻译成管理接口的状态码和给管理员看的中文说明。
