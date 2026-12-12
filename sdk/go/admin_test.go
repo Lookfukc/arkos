@@ -45,7 +45,14 @@ func TestGoSDK_CreateBucketWithKey(t *testing.T) {
 	s3HTTP := httptest.NewServer(s3.New(eng, arkos.DefaultRegion, nil, slog.Default()))
 	t.Cleanup(s3HTTP.Close)
 
-	adm := arkos.NewAdmin(adminHTTP.URL, "admin", "Admin-Pass-12345")
+	adm, err := arkos.New("", "", "", arkos.Options{
+		AdminEndpoint: adminHTTP.URL,
+		AdminUser:     "admin",
+		AdminPassword: "Admin-Pass-12345",
+	})
+	if err != nil {
+		t.Fatalf("arkos.New: %v", err)
+	}
 
 	// 一步创建存储桶 + 专属读写密钥
 	key, err := adm.CreateBucketWithKey(ctx, "app-uploads", "app-uploads-rw", "readwrite", false, 100*1024*1024, 30)

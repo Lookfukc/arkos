@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -33,73 +34,22 @@ type CreatedKey struct {
 	Enabled   bool    `json:"enabled"`
 }
 
-// AdminClient 连接 arkos 管理口（默认 http://127.0.0.1:9001），用于以代码方式建桶与创建访问密钥。
-// 数据口（:9000）不暴露管理接口，因此管理操作必须走管理口。
-type AdminClient struct {
-	endpoint string
-	username string
-	password string
-	token    string
-	http     *http.Client
-}
-
-// NewAdmin 创建一个管理口客户端。adminEndpoint 示例："http://127.0.0.1:9001"。
-func NewAdmin(adminEndpoint, username, password string, httpClient ...*http.Client) *AdminClient {
-	if !strings.Contains(adminEndpoint, "://") {
-		adminEndpoint = "http://" + adminEndpoint
-	}
-	hc := &http.Client{}
-	if len(httpClient) > 0 && httpClient[0] != nil {
-		hc = httpClient[0]
-	}
-	return &AdminClient{
-		endpoint: strings.TrimRight(adminEndpoint, "/"),
-		username: username,
-		password: password,
-		http:     hc,
-	}
-}
-
-// Login 登录管理口并缓存访问令牌。其他方法在未登录时会自动调用 Login。
-func (a *AdminClient) Login(ctx context.Context) error {
-	var out struct {
-		AccessToken string `json:"accessToken"`
-	}
-	err := a.call(ctx, http.MethodPost, "/api/v1/auth/login", map[string]string{
-		"username": a.username,
-		"password": a.password,
-	}, false, &out)
-	if err != nil {
-		return err
-	}
-	a.token = out.AccessToken
-	return nil
-}
-
-// CreateBucket 通过管理口创建存储桶（支持同时设置公开读与容量配额，quotaBytes=0 表示不限）。
-func (a *AdminClient) CreateBucket(ctx context.Context, name string, publicRead bool, quotaBytes int64) error {
-	return a.call(ctx, http.MethodPost, "/api/v1/buckets", map[string]any{
-		"name":       name,
-		"publicRead": publicRead,
-		"quotaBytes": quotaBytes,
-	}, true, nil)
-}
-
-// CreateKey 创建一把 S3 访问密钥，返回 AccessKey 与一次性 SecretKey。
-func (a *AdminClient) CreateKey(ctx context.Context, req CreateKeyRequest) (CreatedKey, error) {
+// CreateKey 通过管理口创建一把 S3 访问密钥，返回 AccessKey 与一次性 SecretKey。
+// 需要在 New(..., Options{AdminEndpoint, AdminUser, AdminPassword}) 中配置管理口信息。
+func (c *Client) CreateKey(ctx context.Context, req CreateKeyRequest) (CreatedKey, error) {
 	var out CreatedKey
-	err := a.call(ctx, http.MethodPost, "/api/v1/keys", req, true, &out)
+	err := c.adminCall(ctx, http.MethodPost, "/api/v1/keys", req, true, &out)
 	return out, err
 }
 
-// DeleteKey 删除指定的访问密钥。
-func (a *AdminClient) DeleteKey(ctx context.Context, accessKey string) error {
-	return a.call(ctx, http.MethodDelete, "/api/v1/keys/"+awsEncode(accessKey), nil, true, nil)
+// DeleteKey 通过管理口删除指定的访问密钥。
+func (c *Client) DeleteKey(ctx context.Context, accessKey string) error {
+	return c.adminCall(ctx, http.MethodDelete, "/api/v1/keys/"+awsEncode(accessKey), nil, true, nil)
 }
 
-// CreateBucketWithKey 一步完成：创建存储桶 + 为该桶创建专属授权密钥。
+// CreateBucketWithKey 一步完成：创建存储桶（支持公开读与容量配额）+ 为该桶创建专属授权密钥。
 // perm 可选 "readonly" 或 "readwrite"（留空默认 "readwrite"）。
-func (a *AdminClient) CreateBucketWithKey(
+func (c *Client) CreateBucketWithKey(
 	ctx context.Context,
 	bucket, keyName, perm string,
 	publicRead bool,
@@ -112,19 +62,44 @@ func (a *AdminClient) CreateBucketWithKey(
 	if keyName == "" {
 		keyName = bucket + "-key"
 	}
-	if err := a.CreateBucket(ctx, bucket, publicRead, quotaBytes); err != nil {
+	if err := c.adminCall(ctx, http.MethodPost, "/api/v1/buckets", map[string]any{
+		"name":       bucket,
+		"publicRead": publicRead,
+		"quotaBytes": quotaBytes,
+	}, true, nil); err != nil {
 		return CreatedKey{}, err
 	}
-	return a.CreateKey(ctx, CreateKeyRequest{
+	return c.CreateKey(ctx, CreateKeyRequest{
 		Name:        keyName,
 		Grants:      []Grant{{Bucket: bucket, Prefix: "", Perm: perm}},
 		ExpiresDays: expiresDays,
 	})
 }
 
-func (a *AdminClient) call(ctx context.Context, method, apiPath string, body any, needAuth bool, dest any) error {
-	if needAuth && a.token == "" {
-		if err := a.Login(ctx); err != nil {
+func (c *Client) adminLogin(ctx context.Context) error {
+	if c.adminEndpoint == "" {
+		return errors.New("arkos: Options.AdminEndpoint is required for key management")
+	}
+	var out struct {
+		AccessToken string `json:"accessToken"`
+	}
+	err := c.adminCall(ctx, http.MethodPost, "/api/v1/auth/login", map[string]string{
+		"username": c.adminUser,
+		"password": c.adminPassword,
+	}, false, &out)
+	if err != nil {
+		return err
+	}
+	c.adminToken = out.AccessToken
+	return nil
+}
+
+func (c *Client) adminCall(ctx context.Context, method, apiPath string, body any, needAuth bool, dest any) error {
+	if c.adminEndpoint == "" {
+		return errors.New("arkos: Options.AdminEndpoint is required for key management")
+	}
+	if needAuth && c.adminToken == "" {
+		if err := c.adminLogin(ctx); err != nil {
 			return err
 		}
 	}
@@ -136,7 +111,7 @@ func (a *AdminClient) call(ctx context.Context, method, apiPath string, body any
 		}
 		r = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, a.endpoint+apiPath, r)
+	req, err := http.NewRequestWithContext(ctx, method, c.adminEndpoint+apiPath, r)
 	if err != nil {
 		return err
 	}
@@ -144,9 +119,9 @@ func (a *AdminClient) call(ctx context.Context, method, apiPath string, body any
 		req.Header.Set("Content-Type", "application/json")
 	}
 	if needAuth {
-		req.Header.Set("Authorization", "Bearer "+a.token)
+		req.Header.Set("Authorization", "Bearer "+c.adminToken)
 	}
-	resp, err := a.http.Do(req)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return err
 	}
@@ -158,10 +133,10 @@ func (a *AdminClient) call(ctx context.Context, method, apiPath string, body any
 		Data json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return fmt.Errorf("arkos admin: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return fmt.Errorf("arkos: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	if resp.StatusCode >= 300 || env.Code != 200 {
-		return fmt.Errorf("arkos admin: HTTP %d (code=%d): %s", resp.StatusCode, env.Code, env.Msg)
+		return fmt.Errorf("arkos: HTTP %d (code=%d): %s", resp.StatusCode, env.Code, env.Msg)
 	}
 	if dest != nil && len(env.Data) > 0 && string(env.Data) != "null" {
 		return json.Unmarshal(env.Data, dest)

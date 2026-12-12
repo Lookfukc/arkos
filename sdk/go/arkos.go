@@ -32,11 +32,15 @@ const (
 )
 
 // Options 是创建 Client 时的可选配置。
+// 如需通过代码建桶并签发密钥，填写 AdminEndpoint / AdminUser / AdminPassword 即可直接调用 CreateKey / CreateBucketWithKey。
 type Options struct {
 	Region             string
 	HTTPClient         *http.Client
 	PartSize           int64
 	MultipartThreshold int64
+	AdminEndpoint      string
+	AdminUser          string
+	AdminPassword      string
 }
 
 // Client 是 arkos 对象存储客户端。并发安全，可全局复用。
@@ -48,6 +52,10 @@ type Client struct {
 	http               *http.Client
 	partSize           int64
 	multipartThreshold int64
+	adminEndpoint      string
+	adminUser          string
+	adminPassword      string
+	adminToken         string
 }
 
 // ObjectInfo 是对象的元信息。
@@ -72,14 +80,18 @@ type CompletedPart struct {
 	ETag       string
 }
 
-// New 创建一个 arkos 客户端。endpoint 示例："http://127.0.0.1:9000"。
+// New 创建一个 arkos 客户端。endpoint 示例："http://127.0.0.1:9000"（仅调用管理接口时可留空）。
 func New(endpoint, accessKey, secretKey string, opts ...Options) (*Client, error) {
-	if !strings.Contains(endpoint, "://") {
-		endpoint = "http://" + endpoint
-	}
-	u, err := url.Parse(strings.TrimRight(endpoint, "/"))
-	if err != nil {
-		return nil, fmt.Errorf("arkos: invalid endpoint: %w", err)
+	var u *url.URL
+	if endpoint != "" {
+		if !strings.Contains(endpoint, "://") {
+			endpoint = "http://" + endpoint
+		}
+		var err error
+		u, err = url.Parse(strings.TrimRight(endpoint, "/"))
+		if err != nil {
+			return nil, fmt.Errorf("arkos: invalid endpoint: %w", err)
+		}
 	}
 	var opt Options
 	if len(opts) > 0 {
@@ -101,6 +113,10 @@ func New(endpoint, accessKey, secretKey string, opts ...Options) (*Client, error
 	if threshold <= 0 {
 		threshold = DefaultMultipartThreshold
 	}
+	adminEP := strings.TrimRight(opt.AdminEndpoint, "/")
+	if adminEP != "" && !strings.Contains(adminEP, "://") {
+		adminEP = "http://" + adminEP
+	}
 	return &Client{
 		endpoint:           u,
 		accessKey:          accessKey,
@@ -109,6 +125,9 @@ func New(endpoint, accessKey, secretKey string, opts ...Options) (*Client, error
 		http:               hc,
 		partSize:           partSize,
 		multipartThreshold: threshold,
+		adminEndpoint:      adminEP,
+		adminUser:          opt.AdminUser,
+		adminPassword:      opt.AdminPassword,
 	}, nil
 }
 
