@@ -66,6 +66,8 @@ docker logs arkos
 
 先在控制台的「访问密钥」里创建一对密钥，指定它能访问哪些桶、哪个前缀、什么权限。密钥只在创建时显示一次，可以设有效期。
 
+前缀是文件名开头的一段，用来把一把密钥的范围缩到某个目录（如 `photos/`），留空就是整个桶。各种填法和填完之后的边界见[图文使用指南](docs/guide.md)的 6.1 节。
+
 **[mc](https://min.io/docs/minio/linux/reference/minio-mc.html)**
 
 ```bash
