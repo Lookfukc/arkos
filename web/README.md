@@ -51,7 +51,7 @@ src/
   contexts/     语言（useI18n）与主题
   hooks/        主题、路由查询参数
   i18n/         messages.ts（两套文案表）与 runtime.ts（组件外取文案、语言订阅）
-  pages/        各页面：概览、存储桶、文件浏览、访问密钥、用户组、用户管理、登录记录、操作记录、修改密码
+  pages/        各页面：概览、存储桶、文件浏览、访问密钥、用户组、用户管理、登录日志、操作日志、修改密码
   router/       路由表（菜单也是这几项，写死在这里）
   stores/       登录态（zustand，存 sessionStorage）与上传队列
   types/        接口数据类型，字段名与后端 JSON 一一对应

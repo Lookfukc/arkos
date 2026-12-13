@@ -207,7 +207,7 @@ const Buckets: React.FC = () => {
     {
       title: t("容量配额"),
       dataIndex: "quotaBytes",
-      width: 170,
+      width: 150,
       render: (quota: number, row) => {
         if (!quota) return <span style={{ color: "var(--tl-text-faint)" }}>{t("不限")}</span>;
         const used = Math.min(100, Math.round((row.size / quota) * 100));
@@ -222,27 +222,27 @@ const Buckets: React.FC = () => {
     {
       title: t("overview.objectCount"),
       dataIndex: "objects",
-      width: 100,
+      width: 90,
       align: "right",
       render: (n: number) => n.toLocaleString(),
     },
     {
       title: t("大小"),
       dataIndex: "size",
-      width: 110,
+      width: 100,
       align: "right",
       render: (n: number) => formatSize(n),
     },
     {
       title: t("common.createdAt"),
       dataIndex: "createTime",
-      width: 170,
+      width: 160,
       render: (v: string) => formatTime(v),
     },
     {
       title: t("common.actions"),
       key: "actions",
-      width: superUser ? 215 : 90,
+      width: superUser ? 205 : 90,
       fixed: "right",
       render: (_: unknown, row) => (
         <Space size={0}>
