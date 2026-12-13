@@ -2,7 +2,6 @@ package admin
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/gin-gonic/gin"
 
@@ -102,7 +101,7 @@ func (s *Server) createBucket(c *gin.Context) {
 		}
 		b.QuotaBytes = in.QuotaBytes
 	}
-	s.audit(c, "创建桶", b.Name, "")
+	s.audit(c, actBucketCreate, b.Name, nil)
 	httpx.OK(c, bucketVO{Bucket: b})
 }
 
@@ -146,22 +145,22 @@ func (s *Server) updateBucket(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
-	var notes []string
+	var changes []auditChange
 	if in.PublicRead != nil {
 		if err := s.e.Meta.SetBucketPublic(ctx, name, *in.PublicRead); err != nil {
 			s.fail(c, err)
 			return
 		}
-		notes = append(notes, fmt.Sprintf("公开读：%t", *in.PublicRead))
+		changes = append(changes, auditChange{K: "publicRead", V: *in.PublicRead})
 	}
 	if in.QuotaBytes != nil {
 		if err := s.e.Meta.SetBucketQuota(ctx, name, *in.QuotaBytes); err != nil {
 			s.fail(c, err)
 			return
 		}
-		notes = append(notes, fmt.Sprintf("容量配额：%d 字节", *in.QuotaBytes))
+		changes = append(changes, auditChange{K: "quotaBytes", V: *in.QuotaBytes})
 	}
-	s.audit(c, "修改桶", name, fmt.Sprint(notes))
+	s.audit(c, actBucketUpdate, name, gin.H{"changes": changes})
 	b, err := s.e.Meta.GetBucket(ctx, name)
 	if err != nil {
 		s.fail(c, err)
@@ -184,10 +183,6 @@ func (s *Server) deleteBucket(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
-	detail := "只删空桶"
-	if force {
-		detail = "强制删除，连同桶内全部对象"
-	}
-	s.audit(c, "删除桶", name, detail)
+	s.audit(c, actBucketDelete, name, gin.H{"force": force})
 	httpx.OK(c, nil)
 }

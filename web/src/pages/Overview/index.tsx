@@ -68,6 +68,7 @@ const Overview: React.FC = () => {
     const labels = series.map((p) => p.label);
     const ingress = series.map((p) => p.ingressBytes);
     const egress = series.map((p) => p.egressBytes);
+    const hasTraffic = [...ingress, ...egress].some((v) => (v ?? 0) > 0);
     return {
       tooltip: {
         trigger: "axis",
@@ -102,7 +103,8 @@ const Overview: React.FC = () => {
       yAxis: {
         type: "value",
         splitLine: { lineStyle: { color: splitLineColor } },
-        axisLabel: { color: axisColor, fontSize: 11, formatter: (v: number) => formatSize(v) },
+        // 一点流量都没有时纵轴只剩 0 到 1 字节，刻度全是 0B，不如不标
+        axisLabel: { show: hasTraffic, color: axisColor, fontSize: 11, formatter: (v: number) => formatSize(v) },
       },
       series: [
         {

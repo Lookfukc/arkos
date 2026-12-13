@@ -50,11 +50,11 @@ const Keys: React.FC = () => {
     try {
       const res = await keyService.list();
       if (res?.code === 200 && Array.isArray(res.data)) setRows(res.data);
-      else if (res) messageApi.error(res.msg || "读取密钥失败");
+      else if (res) messageApi.error(res.msg || t("读取密钥失败"));
     } finally {
       setLoading(false);
     }
-  }, [messageApi]);
+  }, [messageApi, t]);
 
   useEffect(() => {
     void load();
@@ -106,13 +106,13 @@ const Keys: React.FC = () => {
       if (res?.code === 200) {
         setOpen(false);
         if (editing) {
-          messageApi.success("密钥已更新");
+          messageApi.success(t("密钥已更新"));
         } else if (res.data) {
           setCreated(res.data);
         }
         void load();
       } else if (res) {
-        messageApi.error(res.msg || "保存失败");
+        messageApi.error(res.msg || t("保存失败"));
       }
     } finally {
       setSaving(false);
@@ -122,26 +122,26 @@ const Keys: React.FC = () => {
   const onToggle = async (row: AccessKey, enabled: boolean) => {
     const res = await keyService.update(row.accessKey, { enabled });
     if (res?.code === 200) void load();
-    else messageApi.error(res?.msg || "修改失败");
+    else messageApi.error(res?.msg || t("修改失败"));
   };
 
   const onDelete = async (row: AccessKey) => {
     const res = await keyService.remove(row.accessKey);
     if (res?.code === 200) {
-      messageApi.success("密钥已删除");
+      messageApi.success(t("密钥已删除"));
       void load();
     } else if (res) {
-      messageApi.error(res.msg || "删除失败");
+      messageApi.error(res.msg || t("删除失败"));
     }
   };
 
   const columns: TableProps<AccessKey>["columns"] = [
     {
-      title: "名称",
+      title: t("common.name"),
       dataIndex: "name",
       width: 180,
       ellipsis: true,
-      render: (name: string) => name || <span style={{ color: "var(--tl-text-faint)" }}>未命名</span>,
+      render: (name: string) => name || <span style={{ color: "var(--tl-text-faint)" }}>{t("未命名")}</span>,
     },
     {
       title: "AccessKey",
@@ -150,7 +150,7 @@ const Keys: React.FC = () => {
       render: (accessKey: string) => (
         <Space size={6}>
           <span className="mono">{accessKey}</span>
-          <Tooltip title="复制">
+          <Tooltip title={t("复制")}>
             <Button
               size="small"
               type="text"
@@ -162,7 +162,7 @@ const Keys: React.FC = () => {
       ),
     },
     {
-      title: "权限",
+      title: t("权限"),
       dataIndex: "grants",
       render: (grants: Grant[]) => <GrantTags grants={grants} />,
     },
@@ -170,7 +170,7 @@ const Keys: React.FC = () => {
     ...(superUser
       ? [
           {
-            title: "属主" as const,
+            title: t("属主"),
             dataIndex: "createdBy" as const,
             width: 140,
             ellipsis: true,
@@ -179,7 +179,7 @@ const Keys: React.FC = () => {
         ]
       : []),
     {
-      title: "启用",
+      title: t("common.enabled"),
       dataIndex: "enabled",
       width: 80,
       render: (enabled: boolean, row) => (
@@ -187,45 +187,43 @@ const Keys: React.FC = () => {
       ),
     },
     {
-      title: "有效期",
+      title: t("有效期"),
       dataIndex: "expiresAt",
       width: 180,
       render: (expiresAt: string | null) => {
-        if (!expiresAt) return <Tag>永不过期</Tag>;
+        if (!expiresAt) return <Tag>{t("永不过期")}</Tag>;
         const expired = new Date(expiresAt).getTime() <= Date.now();
         return (
-          <Tooltip title={`到 ${formatTime(expiresAt)}`}>
-            <Tag color={expired ? "red" : "gold"}>{expired ? `已过期 · ${formatTime(expiresAt)}` : formatTime(expiresAt)}</Tag>
+          <Tooltip title={t("到 {p1}", { p1: formatTime(expiresAt) })}>
+            <Tag color={expired ? "red" : "gold"}>{expired ? t("已过期 · {p1}", { p1: formatTime(expiresAt) }) : formatTime(expiresAt)}</Tag>
           </Tooltip>
         );
       },
     },
     {
-      title: "最近使用",
+      title: t("最近使用"),
       dataIndex: "lastUsedTime",
       width: 170,
-      render: (t: string | null) => (t ? formatTime(t) : "从未"),
+      render: (v: string | null) => (v ? formatTime(v) : t("从未")),
     },
     {
-      title: "操作",
+      title: t("common.actions"),
       key: "actions",
       width: 140,
       render: (_: unknown, row) => (
         <Space size={0}>
           <Button type="link" size="small" onClick={() => openEdit(row)}>
-            编辑
-          </Button>
+            {t("common.edit")}</Button>
           <Popconfirm
-            title="确认删除该访问密钥？"
-            description="删除后该密钥将立即失效。"
-            okText="删除"
+            title={t("确认删除该访问密钥？")}
+            description={t("删除后该密钥将立即失效。")}
+            okText={t("common.delete")}
             okButtonProps={{ danger: true }}
-            cancelText="取消"
+            cancelText={t("common.cancel")}
             onConfirm={() => void onDelete(row)}
           >
             <Button type="link" size="small" danger>
-              删除
-            </Button>
+              {t("common.delete")}</Button>
           </Popconfirm>
         </Space>
       ),
@@ -246,11 +244,9 @@ const Keys: React.FC = () => {
         </div>
         <Space>
           <Button icon={<ReloadOutlined />} onClick={() => void load()} loading={loading}>
-            刷新
-          </Button>
+            {t("common.refresh")}</Button>
           <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>
-            新建密钥
-          </Button>
+            {t("keys.new")}</Button>
         </Space>
       </div>
       <Card>
@@ -264,48 +260,48 @@ const Keys: React.FC = () => {
             defaultPageSize: 10,
             showSizeChanger: true,
             pageSizeOptions: [10, 20, 50, 100],
-            showTotal: (t) => `共 ${t} 条`,
+            showTotal: (total) => t("共 {total} 条", { total: total }),
           }}
           scroll={{ x: superUser ? 1150 : 1000 }}
-          locale={{ emptyText: "暂无访问密钥" }}
+          locale={{ emptyText: t("暂无访问密钥") }}
         />
       </Card>
 
       <Modal
-        title={editing ? "编辑密钥" : "新建密钥"}
+        title={editing ? t("编辑密钥") : t("keys.new")}
         open={open}
         onCancel={() => setOpen(false)}
         onOk={() => form.submit()}
-        okText="保存"
-        cancelText="取消"
+        okText={t("common.save")}
+        cancelText={t("common.cancel")}
         confirmLoading={saving}
         width={680}
         destroyOnHidden
       >
         <Form form={form} layout="vertical" requiredMark={false} onFinish={(v) => void onSubmit(v)} style={{ marginTop: 16 }}>
           <Form.Item
-            label="名称"
+            label={t("common.name")}
             name="name"
-            extra="用于标识调用方，例如 media-service、backup-job。"
-            rules={[{ max: 64, message: "名称最多 64 个字" }]}
+            extra={t("用于标识调用方，例如 media-service、backup-job。")}
+            rules={[{ max: 64, message: t("名称最多 64 个字") }]}
           >
-            <Input placeholder="用途说明" />
+            <Input placeholder={t("用途说明")} />
           </Form.Item>
-          <Form.Item label="权限" required style={{ marginBottom: 8 }}>
+          <Form.Item label={t("权限")} required style={{ marginBottom: 8 }}>
             <GrantEditor buckets={buckets} allowAdmin={superUser} limits={limits} />
           </Form.Item>
           <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: -8 }}>
-            只读：能列出和下载。读写：还能上传、删除。
-            {superUser && " 管理：全部存储桶的全部权限，包括建桶和删桶。"}
-            {!superUser && " 一条授权都没有的密钥什么都做不了。"}
+            {t("只读：能列出和下载。读写：还能上传、删除。")}
+            {superUser && t("管理：全部存储桶的全部权限，包括建桶和删桶。")}
+            {!superUser && t("一条授权都没有的密钥什么都做不了。")}
           </Typography.Paragraph>
           <Space size={16} align="start">
-            <Form.Item label="有效期" name="expiryKind">
+            <Form.Item label={t("有效期")} name="expiryKind">
               <Select
                 style={{ width: 160 }}
                 options={[
-                  { value: "never", label: "永不过期" },
-                  { value: "days", label: "按天数计" },
+                  { value: "never", label: t("永不过期") },
+                  { value: "days", label: t("按天数计") },
                 ]}
               />
             </Form.Item>
@@ -313,11 +309,11 @@ const Keys: React.FC = () => {
               {({ getFieldValue }) =>
                 getFieldValue("expiryKind") === "days" ? (
                   <Form.Item
-                    label="从现在起"
+                    label={t("从现在起")}
                     name="expiresDays"
-                    rules={[{ required: true, message: "填天数" }]}
+                    rules={[{ required: true, message: t("填天数") }]}
                   >
-                    <Input type="number" min={1} max={3650} suffix="天后过期" style={{ width: 160 }} />
+                    <Input type="number" min={1} max={3650} suffix={t("天后过期")} style={{ width: 160 }} />
                   </Form.Item>
                 ) : null
               }
@@ -330,20 +326,17 @@ const Keys: React.FC = () => {
         open={!!created}
         title={
           <span>
-            <KeyOutlined /> 密钥已创建
-          </span>
+            <KeyOutlined /> {t("密钥已创建")}</span>
         }
         onCancel={() => setCreated(null)}
         footer={
           <Button type="primary" onClick={() => setCreated(null)}>
-            我已经保存好了
-          </Button>
+            {t("我已经保存好了")}</Button>
         }
         width={560}
       >
         <Typography.Paragraph type="warning">
-          私钥（SecretKey）只显示这一次，关掉这个窗口就再也看不到了。现在就复制到程序的配置里。
-        </Typography.Paragraph>
+          {t("私钥（SecretKey）只显示这一次，关掉这个窗口就再也看不到了。现在就复制到程序的配置里。")}</Typography.Paragraph>
         {created && (
           <div className="secret-box">
             <div className="secret-row">
@@ -354,8 +347,7 @@ const Keys: React.FC = () => {
                 icon={<CopyOutlined />}
                 onClick={() => void copyText(created.accessKey)}
               >
-                复制
-              </Button>
+                {t("复制")}</Button>
             </div>
             <div className="secret-row">
               <span className="secret-label">SecretKey</span>
@@ -365,8 +357,7 @@ const Keys: React.FC = () => {
                 icon={<CopyOutlined />}
                 onClick={() => void copyText(created.secretKey || "")}
               >
-                复制
-              </Button>
+                {t("复制")}</Button>
             </div>
           </div>
         )}

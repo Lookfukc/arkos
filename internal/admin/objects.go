@@ -67,7 +67,7 @@ func (s *Server) listObjects(c *gin.Context) {
 	if v := q.Get("limit"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 || n > maxListLimit {
-			httpx.Fail(c, httpx.Invalid(fmt.Sprintf("limit 须是 1–%d 的整数", maxListLimit)))
+			httpx.Fail(c, httpx.Invalidf("limit 须是 1–%d 的整数", maxListLimit))
 			return
 		}
 		limit = n
@@ -113,11 +113,12 @@ func (s *Server) deleteObject(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
-	detail := ""
+	// 以 / 结尾的是「目录」，连同里面的对象一起删；详情里记下删了几个，只删一个时不啰嗦。
+	var detail any
 	if n > 1 {
-		detail = fmt.Sprintf("连目录下的对象一起删，共 %d 个", n)
+		detail = gin.H{"deleted": n}
 	}
-	s.audit(c, "删除对象", name+"/"+key, detail)
+	s.audit(c, actObjectDelete, name+"/"+key, detail)
 	httpx.OK(c, gin.H{"deleted": n})
 }
 
@@ -136,7 +137,7 @@ func (s *Server) deleteObjects(c *gin.Context) {
 		return
 	}
 	if len(in.Keys) > maxDeleteBatch {
-		httpx.Fail(c, httpx.Invalid(fmt.Sprintf("一次最多删除 %d 项", maxDeleteBatch)))
+		httpx.Fail(c, httpx.Invalidf("一次最多删除 %d 项", maxDeleteBatch))
 		return
 	}
 	var objects, folders []string
@@ -180,7 +181,7 @@ func (s *Server) deleteObjects(c *gin.Context) {
 			return
 		}
 	}
-	s.audit(c, "批量删除对象", name, fmt.Sprintf("共 %d 项，其中目录 %d 个，递归：%t", len(in.Keys), len(folders), in.Recursive))
+	s.audit(c, actObjectsDelete, name, gin.H{"count": len(in.Keys), "folders": len(folders), "recursive": in.Recursive})
 	httpx.OK(c, gin.H{"deleted": deleted})
 }
 
@@ -213,7 +214,7 @@ func (s *Server) createFolder(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
-	s.audit(c, "新建目录", name+"/"+key, "")
+	s.audit(c, actFolderCreate, name+"/"+key, nil)
 	httpx.OK(c, o)
 }
 
@@ -249,7 +250,7 @@ func (s *Server) copyObject(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
-	s.audit(c, "复制对象", name+"/"+in.SourceKey, "到 "+dst+"/"+in.TargetKey)
+	s.audit(c, actObjectCopy, name+"/"+in.SourceKey, gin.H{"to": dst + "/" + in.TargetKey})
 	httpx.OK(c, o)
 }
 
@@ -314,7 +315,7 @@ func (s *Server) presign(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
-	s.audit(c, "生成分享链接", name+"/"+in.Key, fmt.Sprintf("%s，%s 过期", method, now.Add(expires).Format(time.RFC3339)))
+	s.audit(c, actShareLink, name+"/"+in.Key, gin.H{"method": method, "expiresAt": now.Add(expires).Format(time.RFC3339)})
 	httpx.OK(c, gin.H{"url": u, "expiresAt": now.Add(expires).Format(time.RFC3339), "expiresIn": int(expires.Seconds())})
 }
 
@@ -499,7 +500,7 @@ func (s *Server) upload(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
-	s.audit(c, "上传对象", name+"/"+key, fmt.Sprintf("%d 字节", o.Size))
+	s.audit(c, actObjectUpload, name+"/"+key, gin.H{"size": o.Size})
 	httpx.OK(c, o)
 }
 
@@ -527,7 +528,7 @@ func (s *Server) initUpload(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
-	s.audit(c, "开始分片上传", name+"/"+key, "")
+	s.audit(c, actUploadStart, name+"/"+key, nil)
 	httpx.OK(c, gin.H{"uploadId": id})
 }
 
@@ -625,7 +626,7 @@ func (s *Server) completeUpload(c *gin.Context) {
 	} else {
 		for _, p := range in.Parts {
 			if have[p.PartNumber] == "" || !strings.EqualFold(strings.Trim(p.ETag, `"`), have[p.PartNumber]) {
-				httpx.Fail(c, httpx.Invalid(fmt.Sprintf("第 %d 片不存在，或分片标识对不上", p.PartNumber)))
+				httpx.Fail(c, httpx.Invalidf("第 %d 片不存在，或分片标识对不上", p.PartNumber))
 				return
 			}
 			numbers = append(numbers, p.PartNumber)
@@ -636,7 +637,7 @@ func (s *Server) completeUpload(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
-	s.audit(c, "完成分片上传", o.Bucket+"/"+o.Key, fmt.Sprintf("%d 片，%d 字节", len(numbers), o.Size))
+	s.audit(c, actUploadComplete, o.Bucket+"/"+o.Key, gin.H{"parts": len(numbers), "size": o.Size})
 	httpx.OK(c, o)
 }
 
@@ -648,6 +649,6 @@ func (s *Server) abortUpload(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
-	s.audit(c, "放弃分片上传", bucketName(c), c.Param("uploadId"))
+	s.audit(c, actUploadAbort, bucketName(c), nil)
 	httpx.OK(c, nil)
 }

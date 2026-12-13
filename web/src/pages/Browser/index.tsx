@@ -53,14 +53,17 @@ import {formatSize} from "@/utils/formatSize";
 import {canWriteBucket} from "@/utils/perm";
 import {formatTime} from "@/utils/time";
 import "../console.scss";
+import { useI18n } from "@/contexts/I18nContext";
+import { t as tr } from "@/i18n/runtime";
 
 // 一页取多少条；取不完时下面出现「加载更多」
 const PAGE = 300;
 // 分享链接的有效期（秒）
-const EXPIRY_OPTIONS = [
-    {value: 3600, label: "链接 1 小时内有效"},
-    {value: 3600 * 24, label: "链接 1 天内有效"},
-    {value: 3600 * 24 * 7, label: "链接 7 天内有效"},
+// 有效期的文字随语言变，所以每次现取
+const expiryOptions = () => [
+    {value: 3600, label: tr("链接 1 小时内有效")},
+    {value: 3600 * 24, label: tr("链接 1 天内有效")},
+    {value: 3600 * 24 * 7, label: tr("链接 7 天内有效")},
 ];
 
 const isDir = (key: string) => key.endsWith("/");
@@ -122,6 +125,7 @@ function safeDecode(value: string): string {
 }
 
 const Browser: React.FC = () => {
+    const { t } = useI18n();
     const {name = ""} = useParams();
     const bucket = safeDecode(name);
     const navigate = useNavigate();
@@ -148,7 +152,7 @@ const Browser: React.FC = () => {
     const [expiry, setExpiry] = useState<number>(() => {
         try {
             const saved = Number(localStorage.getItem("arkos.presignExpiry"));
-            if (EXPIRY_OPTIONS.some((o) => o.value === saved)) return saved;
+            if (expiryOptions().some((o) => o.value === saved)) return saved;
         } catch {
             // 忽略隐私模式下 localStorage 不可用
         }
@@ -197,7 +201,7 @@ const Browser: React.FC = () => {
                     token: mode === "more" ? opts.token : undefined,
                 });
                 if (res?.code !== 200 || !res.data) {
-                    if (res) messageApi.error(res.msg || "读取文件列表失败");
+                    if (res) messageApi.error(res.msg || t("读取文件列表失败"));
                     return;
                 }
                 setTruncated(!!res.data.truncated);
@@ -213,7 +217,7 @@ const Browser: React.FC = () => {
                 setLoading(false);
             }
         },
-        [bucket, prefix, search, messageApi],
+        [bucket, prefix, search, messageApi, t],
     );
 
     // 换桶、换目录、改搜索词都重新读
@@ -256,7 +260,7 @@ const Browser: React.FC = () => {
     // ===== 上传 =====
     const startUpload = (files: DroppedFile[]) => {
         if (enqueue(bucket, prefix, files)) {
-            messageApi.info(`开始上传 ${files.length} 个文件`);
+            messageApi.info(t("开始上传 {p1} 个文件", { p1: files.length }));
         }
     };
 
@@ -285,21 +289,21 @@ const Browser: React.FC = () => {
     const remove = async (keys: string[], what: string) => {
         const res = await objectService.removeMany(bucket, keys, true);
         if (res?.code === 200) {
-            messageApi.success(`${what}已删除`);
+            messageApi.success(t("{what}已删除", { what: what }));
             reload();
         } else if (res) {
-            messageApi.error(res.msg || "删除失败");
+            messageApi.error(res.msg || t("删除失败"));
         }
     };
 
     const confirmRemove = (keys: string[], what: string) => {
         const hasFolder = keys.some(isDir);
         Modal.confirm({
-            title: `删除${what}`,
-            content: `${hasFolder ? "选中的文件夹会连同里面的内容一起删除，" : ""}删除后找不回来。确定吗？`,
-            okText: "删除",
+            title: t("删除{what}", { what: what }),
+            content: t("{p1}删除后找不回来。确定吗？", { p1: hasFolder ? t("选中的文件夹会连同里面的内容一起删除，") : "" }),
+            okText: t("common.delete"),
             okButtonProps: {danger: true},
-            cancelText: "取消",
+            cancelText: t("common.cancel"),
             onOk: () => remove(keys, what),
         });
     };
@@ -308,7 +312,7 @@ const Browser: React.FC = () => {
     const openObject = async (obj: Row, inline: boolean) => {
         const res = await objectService.ticket(bucket, obj.key);
         if (res?.code !== 200 || !res.data) {
-            messageApi.error(res?.msg || "拿不到下载凭证");
+            messageApi.error(res?.msg || t("拿不到下载凭证"));
             return;
         }
         const url = objectService.downloadURL(bucket, obj.key, res.data.ticket, inline);
@@ -345,7 +349,7 @@ const Browser: React.FC = () => {
             const disposition = kind === "VIEW" ? "inline" : kind === "DOWNLOAD" ? "attachment" : undefined;
             const res = await objectService.presign(bucket, obj.key, method, expiry, disposition);
             if (res?.code !== 200 || !res.data) {
-                messageApi.error(res?.msg || "生成链接失败");
+                messageApi.error(res?.msg || t("生成链接失败"));
                 return;
             }
             url = res.data.url;
@@ -354,14 +358,14 @@ const Browser: React.FC = () => {
         if (copied) {
             messageApi.success(
                 kind === "PUBLIC"
-                    ? "公开直链已复制（永久有效，无需签名）"
+                    ? t("公开直链已复制（永久有效，无需签名）")
                     : kind === "VIEW"
-                        ? "浏览链接已复制（浏览器打开可直接查看）"
-                        : "链接已复制。到期之前，谁拿到都能用",
+                        ? t("浏览链接已复制（浏览器打开可直接查看）")
+                        : t("链接已复制。到期之前，谁拿到都能用"),
             );
         } else {
             Modal.info({
-                title: "链接没能自动复制",
+                title: t("链接没能自动复制"),
                 content: <Typography.Paragraph className="mono">{url}</Typography.Paragraph>
             });
         }
@@ -387,11 +391,11 @@ const Browser: React.FC = () => {
             targetKey,
         });
         if (res?.code !== 200) {
-            messageApi.error(res?.msg || "复制失败");
+            messageApi.error(res?.msg || t("复制失败"));
             return;
         }
         if (values.move) await objectService.remove(bucket, copySource.key);
-        messageApi.success(values.move ? "已移动" : "已复制");
+        messageApi.success(values.move ? t("已移动") : t("已复制"));
         setCopyOpen(false);
         reload();
     };
@@ -400,17 +404,17 @@ const Browser: React.FC = () => {
     const createFolder = async () => {
         const name = folderName.trim();
         if (!name || name.includes("/")) {
-            messageApi.error("文件夹名不能为空，也不能含有 /");
+            messageApi.error(t("文件夹名不能为空，也不能含有 /"));
             return;
         }
         const res = await objectService.createFolder(bucket, prefix + name);
         if (res?.code === 200) {
-            messageApi.success("文件夹已创建");
+            messageApi.success(t("文件夹已创建"));
             setFolderOpen(false);
             setFolderName("");
             reload();
         } else if (res) {
-            messageApi.error(res.msg || "创建失败");
+            messageApi.error(res.msg || t("创建失败"));
         }
     };
 
@@ -418,7 +422,7 @@ const Browser: React.FC = () => {
 
     const columns: TableProps<Row>["columns"] = [
         {
-            title: "名称",
+            title: t("common.name"),
             key: "name",
             render: (_: unknown, row) => {
                 // 搜索结果里没有文件夹这一层，显示从当前目录算起的完整路径
@@ -440,27 +444,27 @@ const Browser: React.FC = () => {
             },
         },
         {
-            title: "大小",
+            title: t("大小"),
             dataIndex: "size",
             width: 110,
             align: "right",
             render: (size: number, row) => (row.dir ? "" : formatSize(size)),
         },
         {
-            title: "类型",
+            title: t("类型"),
             dataIndex: "contentType",
             width: 170,
             ellipsis: true,
             render: (contentType: string, row) => (row.dir ? "" : contentType ? <Tag>{contentType}</Tag> : "—"),
         },
         {
-            title: "修改时间",
+            title: t("修改时间"),
             dataIndex: "lastModified",
             width: 170,
-            render: (t: string, row) => (row.dir ? "" : formatTime(t)),
+            render: (v: string, row) => (row.dir ? "" : formatTime(v)),
         },
         {
-            title: "操作",
+            title: t("common.actions"),
             key: "actions",
             // 五个文字按钮（预览 下载 链接 复制 删除）连图标大约 292px，给少了最后一个会被裁掉
             width: 310,
@@ -468,49 +472,43 @@ const Browser: React.FC = () => {
                 row.dir ? (
                     writable ? (
                         <Button type="link" size="small" danger icon={<DeleteOutlined/>}
-                                onClick={() => confirmRemove([row.key], "文件夹")}>
-                            删除
-                        </Button>
+                                onClick={() => confirmRemove([row.key], t("文件夹"))}>
+                            {t("common.delete")}</Button>
                     ) : null
                 ) : (
                     <Space size={0}>
                         {isPreviewable(row.contentType || "", row.key) && (
                             <Button type="link" size="small" onClick={() => void openObject(row, true)}>
-                                预览
-                            </Button>
+                                {t("预览")}</Button>
                         )}
                         <Button type="link" size="small" onClick={() => void openObject(row, false)}>
-                            下载
-                        </Button>
+                            {t("下载")}</Button>
                         <Dropdown
                             trigger={["click"]}
                             menu={{
                                 items: [
                                     ...(info?.publicRead ? [{
                                         key: "PUBLIC",
-                                        label: "公开直链（永久有效，可直接当外链）"
+                                        label: t("公开直链（永久有效，可直接当外链）")
                                     }] : []),
-                                    {key: "VIEW", label: "浏览链接（浏览器直接打开看图/PDF）"},
-                                    {key: "DOWNLOAD", label: "下载链接（强制下载文件）"},
+                                    {key: "VIEW", label: t("浏览链接（浏览器直接打开看图/PDF）")},
+                                    {key: "DOWNLOAD", label: t("下载链接（强制下载文件）")},
                                     // 上传链接等于把写入权限送出去，只读的人不能发
-                                    ...(writable ? [{key: "PUT", label: "上传链接（谁拿到都能覆盖这个文件）"}] : []),
+                                    ...(writable ? [{key: "PUT", label: t("上传链接（谁拿到都能覆盖这个文件）")}] : []),
                                 ],
                                 onClick: ({key}) => void share(row, key as "PUBLIC" | "VIEW" | "DOWNLOAD" | "PUT"),
                             }}
                         >
                             <Button type="link" size="small" icon={<LinkOutlined/>}>
-                                链接
-                            </Button>
+                                {t("链接")}</Button>
                         </Dropdown>
                         {writable && (
                             <>
                                 <Button type="link" size="small" icon={<CopyOutlined/>} onClick={() => void openCopy(row)}>
-                                    复制
-                                </Button>
+                                    {t("复制")}</Button>
                                 <Button type="link" size="small" danger icon={<DeleteOutlined/>}
-                                        onClick={() => confirmRemove([row.key], "文件")}>
-                                    删除
-                                </Button>
+                                        onClick={() => confirmRemove([row.key], t("文件"))}>
+                                    {t("common.delete")}</Button>
                             </>
                         )}
                     </Space>
@@ -519,6 +517,9 @@ const Browser: React.FC = () => {
     ];
 
     if (!bucket) return null;
+
+    // 当前列出的条数；条数太多被截断时带个加号
+    const countText = `${list.length}${truncated ? "+" : ""}`;
 
     return (
         <div
@@ -541,21 +542,20 @@ const Browser: React.FC = () => {
                     </h2>
                     {info?.publicRead && (
                         <span className="browser-public-tip">
-                            <Tag color="blue" style={{ marginInlineEnd: 0 }}>公开读</Tag>
-                            <span>这个桶里的文件不签名也能下载，别放不想公开的东西。</span>
+                            <Tag color="blue" style={{ marginInlineEnd: 0 }}>{t("common.publicRead")}</Tag>
+                            <span>{t("这个桶里的文件不签名也能下载，别放不想公开的东西。")}</span>
                         </span>
                     )}
                 </div>
                 <Space wrap>
                     <Select
                         value={expiry}
-                        options={EXPIRY_OPTIONS}
+                        options={expiryOptions()}
                         onChange={changeExpiry}
-                        title="预签名下载链接有效期"
+                        title={t("预签名下载链接有效期")}
                     />
                     <Button icon={<ReloadOutlined/>} onClick={reload} loading={loading}>
-                        刷新
-                    </Button>
+                        {t("common.refresh")}</Button>
                 </Space>
             </div>
 
@@ -563,23 +563,19 @@ const Browser: React.FC = () => {
                 <>
                     <div className="toolbar">
                         <Button type="primary" icon={<CloudUploadOutlined/>} onClick={() => fileRef.current?.click()}>
-                            上传文件
-                        </Button>
+                            {t("上传文件")}</Button>
                         <Button icon={<CloudUploadOutlined/>} onClick={() => dirRef.current?.click()}>
-                            上传文件夹
-                        </Button>
+                            {t("上传文件夹")}</Button>
                         <Button icon={<FolderAddOutlined/>} onClick={() => setFolderOpen(true)}>
-                            新建文件夹
-                        </Button>
+                            {t("新建文件夹")}</Button>
                         <Button danger disabled={!selected.length} icon={<DeleteOutlined/>}
-                                onClick={() => confirmRemove(selected, "选中的项")}>
-                            删除选中{selected.length ? `（${selected.length}）` : ""}
-                        </Button>
+                                onClick={() => confirmRemove(selected, t("选中的项"))}>
+                            {t("删除选中{p1}", { p1: selected.length ? `(${selected.length})` : "" })}</Button>
                         <div className="toolbar-spacer"/>
                         <Input
                             allowClear
                             prefix={<SearchOutlined/>}
-                            placeholder="按前缀搜索"
+                            placeholder={t("按前缀搜索")}
                             value={searchInput}
                             onChange={(e) => setSearchInput(e.target.value)}
                             style={{width: 260}}
@@ -604,18 +600,17 @@ const Browser: React.FC = () => {
                         role="button"
                         tabIndex={0}
                     >
-                        把文件或文件夹拖到这里上传，或点这里选择文件。同名文件会被覆盖。
-                    </div>
+                        {t("把文件或文件夹拖到这里上传，或点这里选择文件。同名文件会被覆盖。")}</div>
                 </>
             ) : (
                 <div className="toolbar">
-                    <Tag icon={<EyeOutlined/>}>只读</Tag>
-                    <span className="browser-readonly-tip">你在这个桶里只有读取权限，可以下载和分享，不能上传、复制或删除。</span>
+                    <Tag icon={<EyeOutlined/>}>{t("只读")}</Tag>
+                    <span className="browser-readonly-tip">{t("你在这个桶里只有读取权限，可以下载和分享，不能上传、复制或删除。")}</span>
                     <div className="toolbar-spacer"/>
                     <Input
                         allowClear
                         prefix={<SearchOutlined/>}
-                        placeholder="按前缀搜索"
+                        placeholder={t("按前缀搜索")}
                         value={searchInput}
                         onChange={(e) => setSearchInput(e.target.value)}
                         style={{width: 260}}
@@ -629,8 +624,7 @@ const Browser: React.FC = () => {
                         {
                             title: (
                                 <a onClick={() => navigate("/buckets")}>
-                                    <FolderOpenOutlined/> 全部存储桶
-                                </a>
+                                    <FolderOpenOutlined/> {t("overview.allBuckets")}</a>
                             ),
                         },
                         {
@@ -651,9 +645,9 @@ const Browser: React.FC = () => {
                 />
                 <div className="toolbar-spacer"/>
                 <span className="browser-count">
-          {search ? `搜到 ${list.length}${truncated ? "+" : ""} 个文件` : `共 ${list.length}${truncated ? "+" : ""} 项`}
-                    {info && info.objects > 0 && ` · 桶内 ${info.objects.toLocaleString()} 个文件，${formatSize(info.size)}`}
-        </span>
+                    {search ? t("搜到 {n} 个文件", { n: countText }) : t("共 {total} 项", { total: countText })}
+                    {info && info.objects > 0 && t(" · 桶内 {n} 个文件，{size}", { n: info.objects, size: formatSize(info.size) })}
+                </span>
             </div>
 
             <Table<Row>
@@ -666,7 +660,7 @@ const Browser: React.FC = () => {
                     defaultPageSize: 10,
                     showSizeChanger: true,
                     pageSizeOptions: [10, 20, 50, 100],
-                    showTotal: (t) => `共 ${t} 项`,
+                    showTotal: (total) => t("共 {total} 项", { total: total }),
                 }}
                 scroll={{x: 1000}}
                 // 勾选只用于批量删除，只读的人没必要勾
@@ -676,10 +670,10 @@ const Browser: React.FC = () => {
                 } : undefined}
                 locale={{
                     emptyText: search
-                        ? "没有匹配的文件"
+                        ? t("没有匹配的文件")
                         : writable
-                            ? "这个目录是空的。把文件拖到上面那块，或者点「上传文件」"
-                            : "这个目录是空的。",
+                            ? t("这个目录是空的。把文件拖到上面那块，或者点「上传文件」")
+                            : t("这个目录是空的。"),
                 }}
                 summary={() =>
                     truncated ? (
@@ -692,8 +686,7 @@ const Browser: React.FC = () => {
                                         loading={loading}
                                         onClick={() => void fetchList({mode: "more", token: nextToken})}
                                     >
-                                        还有更多，接着加载
-                                    </Button>
+                                        {t("还有更多，接着加载")}</Button>
                                 </div>
                             </Table.Summary.Cell>
                         </Table.Summary.Row>
@@ -704,16 +697,16 @@ const Browser: React.FC = () => {
             {preview && <Preview object={preview} onClose={() => setPreview(null)}/>}
 
             <Modal
-                title="新建文件夹"
+                title={t("新建文件夹")}
                 open={folderOpen}
                 onCancel={() => setFolderOpen(false)}
                 onOk={() => void createFolder()}
-                okText="创建"
-                cancelText="取消"
+                okText={t("创建")}
+                cancelText={t("common.cancel")}
                 destroyOnHidden
             >
                 <Input
-                    placeholder="文件夹名"
+                    placeholder={t("文件夹名")}
                     value={folderName}
                     onChange={(e) => setFolderName(e.target.value)}
                     onPressEnter={() => void createFolder()}
@@ -726,32 +719,32 @@ const Browser: React.FC = () => {
             <Modal
                 title={
                     <span>
-            {copyForm.getFieldValue("move") ? "移动" : "复制"} <span className="mono">{copySource?.key}</span>
+            {copyForm.getFieldValue("move") ? t("移动") : t("复制")} <span className="mono">{copySource?.key}</span>
           </span>
                 }
                 open={copyOpen}
                 onCancel={() => setCopyOpen(false)}
                 onOk={() => copyForm.submit()}
-                okText="确定"
-                cancelText="取消"
+                okText={t("common.confirm")}
+                cancelText={t("common.cancel")}
                 destroyOnHidden
             >
                 <Form form={copyForm} layout="vertical" requiredMark={false} onFinish={(v) => void doCopy(v)}
                       style={{marginTop: 16}}>
-                    <Form.Item label="目标存储桶" name="targetBucket"
-                               rules={[{required: true, message: "请选择存储桶"}]}>
+                    <Form.Item label={t("目标存储桶")} name="targetBucket"
+                               rules={[{required: true, message: t("请选择存储桶")}]}>
                         <Select options={allBuckets.map((b) => ({value: b, label: b}))}/>
                     </Form.Item>
                     <Form.Item
-                        label="目标路径"
+                        label={t("目标路径")}
                         name="targetKey"
-                        extra="目标位置已有同名文件时会被覆盖。"
-                        rules={[{required: true, whitespace: true, message: "请输入目标路径"}]}
+                        extra={t("目标位置已有同名文件时会被覆盖。")}
+                        rules={[{required: true, whitespace: true, message: t("请输入目标路径")}]}
                     >
                         <Input placeholder="folder/name.txt"/>
                     </Form.Item>
                     <Form.Item name="move" valuePropName="checked">
-                        <Checkbox>完成后删除原文件（相当于移动）</Checkbox>
+                        <Checkbox>{t("完成后删除原文件（相当于移动）")}</Checkbox>
                     </Form.Item>
                 </Form>
             </Modal>

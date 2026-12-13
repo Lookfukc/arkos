@@ -4,15 +4,14 @@ import { useCallback, useEffect, useState } from "react";
 import logService from "@/api/service/logService";
 import type { OpLog, PageData, ReqPage } from "@/types";
 import { formatTime } from "@/utils/time";
+import { auditAction, auditDetail } from "@/utils/logText";
 import "../console.scss";
-
-// 服务端把分享链接的到期时间按 RFC3339 原样写在详情里（2026-12-12T00:42:44+08:00），换成本地时间读起来顺一点
-const RFC3339 = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[+-]\d{2}:\d{2}|Z)/g;
-const prettyDetail = (v: string) => v.replace(RFC3339, (t) => formatTime(t));
+import { useI18n } from "@/contexts/I18nContext";
 
 // 操作记录：在控制台里做过的每个会改动数据的动作（建桶、删文件、发密钥……）。
 // 超级管理员看所有人的，普通用户只看自己的。记录保留 180 天，过期由服务端自动清理。
 const OpLogs: React.FC = () => {
+  const { t, locale } = useI18n();
   const [messageApi, contextHolder] = message.useMessage();
   const [rows, setRows] = useState<OpLog[]>([]);
   const [total, setTotal] = useState(0);
@@ -28,12 +27,12 @@ const OpLogs: React.FC = () => {
         setRows(page.rows ?? []);
         setTotal(page.total ?? 0);
       } else if (res) {
-        messageApi.error(res.msg || "读取操作记录失败");
+        messageApi.error(res.msg || t("读取操作记录失败"));
       }
     } finally {
       setLoading(false);
     }
-  }, [query, messageApi]);
+  }, [query, messageApi, t]);
 
   useEffect(() => {
     void load();
@@ -43,16 +42,13 @@ const OpLogs: React.FC = () => {
     <Card
       title={
         <Space>
-          操作记录
-          <Typography.Text type="secondary" className="card-subtitle">
-            保留 180 天
-          </Typography.Text>
+          {t("操作记录")}<Typography.Text type="secondary" className="card-subtitle">
+            {t("保留 180 天")}</Typography.Text>
         </Space>
       }
       extra={
         <Button icon={<ReloadOutlined />} onClick={() => void load()} loading={loading}>
-          刷新
-        </Button>
+          {t("common.refresh")}</Button>
       }
     >
       {contextHolder}
@@ -66,32 +62,32 @@ const OpLogs: React.FC = () => {
           pageSize: query.pageSize,
           total,
           showSizeChanger: true,
-          showTotal: (n) => `共 ${n} 条`,
+          showTotal: (n) => t("共 {n} 条", { n: n }),
           onChange: (page, pageSize) => setQuery((q) => ({ page: pageSize === q.pageSize ? page : 1, pageSize })),
         }}
         scroll={{ x: 900 }}
         columns={[
-          { title: "操作人", dataIndex: "userName", width: 160, render: (v: string) => <span className="mono">{v}</span> },
+          { title: t("操作人"), dataIndex: "userName", width: 110, render: (v: string) => <span className="mono">{v}</span> },
           {
-            title: "动作",
+            title: t("动作"),
             dataIndex: "action",
-            width: 170,
-            render: (action: string) => (action ? <Tag>{action}</Tag> : "—"),
+            width: 150,
+            render: (action: string) => (action ? <Tag>{auditAction(locale, action)}</Tag> : "—"),
           },
           {
-            title: "对象",
+            title: t("对象"),
             dataIndex: "target",
-            width: 260,
+            width: 190,
             ellipsis: true,
             render: (v: string) => <span className="mono">{v || "—"}</span>,
           },
           {
-            title: "详情",
+            title: t("详情"),
             dataIndex: "detail",
             ellipsis: true,
-            render: (v: string) => {
-              if (!v) return "—";
-              const text = prettyDetail(v);
+            render: (v: string, record) => {
+              const text = auditDetail(locale, record.action, v);
+              if (!text) return "—";
               return (
                 <Tooltip title={<span className="mono">{text}</span>} placement="topLeft">
                   <span className="mono">{text}</span>
@@ -99,8 +95,8 @@ const OpLogs: React.FC = () => {
               );
             },
           },
-          { title: "IP", dataIndex: "ip", width: 150, render: (v: string) => <span className="mono">{v}</span> },
-          { title: "时间", dataIndex: "createTime", width: 180, render: (t: string) => formatTime(t) },
+          { title: "IP", dataIndex: "ip", width: 130, render: (v: string) => <span className="mono">{v}</span> },
+          { title: t("时间"), dataIndex: "createTime", width: 165, render: (v: string) => formatTime(v) },
         ]}
       />
     </Card>

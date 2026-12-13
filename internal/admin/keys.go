@@ -1,7 +1,6 @@
 package admin
 
 import (
-	"fmt"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -69,7 +68,7 @@ func normalizeGrants(in []grantIn) ([]store.Grant, error) {
 		}
 		if bucket != "*" {
 			if err := store.ValidateBucketName(bucket); err != nil {
-				return nil, httpx.Invalid("授权里的桶名不合法：" + bucket)
+				return nil, httpx.Invalidf("授权里的桶名不合法：%s", bucket)
 			}
 		}
 		k := bucket + "\x00" + prefix
@@ -190,7 +189,7 @@ func (s *Server) createKey(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
-	s.audit(c, "创建密钥", k.AccessKey, name+"，授权 "+strings.Join(grantSummary(grants), "；"))
+	s.audit(c, actKeyCreate, k.AccessKey, gin.H{"name": name, "grants": grants})
 	httpx.OK(c, k)
 }
 
@@ -251,11 +250,11 @@ func (s *Server) updateKey(c *gin.Context) {
 		return
 	}
 	k.SecretKey = ""
-	detail := fmt.Sprintf("启用：%t", k.Enabled)
+	detail := gin.H{"enabled": k.Enabled}
 	if k.ExpiresAt != nil {
-		detail += "，" + k.ExpiresAt.Format(time.RFC3339) + " 过期"
+		detail["expiresAt"] = k.ExpiresAt.Format(time.RFC3339)
 	}
-	s.audit(c, "修改密钥", k.AccessKey, detail)
+	s.audit(c, actKeyUpdate, k.AccessKey, detail)
 	httpx.OK(c, k)
 }
 
@@ -275,31 +274,6 @@ func (s *Server) deleteKey(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
-	s.audit(c, "删除密钥", ak, "")
+	s.audit(c, actKeyDelete, ak, nil)
 	httpx.OK(c, nil)
-}
-
-// grantSummary 把授权写成一句句人话，进操作记录用。
-func grantSummary(grants []store.Grant) []string {
-	out := make([]string, 0, len(grants))
-	for _, g := range grants {
-		switch {
-		case g.Perm == permAdmin:
-			out = append(out, "全部桶的管理权限")
-		case g.Bucket == "*":
-			out = append(out, "全部桶的"+permName(g.Perm))
-		case g.Prefix == "":
-			out = append(out, g.Bucket+" 的"+permName(g.Perm))
-		default:
-			out = append(out, g.Bucket+"/"+g.Prefix+" 的"+permName(g.Perm))
-		}
-	}
-	return out
-}
-
-func permName(perm string) string {
-	if perm == permReadOnly {
-		return "只读权限"
-	}
-	return "读写权限"
 }

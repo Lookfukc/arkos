@@ -679,12 +679,22 @@ func TestBucketAndObjectFlow(t *testing.T) {
 		}
 	}
 	// 删一个不存在的对象也算一次成功的删除（和 S3 一样是幂等的），照样留痕，所以「删除对象」有两条。
+	// 动作存的是固定代码，详情存的是 JSON 数据，文案由控制台按查看者的语言现拼。
 	want := map[string]int{
-		"修改密码": 1, "创建桶": 1, "上传对象": 8, "新建目录": 1, "复制对象": 1, "生成分享链接": 1,
-		"删除对象": 2, "批量删除对象": 1, "修改桶": 2, "删除桶": 1,
+		"password.change": 1, "bucket.create": 1, "object.upload": 8, "folder.create": 1, "object.copy": 1,
+		"shareLink.create": 1, "object.delete": 2, "objects.delete": 1, "bucket.update": 2, "bucket.delete": 1,
 	}
 	if page.Total != 19 || len(ops) != 19 || fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("关键操作该逐条记进操作记录，期望 %v，实际 %d 条（取回 %d 条）：%v", want, page.Total, len(ops), got)
+	}
+	for _, op := range ops {
+		if op.Detail == "" {
+			continue
+		}
+		var detail map[string]any
+		if err := json.Unmarshal([]byte(op.Detail), &detail); err != nil || detail == nil {
+			t.Errorf("操作记录的详情应是 JSON 对象：%s %q", op.Action, op.Detail)
+		}
 	}
 }
 

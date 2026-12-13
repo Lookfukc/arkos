@@ -5,8 +5,10 @@ import { useEffect, useState } from "react";
 import { useUploadStore } from "@/stores/uploadStore";
 import { retry } from "@/utils/uploader";
 import { formatSize } from "@/utils/formatSize";
+import { useI18n } from "@/contexts/I18nContext";
 
 const UploadPanel: React.FC = () => {
+  const { t } = useI18n();
   const items = useUploadStore((s) => s.items);
   const remove = useUploadStore((s) => s.remove);
   const clearFinished = useUploadStore((s) => s.clearFinished);
@@ -32,8 +34,8 @@ const UploadPanel: React.FC = () => {
     <div className="upload-panel">
       <div className="upload-panel-head" onClick={() => setOpen((o) => !o)}>
         <CloudUploadOutlined />
-        <span className="upload-panel-title">上传任务</span>
-        {failed > 0 && <Badge count={failed} color="red" title={`${failed} 个失败`} />}
+        <span className="upload-panel-title">{t("上传任务")}</span>
+        {failed > 0 && <Badge count={failed} color="red" title={t("{failed} 个失败", { failed: failed })} />}
         <span className="upload-panel-sum">
           {done}/{items.length} · {formatSize(sent)}
           {done < items.length && ` / ${formatSize(total)}`}
@@ -46,8 +48,7 @@ const UploadPanel: React.FC = () => {
             clearFinished();
           }}
         >
-          清除已完成
-        </Button>
+          {t("清除已完成")}</Button>
       </div>
       {open && (
         <div className="upload-panel-list">
@@ -61,7 +62,7 @@ const UploadPanel: React.FC = () => {
                 <div className="upload-row-meta">
                   {item.status === "error" ? (
                     <Tooltip title={item.error}>
-                      <span className="upload-row-error">{item.error || "上传失败"}</span>
+                      <span className="upload-row-error">{item.error || t("上传失败")}</span>
                     </Tooltip>
                   ) : (
                     <span>
@@ -80,12 +81,12 @@ const UploadPanel: React.FC = () => {
                 </div>
                 <div className="upload-row-act">
                   {item.status === "error" && (
-                    <Tooltip title="重试">
+                    <Tooltip title={t("重试")}>
                       <Button size="small" type="text" icon={<RedoOutlined />} onClick={() => retry(item.id)} />
                     </Tooltip>
                   )}
                   {item.status !== "uploading" && (
-                    <Tooltip title="移除">
+                    <Tooltip title={t("移除")}>
                       <Button
                         size="small"
                         type="text"

@@ -4,6 +4,7 @@ package httpx
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 
@@ -23,6 +24,9 @@ type Error struct {
 	Status  int
 	Msg     string
 	Details any
+	// 带参数的文案（NewErrorf 生成）：key 是查英文表的格式串，args 是填进去的参数。
+	key  string
+	args []any
 }
 
 func (e *Error) Error() string { return e.Msg }
@@ -50,13 +54,23 @@ func AsError(err error) *Error {
 
 // OK 输出成功响应。
 func OK(c *gin.Context, data any) {
-	c.JSON(http.StatusOK, R{Code: http.StatusOK, Data: data, Msg: "操作成功"})
+	c.JSON(http.StatusOK, R{Code: http.StatusOK, Data: data, Msg: Translate(Lang(c), "操作成功")})
 }
 
-// Fail 输出失败响应并终止后续处理。
+// Fail 输出失败响应并终止后续处理。文案按请求的语言给出（见 i18n.go）。
 func Fail(c *gin.Context, err error) {
 	e := AsError(err)
-	c.AbortWithStatusJSON(e.Status, R{Code: e.Status, Msg: e.Msg, Details: e.Details})
+	c.AbortWithStatusJSON(e.Status, R{Code: e.Status, Msg: e.text(Lang(c)), Details: e.Details})
+}
+
+// text 返回按语言渲染后的文案：带参数的先翻译格式串再填参数，其余整句查表。
+func (e *Error) text(lang string) string {
+	if lang == langEn && e.key != "" {
+		if format, ok := enMessages[e.key]; ok {
+			return fmt.Sprintf(format, e.args...)
+		}
+	}
+	return Translate(lang, e.Msg)
 }
 
 // PageVO 是分页响应。

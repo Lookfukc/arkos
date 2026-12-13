@@ -1,6 +1,8 @@
 import { useNavigate } from 'react-router-dom'
+import { useI18n } from "@/contexts/I18nContext";
 
 const NotFound = () => {
+  const { t } = useI18n();
   const navigate = useNavigate()
 
   return (
@@ -29,10 +31,9 @@ const NotFound = () => {
         🗺️
       </div>
 
-      <h1 style={{ fontSize: 22, fontWeight: 500, margin: '0 0 0.5rem' }}>页面不存在</h1>
+      <h1 style={{ fontSize: 22, fontWeight: 500, margin: '0 0 0.5rem' }}>{t("页面不存在")}</h1>
       <p style={{ color: '#888', margin: '0 0 2rem', maxWidth: 320 }}>
-        你访问的页面已被移除或从未存在，请检查链接是否正确
-      </p>
+        {t("你访问的页面已被移除或从未存在，请检查链接是否正确")}</p>
 
       <button
         onClick={() => navigate('/')}
@@ -44,8 +45,7 @@ const NotFound = () => {
           fontSize: 14, fontWeight: 500, cursor: 'pointer',
         }}
       >
-        回到首页
-      </button>
+        {t("回到首页")}</button>
     </div>
   )
 }

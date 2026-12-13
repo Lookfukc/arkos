@@ -10,16 +10,17 @@ import { formatSize } from "@/utils/formatSize";
 import { canWriteBucket, isSuperAdmin } from "@/utils/perm";
 import { formatTime } from "@/utils/time";
 import "../console.scss";
+import { t as tr } from "@/i18n/runtime";
 
 // 和 S3 的命名规则一致：小写字母、数字、点、短横线，3–63 位，头尾是字母或数字
 const NAME_RULE = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
 const LOOKS_LIKE_IP = /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/;
 
 function nameError(name: string): string | null {
-  if (!NAME_RULE.test(name)) return "只能用小写字母、数字、点和短横线，3–63 位，头尾是字母或数字";
-  if (name.includes("..") || name.includes(".-") || name.includes("-.")) return "不能有连续的点，点旁边不能挨着短横线";
-  if (name.includes("-") && /^\d{1,3}-\d{1,3}-\d{1,3}-\d{1,3}$/.test(name)) return "不能长得像 IP 地址";
-  if (LOOKS_LIKE_IP.test(name)) return "不能是 IP 地址";
+  if (!NAME_RULE.test(name)) return tr("只能用小写字母、数字、点和短横线，3–63 位，头尾是字母或数字");
+  if (name.includes("..") || name.includes(".-") || name.includes("-.")) return tr("不能有连续的点，点旁边不能挨着短横线");
+  if (name.includes("-") && /^\d{1,3}-\d{1,3}-\d{1,3}-\d{1,3}$/.test(name)) return tr("不能长得像 IP 地址");
+  if (LOOKS_LIKE_IP.test(name)) return tr("不能是 IP 地址");
   return null;
 }
 
@@ -64,12 +65,12 @@ const Buckets: React.FC = () => {
       if (res?.code === 200 && Array.isArray(res.data)) {
         setRows(res.data);
       } else if (res) {
-        messageApi.error(res.msg || "读取存储桶失败");
+        messageApi.error(res.msg || t("读取存储桶失败"));
       }
     } finally {
       setLoading(false);
     }
-  }, [messageApi]);
+  }, [messageApi, t]);
 
   useEffect(() => {
     void load();
@@ -80,12 +81,12 @@ const Buckets: React.FC = () => {
     try {
       const res = await bucketService.create(values.name, toBytes(values));
       if (res?.code === 200) {
-        messageApi.success(`存储桶「${values.name}」已创建`);
+        messageApi.success(t("存储桶「{p1}」已创建", { p1: values.name }));
         setOpen(false);
         form.resetFields();
         void load();
       } else if (res) {
-        messageApi.error(res.msg || "创建失败");
+        messageApi.error(res.msg || t("创建失败"));
       }
     } finally {
       setSaving(false);
@@ -97,7 +98,7 @@ const Buckets: React.FC = () => {
     if (res?.code === 200) {
       void load();
     } else if (res) {
-      messageApi.error(res.msg || "修改失败");
+      messageApi.error(res.msg || t("修改失败"));
     }
   };
 
@@ -107,11 +108,11 @@ const Buckets: React.FC = () => {
     try {
       const res = await bucketService.update(quotaTarget.name, { quotaBytes: toBytes(values) });
       if (res?.code === 200) {
-        messageApi.success(`「${quotaTarget.name}」的容量配额已更新`);
+        messageApi.success(t("「{p1}」的容量配额已更新", { p1: quotaTarget.name }));
         setQuotaTarget(null);
         void load();
       } else if (res) {
-        messageApi.error(res.msg || "修改失败");
+        messageApi.error(res.msg || t("修改失败"));
       }
     } finally {
       setSaving(false);
@@ -121,32 +122,32 @@ const Buckets: React.FC = () => {
   // 先按「桶必须为空」删；桶里有东西时再问一次要不要连文件一起删
   const onDelete = (row: Bucket) => {
     Modal.confirm({
-      title: `删除存储桶「${row.name}」`,
-      content: "桶里有文件时删不掉。确定删除吗？",
-      okText: "删除",
+      title: t("删除存储桶「{p1}」", { p1: row.name }),
+      content: t("桶里有文件时删不掉。确定删除吗？"),
+      okText: t("common.delete"),
       okButtonProps: { danger: true },
-      cancelText: "取消",
+      cancelText: t("common.cancel"),
       onOk: async () => {
         const res = await bucketService.remove(row.name, false);
         if (res?.code === 200) {
-          messageApi.success("已删除");
+          messageApi.success(t("已删除"));
           void load();
           return;
         }
         if (res?.code === 409) {
           Modal.confirm({
-            title: `存储桶「${row.name}」里还有文件`,
-            content: "要连里面的文件一起删除吗？删掉以后找不回来。",
-            okText: "连文件一起删除",
+            title: t("存储桶「{p1}」里还有文件", { p1: row.name }),
+            content: t("要连里面的文件一起删除吗？删掉以后找不回来。"),
+            okText: t("连文件一起删除"),
             okButtonProps: { danger: true },
-            cancelText: "取消",
+            cancelText: t("common.cancel"),
             onOk: async () => {
               const forced = await bucketService.remove(row.name, true);
               if (forced?.code === 200) {
-                messageApi.success("已删除");
+                messageApi.success(t("已删除"));
                 void load();
               } else if (forced) {
-                messageApi.error(forced.msg || "删除失败");
+                messageApi.error(forced.msg || t("删除失败"));
               }
             },
           });
@@ -157,7 +158,7 @@ const Buckets: React.FC = () => {
 
   const columns: TableProps<Bucket>["columns"] = [
     {
-      title: "名称",
+      title: t("common.name"),
       dataIndex: "name",
       render: (name: string) => (
         <span className="obj-name" onClick={() => navigate(`/buckets/${encodeURIComponent(name)}`)}>
@@ -167,7 +168,7 @@ const Buckets: React.FC = () => {
       ),
     },
     {
-      title: "访问级别",
+      title: t("访问级别"),
       dataIndex: "publicRead",
       width: superUser ? 150 : 110,
       render: (publicRead: boolean, row) => (
@@ -184,7 +185,7 @@ const Buckets: React.FC = () => {
               }}
             />
           )}
-          {publicRead ? <Tag color="blue">公开读</Tag> : <Tag>私有</Tag>}
+          {publicRead ? <Tag color="blue">{t("common.publicRead")}</Tag> : <Tag>{t("common.private")}</Tag>}
         </Space>
       ),
     },
@@ -192,54 +193,54 @@ const Buckets: React.FC = () => {
     ...(!superUser
       ? [
           {
-            title: "我的权限" as const,
+            title: t("我的权限"),
             key: "mine" as const,
             width: 100,
             render: (_: unknown, row: Bucket) => (
               <Tag color={canWriteBucket(me, row.name) ? "blue" : "green"} style={{ marginInlineEnd: 0 }}>
-                {canWriteBucket(me, row.name) ? "读写" : "只读"}
+                {canWriteBucket(me, row.name) ? t("读写") : t("只读")}
               </Tag>
             ),
           },
         ]
       : []),
     {
-      title: "容量配额",
+      title: t("容量配额"),
       dataIndex: "quotaBytes",
       width: 170,
       render: (quota: number, row) => {
-        if (!quota) return <span style={{ color: "var(--tl-text-faint)" }}>不限</span>;
+        if (!quota) return <span style={{ color: "var(--tl-text-faint)" }}>{t("不限")}</span>;
         const used = Math.min(100, Math.round((row.size / quota) * 100));
         return (
           <span>
             <span className="mono">{formatSize(quota)}</span>
-            <span style={{ color: used >= 90 ? "var(--tl-stamp-red)" : "var(--tl-text-faint)" }}> · 已用 {used}%</span>
+            <span style={{ color: used >= 90 ? "var(--tl-stamp-red)" : "var(--tl-text-faint)" }}> {t("· 已用 {used}%", { used: used })}</span>
           </span>
         );
       },
     },
     {
-      title: "对象数",
+      title: t("overview.objectCount"),
       dataIndex: "objects",
       width: 100,
       align: "right",
       render: (n: number) => n.toLocaleString(),
     },
     {
-      title: "大小",
+      title: t("大小"),
       dataIndex: "size",
       width: 110,
       align: "right",
       render: (n: number) => formatSize(n),
     },
     {
-      title: "创建时间",
+      title: t("common.createdAt"),
       dataIndex: "createTime",
       width: 170,
-      render: (t: string) => formatTime(t),
+      render: (v: string) => formatTime(v),
     },
     {
-      title: "操作",
+      title: t("common.actions"),
       key: "actions",
       width: superUser ? 215 : 90,
       fixed: "right",
@@ -251,8 +252,7 @@ const Buckets: React.FC = () => {
             icon={<FolderOpenOutlined />}
             onClick={() => navigate(`/buckets/${encodeURIComponent(row.name)}`)}
           >
-            文件
-          </Button>
+            {t("文件")}</Button>
           {superUser && (
             <Button
               type="link"
@@ -263,13 +263,11 @@ const Buckets: React.FC = () => {
                 setQuotaTarget(row);
               }}
             >
-              设置配额
-            </Button>
+              {t("设置配额")}</Button>
           )}
           {superUser && (
             <Button type="link" size="small" danger onClick={() => onDelete(row)}>
-              删除
-            </Button>
+              {t("common.delete")}</Button>
           )}
         </Space>
       ),
@@ -278,11 +276,11 @@ const Buckets: React.FC = () => {
 
   const quotaFields = (
     <>
-      <Form.Item label="容量配额" name="kind">
+      <Form.Item label={t("容量配额")} name="kind">
         <Radio.Group
           options={[
-            { value: "none", label: "不限" },
-            { value: "limit", label: "限定容量" },
+            { value: "none", label: t("不限") },
+            { value: "limit", label: t("限定容量") },
           ]}
         />
       </Form.Item>
@@ -293,8 +291,8 @@ const Buckets: React.FC = () => {
               <Form.Item
                 name="value"
                 rules={[
-                  { required: true, message: "填容量" },
-                  { type: "number", min: 0.01, message: "容量要大于 0" },
+                  { required: true, message: t("填容量") },
+                  { type: "number", min: 0.01, message: t("容量要大于 0") },
                 ]}
               >
                 <InputNumber min={0.01} style={{ width: 160 }} />
@@ -324,11 +322,9 @@ const Buckets: React.FC = () => {
         {superUser && (
           <Space>
             <Button icon={<ReloadOutlined />} onClick={() => void load()} loading={loading}>
-              刷新
-            </Button>
+              {t("common.refresh")}</Button>
             <Button type="primary" icon={<PlusOutlined />} onClick={() => setOpen(true)}>
-              新建存储桶
-            </Button>
+              {t("buckets.new")}</Button>
           </Space>
         )}
       </div>
@@ -343,21 +339,21 @@ const Buckets: React.FC = () => {
             defaultPageSize: 10,
             showSizeChanger: true,
             pageSizeOptions: [10, 20, 50, 100],
-            showTotal: (t) => `共 ${t} 条`,
+            showTotal: (total) => t("共 {total} 条", { total: total }),
           }}
           // 各列写死宽度，名称列吃掉剩余空间；窗口太窄时才出现横向滚动
           scroll={{ x: "max-content" }}
-          locale={{ emptyText: superUser ? "还没有存储桶，点右上角新建一个" : "还没有你能访问的存储桶。找管理员给你授权，或者把你加进用户组" }}
+          locale={{ emptyText: superUser ? t("还没有存储桶，点右上角新建一个") : t("还没有你能访问的存储桶。找管理员给你授权，或者把你加进用户组") }}
         />
       </Card>
 
       <Modal
-        title="新建存储桶"
+        title={t("buckets.new")}
         open={open}
         onCancel={() => setOpen(false)}
         onOk={() => form.submit()}
-        okText="创建"
-        cancelText="取消"
+        okText={t("创建")}
+        cancelText={t("common.cancel")}
         confirmLoading={saving}
         destroyOnHidden
       >
@@ -370,16 +366,16 @@ const Buckets: React.FC = () => {
           style={{ marginTop: 16 }}
         >
           <Form.Item
-            label="名称"
+            label={t("common.name")}
             name="name"
-            extra="创建后不能修改名称。"
+            extra={t("创建后不能修改名称。")}
             rules={[
-              { required: true, message: "请输入存储桶名称" },
+              { required: true, message: t("请输入存储桶名称") },
               { validator: (_, value: string) => (nameError(value) ? Promise.reject(new Error(nameError(value)!)) : Promise.resolve()) },
             ]}
             normalize={(value: string) => value.trim().toLowerCase()}
           >
-            <Input placeholder="例如 photos" maxLength={63} autoFocus />
+            <Input placeholder={t("例如 photos")} maxLength={63} autoFocus />
           </Form.Item>
           {quotaFields}
         </Form>
@@ -388,14 +384,13 @@ const Buckets: React.FC = () => {
       <Modal
         title={
           <span>
-            设置「<span className="mono">{quotaTarget?.name}</span>」的容量配额
-          </span>
+            {t("设置「")}<span className="mono">{quotaTarget?.name}</span>{t("」的容量配额")}</span>
         }
         open={!!quotaTarget}
         onCancel={() => setQuotaTarget(null)}
         onOk={() => quotaForm.submit()}
-        okText="保存"
-        cancelText="取消"
+        okText={t("common.save")}
+        cancelText={t("common.cancel")}
         confirmLoading={saving}
         destroyOnHidden
       >
@@ -404,8 +399,7 @@ const Buckets: React.FC = () => {
         </Form>
         {quotaTarget && quotaTarget.size > 0 && (
           <div style={{ color: "var(--tl-text-faint)", fontSize: 12 }}>
-            这个桶现在用了 {formatSize(quotaTarget.size)}。把配额调到比已用空间还小不会删文件，只是不能再往里放新文件。
-          </div>
+            {t("这个桶现在用了 {p1}。把配额调到比已用空间还小不会删文件，只是不能再往里放新文件。", { p1: formatSize(quotaTarget.size) })}</div>
         )}
       </Modal>
     </div>

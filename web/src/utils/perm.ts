@@ -1,13 +1,16 @@
 // 前端的权限判断，只用来决定界面画不画某个按钮。真正拦越权的是后端每个接口里的鉴权，
 // 这里判断错了最多是多显示一个点了会报 403 的按钮，不会漏数据。
 import type { Admin, Grant, Perm } from "@/types";
+import { t } from "@/i18n/runtime";
 
 const RANK: Record<Perm, number> = { readonly: 1, readwrite: 2, admin: 3 };
 
-export const ROLE_LABEL: Record<string, string> = {
-  super_admin: "超级管理员",
-  user: "普通用户",
-};
+/** 角色显示名。文字随当前语言变，所以是函数而不是常量表 */
+export function roleLabel(role?: string): string {
+  if (role === "super_admin") return t("超级管理员");
+  if (role === "user") return t("普通用户");
+  return role ?? "";
+}
 
 /** 改造前的老账号没有 role 字段，按超级管理员处理（与后端一致） */
 export function isSuperAdmin(user: Admin | null | undefined): boolean {

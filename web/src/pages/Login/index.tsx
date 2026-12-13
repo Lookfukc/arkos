@@ -8,8 +8,10 @@ import { useAuthStore } from "@/stores";
 import ParticleNet from "@/components/ParticleNet";
 import Starfield from "@/components/Starfield";
 import { useQuery } from "@/hooks/useQuery";
+import { useI18n } from "@/contexts/I18nContext";
 
 const Login: React.FC = () => {
+  const { t } = useI18n();
   const navigate = useNavigate();
   const location = useLocation();
   const query = useQuery();
@@ -29,7 +31,7 @@ const Login: React.FC = () => {
       const res = await authService.login(values);
       if (res?.code === 200 && res.data?.accessToken) {
         setSession(res.data);
-        messageApi.success("登录成功");
+        messageApi.success(t("登录成功"));
         // mustChangePwd 为 true 说明是首登或被重置密码，跳改密页并带上强制标记
         if (res.data.mustChangePwd) {
           navigate("/change-password", { state: { forced: true } });
@@ -37,7 +39,7 @@ const Login: React.FC = () => {
           navigate(redirect, { replace: true });
         }
       } else if (res) {
-        messageApi.error(res.msg || "登录失败");
+        messageApi.error(res.msg || t("登录失败"));
       }
     } catch {
       // 已由 axios 拦截器统一提示
@@ -89,7 +91,7 @@ const Login: React.FC = () => {
             alt="arkos"
             style={{ width: 52, height: 52, borderRadius: 12, boxShadow: "0 8px 24px rgba(14, 165, 233, 0.35)" }}
           />
-          <span className="brand-name">arkos 控制台</span>
+          <span className="brand-name">{t("arkos 控制台")}</span>
         </div>
 
         <div className="login-card anim anim-2">
@@ -98,25 +100,24 @@ const Login: React.FC = () => {
             <Form.Item
               className="field-1"
               name="username"
-              rules={[{ required: true, message: "请输入登录名" }]}
+              rules={[{ required: true, message: t("请输入登录名") }]}
             >
-              <Input prefix={<UserOutlined />} placeholder="登录名" autoComplete="username" />
+              <Input prefix={<UserOutlined />} placeholder={t("登录名")} autoComplete="username" />
             </Form.Item>
             <Form.Item
               className="field-2"
               name="password"
-              rules={[{ required: true, message: "请输入密码" }]}
+              rules={[{ required: true, message: t("请输入密码") }]}
             >
               <Input.Password
                 prefix={<LockOutlined />}
-                placeholder="密码"
+                placeholder={t("密码")}
                 autoComplete="current-password"
               />
             </Form.Item>
             <Form.Item className="field-3">
               <Button type="primary" htmlType="submit" loading={loading} block>
-                登 录
-              </Button>
+                {t("登 录")}</Button>
             </Form.Item>
           </Form>
         </div>

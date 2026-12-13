@@ -4,6 +4,7 @@ import { checkStatus, ResultEnum } from "./helper";
 import type { AuthResult, Result, ResultData } from "@/types";
 import { useAuthStore } from "@/stores";
 import authService from "./service/authService";
+import { getLocale, t } from "@/i18n/runtime";
 
 declare module "axios" {
   export interface AxiosRequestConfig {
@@ -29,7 +30,7 @@ const gotoLogin = () => {
 };
 
 // 没有刷新令牌可用时，伪装成一个 401，让上层按「登录已失效」处理
-const sessionLost = () => Object.assign(new Error("登录已失效"), { response: { status: 401 } });
+const sessionLost = () => Object.assign(new Error(t("登录已失效")), { response: { status: 401 } });
 
 class RequestHttp {
   service: AxiosInstance;
@@ -41,6 +42,8 @@ class RequestHttp {
     this.service.interceptors.request.use((config) => {
       const token = useAuthStore.getState().accessToken;
       config.headers.Authorization = token ? buildAuth(token) : "";
+      // 服务端按这个头决定提示语用哪种语言（登录失败原因、参数校验……），和界面语言保持一致
+      config.headers["X-Lang"] = getLocale();
       return config;
     });
 
@@ -65,11 +68,11 @@ class RequestHttp {
               if (s === 401 || s === 403) {
                 // 刷新令牌也不认了：登录态确实没了
                 useAuthStore.getState().setLogout();
-                message.error("登录已过期，请重新登录");
+                message.error(t("登录已过期，请重新登录"));
                 gotoLogin();
               } else if (!config._silent) {
                 // 服务不可达或出错：登录态还在，不清
-                message.error("网络异常，请稍后重试");
+                message.error(t("网络异常，请稍后重试"));
               }
               return Promise.reject(e);
             });

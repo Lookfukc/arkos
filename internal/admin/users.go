@@ -2,7 +2,6 @@ package admin
 
 import (
 	"context"
-	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
@@ -16,6 +15,9 @@ import (
 
 // userNameRule 是管理员用户名的规则，写出来是给报错信息用的。
 const userNameRule = "3–32 位字母、数字、下划线、点或短横线，以字母或数字开头"
+
+// msgBadUserName 是用户名不合规时接口回的提示（整句登记在英文表里）。
+const msgBadUserName = "用户名不合法：" + userNameRule
 
 var userNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{2,31}$`)
 
@@ -150,7 +152,7 @@ func (s *Server) createAdmin(c *gin.Context) {
 	}
 	in.UserName = strings.ToLower(strings.TrimSpace(in.UserName))
 	if !validUserName(in.UserName) {
-		httpx.Fail(c, httpx.Invalid("用户名不合法："+userNameRule))
+		httpx.Fail(c, httpx.Invalid(msgBadUserName))
 		return
 	}
 	if err := checkPassword(in.Password); err != nil {
@@ -183,22 +185,8 @@ func (s *Server) createAdmin(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
-	s.audit(c, "新建用户", a.UserName, roleLabel(role)+grantsDetail(grants))
+	s.audit(c, actUserCreate, a.UserName, gin.H{"role": role, "grants": grants})
 	httpx.OK(c, *a)
-}
-
-func roleLabel(role string) string {
-	if role == store.RoleSuperAdmin {
-		return "超级管理员"
-	}
-	return "普通用户"
-}
-
-func grantsDetail(grants []store.Grant) string {
-	if len(grants) == 0 {
-		return ""
-	}
-	return "，授权 " + strings.Join(grantSummary(grants), "；")
 }
 
 func (s *Server) updateAdmin(c *gin.Context) {
@@ -230,7 +218,7 @@ func (s *Server) updateAdmin(c *gin.Context) {
 		return
 	}
 	me := currentAdmin(c)
-	var notes []string
+	var changes []auditChange
 	permChanged := false
 	newRole, newGrants := target.Role, target.Grants
 	if in.Role != nil && role != target.Role {
@@ -249,7 +237,7 @@ func (s *Server) updateAdmin(c *gin.Context) {
 			}
 		}
 		newRole, permChanged = role, true
-		notes = append(notes, "角色："+roleLabel(role))
+		changes = append(changes, auditChange{K: "role", V: role})
 	}
 	if in.Grants != nil {
 		// 授权按改完之后的角色校验：超级管理员不需要授权，普通用户最多到读写。
@@ -262,7 +250,7 @@ func (s *Server) updateAdmin(c *gin.Context) {
 		}
 		if !sameGrants(newGrants, grants) {
 			newGrants, permChanged = grants, true
-			notes = append(notes, "授权"+grantsDetail(grants))
+			changes = append(changes, auditChange{K: "grants", V: grants})
 		}
 	}
 	if permChanged {
@@ -278,7 +266,7 @@ func (s *Server) updateAdmin(c *gin.Context) {
 			return
 		}
 		if n > 0 {
-			notes = append(notes, fmt.Sprintf("已停用其名下超出权限的 %d 个密钥", n))
+			changes = append(changes, auditChange{K: "disabledKeys", V: n})
 		}
 	}
 	if in.Status != nil && *in.Status != target.Status {
@@ -308,9 +296,12 @@ func (s *Server) updateAdmin(c *gin.Context) {
 				s.fail(c, err)
 				return
 			}
-			notes = append(notes, fmt.Sprintf("停用（同时停用名下 %d 个密钥）", n))
+			changes = append(changes, auditChange{K: "status", V: 0})
+			if n > 0 {
+				changes = append(changes, auditChange{K: "disabledKeys", V: n})
+			}
 		} else {
-			notes = append(notes, "启用")
+			changes = append(changes, auditChange{K: "status", V: 1})
 		}
 	}
 	a, err := s.e.Meta.GetAdmin(ctx, id)
@@ -318,8 +309,8 @@ func (s *Server) updateAdmin(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
-	if len(notes) > 0 {
-		s.audit(c, "修改用户", a.UserName, strings.Join(notes, "；"))
+	if len(changes) > 0 {
+		s.audit(c, actUserUpdate, a.UserName, gin.H{"changes": changes})
 	}
 	httpx.OK(c, a)
 }
@@ -365,7 +356,7 @@ func (s *Server) resetAdminPassword(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
-	s.audit(c, "重置用户密码", target.UserName, "")
+	s.audit(c, actUserResetPassword, target.UserName, nil)
 	httpx.OK(c, nil)
 }
 
@@ -398,6 +389,6 @@ func (s *Server) deleteAdmin(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
-	s.audit(c, "删除用户", target.UserName, "")
+	s.audit(c, actUserDelete, target.UserName, nil)
 	httpx.OK(c, nil)
 }

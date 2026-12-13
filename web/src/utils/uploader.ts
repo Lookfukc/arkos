@@ -4,6 +4,7 @@ import objectService from "@/api/service/objectService";
 import { useUploadStore, type UploadItem } from "@/stores/uploadStore";
 import type { DroppedFile } from "@/utils/drop";
 import type { Result } from "@/types";
+import { t } from "@/i18n/runtime";
 
 // 不超过这个大小的文件走整体上传，超过的走分片
 export const SINGLE_LIMIT = 16 * 1024 * 1024;
@@ -18,11 +19,11 @@ export const UPLOADED_EVENT = "arkos:uploaded";
 
 const failMessage = (e: unknown): string => {
   const err = e as AxiosError<Result> | undefined;
-  return err?.response?.data?.msg || (e instanceof Error && e.message) || "上传失败";
+  return err?.response?.data?.msg || (e instanceof Error && e.message) || t("上传失败");
 };
 
 function check(res: Result<unknown> | null): void {
-  if (!res || res.code !== 200) throw new Error(res?.msg || "上传失败");
+  if (!res || res.code !== 200) throw new Error(res?.msg || t("上传失败"));
 }
 
 async function run(item: UploadItem): Promise<void> {
@@ -52,7 +53,7 @@ async function run(item: UploadItem): Promise<void> {
       const res = await objectService.initUpload(bucket, item.key, item.file.type);
       check(res);
       uploadId = res?.data?.uploadId;
-      if (!uploadId) throw new Error("服务端没有返回上传编号");
+      if (!uploadId) throw new Error(t("服务端没有返回上传编号"));
       item.parts.clear();
       patch(item.id, { uploadId });
     }
@@ -69,7 +70,7 @@ async function run(item: UploadItem): Promise<void> {
         );
         check(res);
         etag = res?.data?.etag;
-        if (!etag) throw new Error("分片上传没有返回 etag");
+        if (!etag) throw new Error(t("分片上传没有返回 etag"));
         item.parts.set(n, etag);
       }
       list.push({ partNumber: n, etag });

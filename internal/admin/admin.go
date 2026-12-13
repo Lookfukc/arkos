@@ -311,18 +311,7 @@ func (s *Server) requestLog(c *gin.Context) {
 	}
 }
 
-// audit 把一次关键操作记进操作记录（谁、在哪、做了什么）。
-func (s *Server) audit(c *gin.Context, action, target, detail string) {
-	a := currentAdmin(c)
-	err := s.e.Meta.InsertOpLog(context.WithoutCancel(c.Request.Context()), store.OpLog{
-		AdminID: a.ID, UserName: a.UserName, Action: action, Target: truncate(target, 256),
-		Detail: truncate(detail, 512), IP: clientIP(c), CreatedAt: s.now(),
-	})
-	if err != nil {
-		s.log.Warn("写操作日志失败", "err", err)
-	}
-}
-
+// bindJSON 读请求体并解析成 JSON；解析不了时已经写好了失败响应，返回 false。
 func bindJSON(c *gin.Context, v any) bool {
 	if err := c.ShouldBindJSON(v); err != nil {
 		failBind(c, err)
@@ -357,12 +346,12 @@ func failBind(c *gin.Context, err error) {
 	}
 }
 
-// fail 把错误写成统一响应：存储层的错误换成说得清的中文，其余按内部错误处理并记日志。
+// fail 把错误写成统一响应：存储层的错误换成说得清的说明，其余按内部错误处理并记日志。
 func (s *Server) fail(c *gin.Context, err error) {
-	status, msg := storeMessage(err)
-	if status == http.StatusInternalServerError {
+	e := storeError(err)
+	if e.Status == http.StatusInternalServerError {
 		s.log.Error("管理接口内部错误", "path", c.Request.URL.Path, "err", err)
-		msg = "服务内部错误"
+		e = httpx.NewError(http.StatusInternalServerError, "服务内部错误")
 	}
-	httpx.Fail(c, httpx.NewError(status, msg))
+	httpx.Fail(c, e)
 }

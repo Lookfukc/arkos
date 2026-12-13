@@ -11,6 +11,7 @@ import { useEffect, useState } from "react";
 import type { StoreObject } from "@/types";
 import { baseName } from "@/utils";
 import "../pages/console.scss";
+import { useI18n } from "@/contexts/I18nContext";
 
 interface Props {
   object: StoreObject & { url: string };
@@ -65,13 +66,15 @@ interface SlideData {
 }
 
 const Preview: React.FC<Props> = ({ object, onClose }) => {
+  const { t } = useI18n();
   const [text, setText] = useState<string | null>(null);
   const [mdHtml, setMdHtml] = useState<string | null>(null);
   const [mdMode, setMdMode] = useState<"render" | "raw">("render");
   const [docxHtml, setDocxHtml] = useState<string | null>(null);
   const [sheets, setSheets] = useState<SheetData[] | null>(null);
   const [slides, setSlides] = useState<SlideData[] | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  // 只记「出了哪种错」，文字留到渲染时再翻译，切换语言时提示也跟着变
+  const [error, setError] = useState<{ kind: "textLimit" | "officeLimit" | "fetch" | "unknown"; detail?: string } | null>(null);
 
   // 图片缩放与旋转
   const [scale, setScale] = useState(1);
@@ -95,18 +98,18 @@ const Preview: React.FC<Props> = ({ object, onClose }) => {
     setDocxHtml(null);
     setSheets(null);
     setSlides(null);
-    setErrorMsg(null);
+    setError(null);
     setScale(1);
     setRotate(0);
 
     if (!md && !docx && !pptx && !excel && !textable) return;
 
     if ((textable || md) && object.size > TEXT_LIMIT) {
-      setErrorMsg("文本文件超过 2MB，请下载后查看");
+      setError({ kind: "textLimit" });
       return;
     }
     if ((docx || pptx || excel) && object.size > OFFICE_LIMIT) {
-      setErrorMsg("文档超过 20MB，请下载后查看");
+      setError({ kind: "officeLimit" });
       return;
     }
 
@@ -131,7 +134,7 @@ const Preview: React.FC<Props> = ({ object, onClose }) => {
         if (docx) {
           const mammoth = await import("mammoth");
           const out = await mammoth.convertToHtml({ arrayBuffer: buf });
-          setDocxHtml(sanitizeHtml(out.value || "<p>（文档内容为空）</p>"));
+          setDocxHtml(out.value ? sanitizeHtml(out.value) : "");
           return;
         }
         if (pptx) {
@@ -153,7 +156,7 @@ const Preview: React.FC<Props> = ({ object, onClose }) => {
             const lines: string[] = [];
             for (const p of paras) {
               const line = Array.from(p.getElementsByTagName("a:t"))
-                .map((t) => t.textContent || "")
+                .map((node) => node.textContent || "")
                 .join("")
                 .trim();
               if (line) lines.push(line);
@@ -177,12 +180,22 @@ const Preview: React.FC<Props> = ({ object, onClose }) => {
         }
       } catch (e) {
         if (controller.signal.aborted) return;
-        setErrorMsg(e instanceof Error ? `预览失败：${e.message}` : "这个文件取不回来，预览不了");
+        setError(e instanceof Error ? { kind: "fetch", detail: e.message } : { kind: "unknown" });
       }
     })();
 
     return () => controller.abort();
   }, [object.url, object.key, object.size, md, docx, pptx, excel, textable]);
+
+  const errorMsg = !error
+    ? null
+    : error.kind === "textLimit"
+      ? t("文本文件超过 2MB，请下载后查看")
+      : error.kind === "officeLimit"
+        ? t("文档超过 20MB，请下载后查看")
+        : error.kind === "fetch"
+          ? t("预览失败：{p1}", { p1: error.detail })
+          : t("这个文件取不回来，预览不了");
 
   const zoom = (delta: number) => setScale((s) => Math.min(5, Math.max(0.2, Number((s + delta).toFixed(2)))));
 
@@ -205,23 +218,22 @@ const Preview: React.FC<Props> = ({ object, onClose }) => {
         </div>
         <div className="preview-image-toolbar">
           <Space size={4}>
-            <Tooltip title="缩小">
+            <Tooltip title={t("缩小")}>
               <Button size="small" icon={<ZoomOutOutlined />} onClick={() => zoom(-0.25)} />
             </Tooltip>
             <span className="preview-scale-label">{Math.round(scale * 100)}%</span>
-            <Tooltip title="放大">
+            <Tooltip title={t("放大")}>
               <Button size="small" icon={<ZoomInOutlined />} onClick={() => zoom(0.25)} />
             </Tooltip>
             <Button size="small" onClick={() => { setScale(1); setRotate(0); }}>
-              还原
-            </Button>
-            <Tooltip title="向左旋转">
+              {t("还原")}</Button>
+            <Tooltip title={t("向左旋转")}>
               <Button size="small" icon={<RotateLeftOutlined />} onClick={() => setRotate((r) => r - 90)} />
             </Tooltip>
-            <Tooltip title="向右旋转">
+            <Tooltip title={t("向右旋转")}>
               <Button size="small" icon={<RotateRightOutlined />} onClick={() => setRotate((r) => r + 90)} />
             </Tooltip>
-            <Tooltip title="在新标签页打开原图">
+            <Tooltip title={t("在新标签页打开原图")}>
               <Button size="small" icon={<ExportOutlined />} href={object.url} target="_blank" rel="noreferrer" />
             </Tooltip>
           </Space>
@@ -251,8 +263,8 @@ const Preview: React.FC<Props> = ({ object, onClose }) => {
             value={mdMode}
             onChange={(v) => setMdMode(v as "render" | "raw")}
             options={[
-              { label: "渲染视图", value: "render" },
-              { label: "源码", value: "raw" },
+              { label: t("渲染视图"), value: "render" },
+              { label: t("源码"), value: "raw" },
             ]}
           />
         </div>
@@ -264,16 +276,15 @@ const Preview: React.FC<Props> = ({ object, onClose }) => {
       </div>
     );
   } else if (docxHtml !== null) {
-    body = <div className="preview-docx" dangerouslySetInnerHTML={{ __html: docxHtml }} />;
+    body = <div className="preview-docx" dangerouslySetInnerHTML={{ __html: docxHtml || t("<p>（文档内容为空）</p>") }} />;
   } else if (slides !== null) {
     body = slides.length ? (
       <div className="preview-pptx">
         <div className="preview-sheet-tip">
-          幻灯片文本预览（共 {slides.length} 页；复杂排版、图表与动画请下载后查看）
-        </div>
+          {t("幻灯片文本预览（共 {p1} 页；复杂排版、图表与动画请下载后查看）", { p1: slides.length })}</div>
         {slides.map((s) => (
           <div key={s.index} className="preview-slide-card">
-            <div className="preview-slide-num">第 {s.index} 页</div>
+            <div className="preview-slide-num">{t("第 {p1} 页", { p1: s.index })}</div>
             {s.lines.length ? (
               s.lines.map((line, idx) => (
                 <p key={idx} className={idx === 0 ? "preview-slide-title" : "preview-slide-line"}>
@@ -281,13 +292,13 @@ const Preview: React.FC<Props> = ({ object, onClose }) => {
                 </p>
               ))
             ) : (
-              <p className="preview-slide-empty">（本页无文本内容）</p>
+              <p className="preview-slide-empty">{t("（本页无文本内容）")}</p>
             )}
           </div>
         ))}
       </div>
     ) : (
-      <Empty description="未在演示文稿中找到幻灯片" />
+      <Empty description={t("未在演示文稿中找到幻灯片")} />
     );
   } else if (sheets !== null) {
     body = sheets.length ? (
@@ -298,7 +309,7 @@ const Preview: React.FC<Props> = ({ object, onClose }) => {
           label: s.name,
           children: (
             <div className="preview-sheet-wrap">
-              {s.truncated && <div className="preview-sheet-tip">表格行数较多，仅预览前 {MAX_SHEET_ROWS} 行，完整数据请下载查看。</div>}
+              {s.truncated && <div className="preview-sheet-tip">{t("表格行数较多，仅预览前 {MAX_SHEET_ROWS} 行，完整数据请下载查看。", { MAX_SHEET_ROWS: MAX_SHEET_ROWS })}</div>}
               <table className="preview-sheet-table">
                 <tbody>
                   {s.rows.map((row, ri) => (
@@ -316,7 +327,7 @@ const Preview: React.FC<Props> = ({ object, onClose }) => {
         }))}
       />
     ) : (
-      <Empty description="表格里没有工作表" />
+      <Empty description={t("表格里没有工作表")} />
     );
   } else if (text !== null) {
     body = <pre className="preview-text">{text}</pre>;

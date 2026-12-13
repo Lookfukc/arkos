@@ -35,11 +35,11 @@ const Groups: React.FC = () => {
     try {
       const res = await groupService.list();
       if (res?.code === 200 && Array.isArray(res.data)) setRows(res.data);
-      else if (res) messageApi.error(res.msg || "读取用户组失败");
+      else if (res) messageApi.error(res.msg || t("读取用户组失败"));
     } finally {
       setLoading(false);
     }
-  }, [messageApi]);
+  }, [messageApi, t]);
 
   useEffect(() => {
     void load();
@@ -86,11 +86,11 @@ const Groups: React.FC = () => {
     try {
       const res = editing ? await groupService.update(editing.id, payload) : await groupService.create(payload);
       if (res?.code === 200) {
-        messageApi.success("用户组已保存");
+        messageApi.success(t("用户组已保存"));
         setOpen(false);
         void load();
       } else if (res) {
-        messageApi.error(res.msg || "保存失败");
+        messageApi.error(res.msg || t("保存失败"));
       }
     } finally {
       setSaving(false);
@@ -100,16 +100,16 @@ const Groups: React.FC = () => {
   const onDelete = async (row: UserGroup) => {
     const res = await groupService.remove(row.id);
     if (res?.code === 200) {
-      messageApi.success("用户组已删除");
+      messageApi.success(t("用户组已删除"));
       void load();
     } else if (res) {
-      messageApi.error(res.msg || "删除失败");
+      messageApi.error(res.msg || t("删除失败"));
     }
   };
 
   const columns: TableProps<UserGroup>["columns"] = [
     {
-      title: "名称",
+      title: t("common.name"),
       dataIndex: "name",
       width: 200,
       render: (name: string) => (
@@ -119,9 +119,9 @@ const Groups: React.FC = () => {
         </Space>
       ),
     },
-    { title: "说明", dataIndex: "description", width: 220, ellipsis: true, render: (v: string) => v || "—" },
+    { title: t("说明"), dataIndex: "description", width: 220, ellipsis: true, render: (v: string) => v || "—" },
     {
-      title: "成员",
+      title: t("成员"),
       dataIndex: "memberIds",
       width: 260,
       render: (ids: number[]) => {
@@ -142,33 +142,31 @@ const Groups: React.FC = () => {
       },
     },
     {
-      title: "授权",
+      title: t("授权"),
       dataIndex: "grants",
       width: 320,
       render: (grants: Grant[]) => <GrantTags grants={grants} />,
     },
-    { title: "创建时间", dataIndex: "createTime", width: 170, render: (t: string) => formatTime(t) },
+    { title: t("common.createdAt"), dataIndex: "createTime", width: 170, render: (v: string) => formatTime(v) },
     {
-      title: "操作",
+      title: t("common.actions"),
       key: "actions",
       width: 140,
       fixed: "right",
       render: (_: unknown, row) => (
         <Space size={0}>
           <Button type="link" size="small" onClick={() => openEdit(row)}>
-            编辑
-          </Button>
+            {t("common.edit")}</Button>
           <Popconfirm
-            title={`确认删除用户组「${row.name}」？`}
-            description="删除后成员将失去该组权限，名下超出剩余权限的访问密钥将被停用。"
-            okText="删除"
+            title={t("确认删除用户组「{p1}」？", { p1: row.name })}
+            description={t("删除后成员将失去该组权限，名下超出剩余权限的访问密钥将被停用。")}
+            okText={t("common.delete")}
             okButtonProps={{ danger: true }}
-            cancelText="取消"
+            cancelText={t("common.cancel")}
             onConfirm={() => void onDelete(row)}
           >
             <Button type="link" size="small" danger>
-              删除
-            </Button>
+              {t("common.delete")}</Button>
           </Popconfirm>
         </Space>
       ),
@@ -185,11 +183,9 @@ const Groups: React.FC = () => {
         </div>
         <Space>
           <Button icon={<ReloadOutlined />} onClick={() => void load()} loading={loading}>
-            刷新
-          </Button>
+            {t("common.refresh")}</Button>
           <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>
-            新建用户组
-          </Button>
+            {t("groups.new")}</Button>
         </Space>
       </div>
       <Card>
@@ -203,20 +199,20 @@ const Groups: React.FC = () => {
             defaultPageSize: 10,
             showSizeChanger: true,
             pageSizeOptions: [10, 20, 50, 100],
-            showTotal: (t) => `共 ${t} 条`,
+            showTotal: (total) => t("共 {total} 条", { total: total }),
           }}
           scroll={{ x: 1100 }}
-          locale={{ emptyText: "还没有用户组。适合「所有人都只能读某个桶」「运维组能写某个目录」这类共用权限" }}
+          locale={{ emptyText: t("还没有用户组。适合「所有人都只能读某个桶」「运维组能写某个目录」这类共用权限") }}
         />
       </Card>
 
       <Modal
-        title={editing ? "编辑用户组" : "新建用户组"}
+        title={editing ? t("编辑用户组") : t("groups.new")}
         open={open}
         onCancel={() => setOpen(false)}
         onOk={() => form.submit()}
-        okText="保存"
-        cancelText="取消"
+        okText={t("common.save")}
+        cancelText={t("common.cancel")}
         confirmLoading={saving}
         width={720}
         destroyOnHidden
@@ -224,33 +220,33 @@ const Groups: React.FC = () => {
         <Form form={form} layout="vertical" requiredMark={false} onFinish={(v) => void onSubmit(v)} style={{ marginTop: 16 }}>
           <Space size={16} style={{ display: "flex" }}>
             <Form.Item
-              label="名称"
+              label={t("common.name")}
               name="name"
               rules={[
-                { required: true, message: "请输入用户组名称" },
-                { max: 64, message: "名称最多 64 个字" },
+                { required: true, message: t("请输入用户组名称") },
+                { max: 64, message: t("名称最多 64 个字") },
               ]}
               normalize={(v: string) => v.trim()}
               style={{ flex: 1 }}
             >
-              <Input placeholder="例如 ops" autoFocus />
+              <Input placeholder={t("例如 ops")} autoFocus />
             </Form.Item>
-            <Form.Item label="说明" name="description" rules={[{ max: 128, message: "说明最多 128 个字" }]} style={{ flex: 1 }}>
-              <Input placeholder="组说明（可选）" />
+            <Form.Item label={t("说明")} name="description" rules={[{ max: 128, message: t("说明最多 128 个字") }]} style={{ flex: 1 }}>
+              <Input placeholder={t("组说明（可选）")} />
             </Form.Item>
           </Space>
-          <Form.Item label="成员">
+          <Form.Item label={t("成员")}>
             <Form.Item name="memberIds" noStyle>
               <Select
                 mode="multiple"
-                placeholder="选择成员"
+                placeholder={t("选择成员")}
                 options={memberOptions}
                 optionFilterProp="label"
                 maxTagCount="responsive"
               />
             </Form.Item>
           </Form.Item>
-          <Form.Item label="授权" style={{ marginBottom: 8 }}>
+          <Form.Item label={t("授权")} style={{ marginBottom: 8 }}>
             <GrantEditor buckets={buckets} allowAdmin={false} />
           </Form.Item>
         </Form>

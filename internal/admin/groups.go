@@ -3,7 +3,6 @@ package admin
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strconv"
 	"strings"
 
@@ -60,7 +59,7 @@ func (s *Server) createGroup(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
-	s.audit(c, "新建用户组", g.Name, "")
+	s.audit(c, actGroupCreate, g.Name, nil)
 	httpx.OK(c, g)
 }
 
@@ -120,11 +119,7 @@ func (s *Server) updateGroup(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
-	detail := ""
-	if n > 0 {
-		detail = fmt.Sprintf("已停用成员名下超出权限的 %d 个密钥", n)
-	}
-	s.audit(c, "修改用户组", updated.Name, detail)
+	s.audit(c, actGroupUpdate, updated.Name, disabledKeysDetail(n))
 	httpx.OK(c, updated)
 }
 
@@ -154,7 +149,7 @@ func (s *Server) cleanMembers(ctx context.Context, ids []int64) ([]int64, error)
 			return nil, httpx.Invalid("成员里有找不到的用户，请刷新后重试")
 		}
 		if u.IsSuperAdmin() {
-			return nil, httpx.Invalid("超级管理员不能加入用户组：" + u.UserName)
+			return nil, httpx.Invalidf("超级管理员不能加入用户组：%s", u.UserName)
 		}
 		out = append(out, id)
 	}
@@ -217,10 +212,14 @@ func (s *Server) deleteGroup(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
-	detail := ""
-	if n > 0 {
-		detail = fmt.Sprintf("已停用成员名下超出权限的 %d 个密钥", n)
-	}
-	s.audit(c, "删除用户组", g.Name, detail)
+	s.audit(c, actGroupDelete, g.Name, disabledKeysDetail(n))
 	httpx.OK(c, nil)
+}
+
+// disabledKeysDetail 是「顺带停掉了成员名下几个超出权限的密钥」的详情；一个都没停就没有详情。
+func disabledKeysDetail(n int) any {
+	if n <= 0 {
+		return nil
+	}
+	return gin.H{"disabledKeys": n}
 }

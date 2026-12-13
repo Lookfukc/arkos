@@ -34,6 +34,13 @@ var (
 	bcryptCost       = 12
 )
 
+// 登录记录里的失败原因存代码，控制台按查看者的语言翻成人话。
+const (
+	loginTooMany  = "too_many_attempts"
+	loginBadCreds = "bad_credentials"
+	loginDisabled = "account_disabled"
+)
+
 type loginVO struct {
 	AccessToken   string      `json:"accessToken"`
 	RefreshToken  string      `json:"refreshToken"`
@@ -169,7 +176,7 @@ func (s *Server) login(c *gin.Context) {
 		httpx.Fail(c, httpx.NewError(status, msg))
 	}
 	if s.limiter.blocked(key, now) {
-		deny("失败次数过多，请 15 分钟后再试", http.StatusTooManyRequests, 0, "尝试次数过多")
+		deny("失败次数过多，请 15 分钟后再试", http.StatusTooManyRequests, 0, loginTooMany)
 		return
 	}
 	a, err := s.e.Meta.GetAdminByName(ctx, username)
@@ -177,7 +184,7 @@ func (s *Server) login(c *gin.Context) {
 		// 账号不存在也走一遍哈希校验，让响应耗时和密码错误一样，免得被人据此枚举账号。
 		_ = s.bcryptCompare([]byte(in.Password), s.dummyHash)
 		s.limiter.fail(key, now)
-		deny(msgLoginFailed, http.StatusUnauthorized, 0, msgLoginFailed)
+		deny(msgLoginFailed, http.StatusUnauthorized, 0, loginBadCreds)
 		return
 	}
 	if err != nil {
@@ -186,12 +193,12 @@ func (s *Server) login(c *gin.Context) {
 	}
 	if err := s.bcryptCompare([]byte(in.Password), []byte(a.PasswordHash)); err != nil {
 		s.limiter.fail(key, now)
-		deny(msgLoginFailed, http.StatusUnauthorized, a.ID, msgLoginFailed)
+		deny(msgLoginFailed, http.StatusUnauthorized, a.ID, loginBadCreds)
 		return
 	}
 	// 密码对上了才说账号的状态：停用与否只告诉持有正确密码的人。
 	if a.Status != 1 {
-		deny("账号已停用", http.StatusForbidden, a.ID, "账号已停用")
+		deny("账号已停用", http.StatusForbidden, a.ID, loginDisabled)
 		return
 	}
 	s.limiter.reset(key)
@@ -379,7 +386,7 @@ func (s *Server) changePassword(c *gin.Context) {
 	if !ok {
 		return
 	}
-	s.audit(c, "修改密码", a.UserName, "")
+	s.audit(c, actPasswordChange, a.UserName, nil)
 	httpx.OK(c, vo)
 }
 

@@ -1,20 +1,24 @@
 import type { Grant, Perm } from "@/types";
+import { t } from "@/i18n/runtime";
 
-export const PERM_OPTIONS: { value: Perm; label: string }[] = [
-  { value: "readonly", label: "只读" },
-  { value: "readwrite", label: "读写" },
-  { value: "admin", label: "管理" },
-];
+/** 权限选项。文字随当前语言变，所以每次现取 */
+export function permOptions(): { value: Perm; label: string }[] {
+  return [
+    { value: "readonly", label: t("只读") },
+    { value: "readwrite", label: t("读写") },
+    { value: "admin", label: t("管理") },
+  ];
+}
 
 const RANK: Record<Perm, number> = { readonly: 1, readwrite: 2, admin: 3 };
 
 export function permLabel(perm: string): string {
-  return PERM_OPTIONS.find((p) => p.value === perm)?.label ?? perm;
+  return permOptions().find((p) => p.value === perm)?.label ?? perm;
 }
 
 /** 一条授权读出来是什么：全部存储桶，或某个桶的某个前缀 */
 export function describeGrant(g: Grant): string {
-  const where = g.perm === "admin" || g.bucket === "*" ? "全部存储桶" : g.bucket;
+  const where = g.perm === "admin" || g.bucket === "*" ? t("overview.allBuckets") : g.bucket;
   return `${where}${g.prefix ? ` / ${g.prefix}` : ""} · ${permLabel(g.perm)}`;
 }
 

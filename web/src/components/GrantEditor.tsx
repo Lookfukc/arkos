@@ -3,12 +3,12 @@ import { Button, Form, Input, Select, Space } from "antd";
 import { MinusCircleOutlined, PlusOutlined } from "@ant-design/icons";
 import { useMemo } from "react";
 import type { Grant, Perm } from "@/types";
-import { maxPermWithin, PERM_OPTIONS } from "@/utils/grants";
+import { maxPermWithin, permOptions } from "@/utils/grants";
+import { useI18n } from "@/contexts/I18nContext";
 
 const RANK: Record<Perm, number> = { readonly: 1, readwrite: 2, admin: 3 };
 
 // 给用户和用户组授权时不提供「管理」：管理存储桶（建桶、删桶、设配额）是超级管理员的事
-const NON_ADMIN_OPTIONS = PERM_OPTIONS.filter((p) => p.value !== "admin");
 
 interface GrantRowProps {
   index: number;
@@ -20,6 +20,7 @@ interface GrantRowProps {
 }
 
 function GrantRow({ index, name, bucketOptions, permOptions, limits, onRemove }: GrantRowProps) {
+  const { t } = useI18n();
   const form = Form.useFormInstance();
   // Form.List 内部子 Form.Item 的 name 是相对路径 [index, k]；useWatch / setFields 用绝对路径 [name, index, k]
   const fieldName = (k: string) => [index, k];
@@ -35,7 +36,7 @@ function GrantRow({ index, name, bucketOptions, permOptions, limits, onRemove }:
     <Space align="baseline" wrap>
       <Form.Item
         name={fieldName("bucket")}
-        rules={[{ required: true, message: "选一个存储桶" }]}
+        rules={[{ required: true, message: t("选一个存储桶") }]}
         style={{ marginBottom: 8 }}
       >
         <Select style={{ width: 180 }} options={bucketOptions} />
@@ -44,21 +45,21 @@ function GrantRow({ index, name, bucketOptions, permOptions, limits, onRemove }:
         name={fieldName("prefix")}
         rules={
           limits
-            ? [{ validator: (_, value: string) => (outOfRange(value) ? Promise.reject(new Error("超出权限范围")) : Promise.resolve()) }]
+            ? [{ validator: (_, value: string) => (outOfRange(value) ? Promise.reject(new Error(t("超出权限范围"))) : Promise.resolve()) }]
             : []
         }
         style={{ marginBottom: 8 }}
       >
-        <Input style={{ width: 200 }} placeholder="前缀，留空 = 整个桶" disabled={bucket === "*"} />
+        <Input style={{ width: 200 }} placeholder={t("前缀，留空 = 整个桶")} disabled={bucket === "*"} />
       </Form.Item>
       <Form.Item
         name={fieldName("perm")}
         rules={[
-          { required: true, message: "选权限" },
+          { required: true, message: t("选权限") },
           {
             validator: (_, value: Perm) =>
               limits && (ceiling === null || RANK[value] > RANK[ceiling])
-                ? Promise.reject(new Error("超出权限范围"))
+                ? Promise.reject(new Error(t("超出权限范围")))
                 : Promise.resolve(),
           },
         ]}
@@ -93,12 +94,13 @@ interface GrantEditorProps {
 }
 
 const GrantEditor: React.FC<GrantEditorProps> = ({ name = "grants", buckets, allowAdmin = true, limits, emptyText }) => {
+  const { t } = useI18n();
   const bucketOptions = useMemo(() => {
     const names = (limits ? buckets.filter((b) => maxPermWithin(limits, b, "") !== null) : buckets).map((b) => ({ value: b, label: b }));
     const all = !limits || maxPermWithin(limits, "*", "") !== null;
-    return [...(all ? [{ value: "*", label: "全部存储桶" }] : []), ...names];
-  }, [buckets, limits]);
-  const permOptions = allowAdmin ? PERM_OPTIONS : NON_ADMIN_OPTIONS;
+    return [...(all ? [{ value: "*", label: t("overview.allBuckets") }] : []), ...names];
+  }, [buckets, limits, t]);
+  const options = allowAdmin ? permOptions() : permOptions().filter((p) => p.value !== "admin");
   const first = bucketOptions[0]?.value ?? "*";
 
   // 新增的一行默认取这个桶上能到的最高权限（不提供「管理」时到读写为止），免得一上来就超出范围
@@ -117,14 +119,13 @@ const GrantEditor: React.FC<GrantEditorProps> = ({ name = "grants", buckets, all
               index={f.name}
               name={name}
               bucketOptions={bucketOptions}
-              permOptions={permOptions}
+              permOptions={options}
               limits={limits}
               onRemove={() => remove(f.name)}
             />
           ))}
           <Button type="dashed" icon={<PlusOutlined />} onClick={() => add(newRow())} disabled={!bucketOptions.length}>
-            添加一条授权
-          </Button>
+            {t("添加一条授权")}</Button>
           {!fields.length && emptyText && (
             <div style={{ marginTop: 8, color: "var(--tl-text-faint)", fontSize: 12 }}>{emptyText}</div>
           )}
