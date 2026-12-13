@@ -366,7 +366,16 @@ func (c *Client) CompleteMultipart(ctx context.Context, bucket, key, uploadID st
 		ETag string `xml:"ETag"`
 	}
 	_ = xml.NewDecoder(resp.Body).Decode(&out)
-	return ObjectInfo{Key: key, ETag: strings.Trim(out.ETag, `"`)}, nil
+	etag := strings.Trim(out.ETag, `"`)
+	// 合并接口的响应里没有大小和类型，补一次 Head 拿准；Head 失败不影响“已合并成功”这个事实。
+	info, err := c.Head(ctx, bucket, key)
+	if err != nil {
+		return ObjectInfo{Key: key, ETag: etag}, nil
+	}
+	if etag != "" {
+		info.ETag = etag
+	}
+	return info, nil
 }
 
 // AbortMultipart 取消分片上传并清理已传分片。

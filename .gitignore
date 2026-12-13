@@ -16,3 +16,4 @@
 /sdk/spring-boot-starter/target/
 /sdk/python/build/
 /sdk/python/*.egg-info/
+__pycache__/

@@ -210,7 +210,15 @@ export class ArkosClient {
     );
     await ensureOk(res);
     const xml = await res.text();
-    return { key, size: 0, etag: stripQuotes(xmlTag(xml, "ETag")) };
+    const etag = stripQuotes(xmlTag(xml, "ETag"));
+    // The complete response carries no size or type: take one head to fill them in.
+    // A failed head does not undo the fact that the upload was completed.
+    try {
+      const info = await this.head(bucket, key);
+      return { ...info, etag: etag || info.etag };
+    } catch {
+      return { key, size: 0, etag };
+    }
   }
 
   async abortMultipart(bucket: string, key: string, uploadId: string): Promise<void> {
@@ -351,5 +359,19 @@ function parseDate(s: string | null | undefined): Date | undefined {
 
 function xmlTag(xml: string, tag: string): string {
   const m = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`).exec(xml);
-  return m ? m[1].replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"') : "";
+  return m ? decodeXmlEntities(m[1]) : "";
+}
+
+const NAMED_ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+
+/**
+ * 把 XML 实体还原成字符。服务端把 ETag 里的双引号写成 &#34; 这种数字实体，
+ * 只认 &quot; 的话引号去不掉。整串只替换一遍，&amp;#34; 不会被二次解码。
+ */
+function decodeXmlEntities(s: string): string {
+  return s.replace(/&(amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);/g, (whole, body: string) => {
+    if (body[0] !== "#") return NAMED_ENTITIES[body] ?? whole;
+    const code = body[1] === "x" || body[1] === "X" ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
+    return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole;
+  });
 }

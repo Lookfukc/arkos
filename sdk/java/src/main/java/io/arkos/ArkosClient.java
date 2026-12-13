@@ -36,6 +36,7 @@ public class ArkosClient {
 
     private static final DateTimeFormatter AMZ_DATE_FMT = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'");
     private static final DateTimeFormatter DATE_STAMP_FMT = DateTimeFormatter.ofPattern("yyyyMMdd");
+    private static final Pattern NUMERIC_ENTITY = Pattern.compile("&#(x[0-9a-fA-F]+|[0-9]+);");
 
     private final URI endpoint;
     private final String host;
@@ -52,12 +53,19 @@ public class ArkosClient {
         public final long size;
         public final String etag;
         public final String contentType;
+        /** 最后修改时间，ISO-8601（UTC）；来源没有给出时为 null。 */
+        public final String lastModified;
 
         public ObjectInfo(String key, long size, String etag, String contentType) {
+            this(key, size, etag, contentType, null);
+        }
+
+        public ObjectInfo(String key, long size, String etag, String contentType, String lastModified) {
             this.key = key;
             this.size = size;
             this.etag = etag;
             this.contentType = contentType;
+            this.lastModified = lastModified;
         }
     }
 
@@ -74,11 +82,17 @@ public class ArkosClient {
     private static class HttpResp {
         final int status;
         final String etag;
+        final String contentType;
+        final String contentLength;
+        final String lastModified;
         final byte[] body;
 
-        HttpResp(int status, String etag, byte[] body) {
+        HttpResp(int status, String etag, String contentType, String contentLength, String lastModified, byte[] body) {
             this.status = status;
             this.etag = etag;
+            this.contentType = contentType;
+            this.contentLength = contentLength;
+            this.lastModified = lastModified;
             this.body = body;
         }
     }
@@ -88,6 +102,12 @@ public class ArkosClient {
     }
 
     public ArkosClient(String endpoint, String accessKey, String secretKey, String region, int partSize, long multipartThreshold) {
+        if (endpoint == null || endpoint.trim().isEmpty()) {
+            throw new IllegalArgumentException("arkos: endpoint is required");
+        }
+        if (accessKey == null || accessKey.isEmpty() || secretKey == null || secretKey.isEmpty()) {
+            throw new IllegalArgumentException("arkos: accessKey and secretKey are required");
+        }
         String raw = endpoint.contains("://") ? endpoint : "http://" + endpoint;
         while (raw.endsWith("/")) raw = raw.substring(0, raw.length() - 1);
         this.endpoint = URI.create(raw);
@@ -113,7 +133,14 @@ public class ArkosClient {
         String ct = (contentType == null || contentType.isEmpty()) ? "application/octet-stream" : contentType;
         HttpResp resp = send("PUT", objectPath(bucket, key), Collections.<String, String>emptyMap(), Collections.singletonMap("Content-Type", ct), data);
         ensureOk(resp);
-        return new ObjectInfo(key, data.length, stripQuotes(resp.etag), ct);
+        return new ObjectInfo(key, data.length, stripQuotes(resp.etag), ct, httpDateToIso(resp.lastModified));
+    }
+
+    /** 取对象元数据（不下载内容）。对象不存在时抛出 IOException，消息以 “arkos: HTTP 404” 开头。 */
+    public ObjectInfo head(String bucket, String key) throws IOException {
+        HttpResp resp = send("HEAD", objectPath(bucket, key), Collections.<String, String>emptyMap(), Collections.<String, String>emptyMap(), new byte[0]);
+        ensureOk(resp);
+        return new ObjectInfo(key, parseLongOrZero(resp.contentLength), stripQuotes(resp.etag), resp.contentType, httpDateToIso(resp.lastModified));
     }
 
     public ObjectInfo putFile(String bucket, String key, Path file, String contentType) throws IOException {
@@ -134,7 +161,7 @@ public class ArkosClient {
                 parts.add(uploadPart(bucket, key, uploadId, partNum++, chunk));
             }
             ObjectInfo info = completeMultipart(bucket, key, uploadId, parts);
-            return new ObjectInfo(key, total, info.etag, ct);
+            return new ObjectInfo(key, total, info.etag, ct, info.lastModified);
         } catch (IOException e) {
             try { abortMultipart(bucket, key, uploadId); } catch (Exception ignored) {}
             throw e;
@@ -165,7 +192,8 @@ public class ArkosClient {
             String k = xmlTag(block, "Key");
             String sz = xmlTag(block, "Size");
             long size = sz.isEmpty() ? 0L : Long.parseLong(sz);
-            out.add(new ObjectInfo(k, size, stripQuotes(xmlTag(block, "ETag")), ""));
+            out.add(new ObjectInfo(unescapeXml(k), size, stripQuotes(unescapeXml(xmlTag(block, "ETag"))), "",
+                    emptyToNull(xmlTag(block, "LastModified"))));
         }
         return out;
     }
@@ -197,7 +225,14 @@ public class ArkosClient {
         byte[] body = sb.toString().getBytes(StandardCharsets.UTF_8);
         HttpResp resp = send("POST", objectPath(bucket, key), Collections.singletonMap("uploadId", uploadId), Collections.singletonMap("Content-Type", "application/xml"), body);
         ensureOk(resp);
-        return new ObjectInfo(key, 0, stripQuotes(xmlTag(new String(resp.body, StandardCharsets.UTF_8), "ETag")), "");
+        String etag = stripQuotes(unescapeXml(xmlTag(new String(resp.body, StandardCharsets.UTF_8), "ETag")));
+        // 合并接口的响应里没有大小和类型，补一次 head 拿准；head 失败不影响“已合并成功”这个事实。
+        try {
+            ObjectInfo info = head(bucket, key);
+            return new ObjectInfo(key, info.size, etag.isEmpty() ? info.etag : etag, info.contentType, info.lastModified);
+        } catch (IOException ignored) {
+            return new ObjectInfo(key, 0, etag, "", null);
+        }
     }
 
     public void abortMultipart(String bucket, String key, String uploadId) throws IOException {
@@ -268,8 +303,12 @@ public class ArkosClient {
         InputStream in = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
         byte[] respBody = readAll(in);
         String etag = conn.getHeaderField("ETag");
+        String contentType = conn.getHeaderField("Content-Type");
+        String contentLength = conn.getHeaderField("Content-Length");
+        String lastModified = conn.getHeaderField("Last-Modified");
         conn.disconnect();
-        return new HttpResp(status, etag == null ? "" : etag, respBody);
+        return new HttpResp(status, etag == null ? "" : etag, contentType == null ? "" : contentType,
+                contentLength == null ? "" : contentLength, lastModified == null ? "" : lastModified, respBody);
     }
 
     private static void ensureOk(HttpResp resp) throws IOException {
@@ -302,7 +341,8 @@ public class ArkosClient {
 
     private static String objectPath(String bucket, String key) {
         String clean = key.startsWith("/") ? key.substring(1) : key;
-        String[] parts = clean.split("/");
+        // limit 传 -1：保留末尾的空段，“docs/” 这种目录占位对象的键才不会被削成 “docs”
+        String[] parts = clean.split("/", -1);
         StringBuilder sb = new StringBuilder("/").append(awsEncode(bucket));
         for (String p : parts) sb.append("/").append(awsEncode(p));
         return sb.toString();
@@ -366,6 +406,57 @@ public class ArkosClient {
 
     private static String stripQuotes(String s) {
         return s == null ? "" : s.replaceAll("^\"+|\"+$", "");
+    }
+
+    /** 还原 XML 文本节点里的实体：服务端用 Go encoding/xml 输出，带引号的 ETag 会写成 &#34;…&#34;。 */
+    static String unescapeXml(String s) {
+        if (s == null) return "";
+        if (s.indexOf('&') < 0) return s;
+        Matcher m = NUMERIC_ENTITY.matcher(s);
+        StringBuffer sb = new StringBuffer(s.length());
+        while (m.find()) {
+            String body = m.group(1);
+            boolean hex = body.charAt(0) == 'x' || body.charAt(0) == 'X';
+            int codePoint;
+            try {
+                codePoint = Integer.parseInt(body.substring(hex ? 1 : 0), hex ? 16 : 10);
+            } catch (NumberFormatException e) {
+                codePoint = -1;
+            }
+            String replacement = (codePoint >= 0 && codePoint <= Character.MAX_CODE_POINT)
+                    ? new String(Character.toChars(codePoint)) : m.group(0);
+            m.appendReplacement(sb, Matcher.quoteReplacement(replacement));
+        }
+        m.appendTail(sb);
+        return sb.toString()
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&apos;", "'")
+                .replace("&amp;", "&");
+    }
+
+    /** HTTP 响应头里的日期（RFC 1123）转成 ISO-8601；不是这个格式就原样返回，空值返回 null。 */
+    private static String httpDateToIso(String httpDate) {
+        if (httpDate == null || httpDate.trim().isEmpty()) return null;
+        try {
+            return ZonedDateTime.parse(httpDate.trim(), DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toString();
+        } catch (RuntimeException e) {
+            return httpDate.trim();
+        }
+    }
+
+    private static long parseLongOrZero(String s) {
+        if (s == null || s.trim().isEmpty()) return 0L;
+        try {
+            return Long.parseLong(s.trim());
+        } catch (NumberFormatException e) {
+            return 0L;
+        }
+    }
+
+    private static String emptyToNull(String s) {
+        return s == null || s.trim().isEmpty() ? null : s.trim();
     }
 
     private static String xmlTag(String xml, String tag) {

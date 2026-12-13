@@ -3,8 +3,8 @@ package io.arkos.spring;
 import io.arkos.ArkosAdminClient;
 import io.arkos.ArkosClient;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -17,9 +17,13 @@ import org.springframework.context.annotation.Configuration;
 @EnableConfigurationProperties(ArkosProperties.class)
 public class ArkosAutoConfiguration {
 
+    // 只在三个必填项都有实际内容时才装配：application.yml 里写 ${ARKOS_ENDPOINT:} 这类占位符时，
+    // 属性“存在”但值是空串，@ConditionalOnProperty 仍会匹配，所以这里改成判断文本非空。
     @Bean
     @ConditionalOnMissingBean
-    @ConditionalOnProperty(prefix = "arkos", name = "endpoint")
+    @ConditionalOnExpression("T(org.springframework.util.StringUtils).hasText('${arkos.endpoint:}')"
+            + " && T(org.springframework.util.StringUtils).hasText('${arkos.access-key:}')"
+            + " && T(org.springframework.util.StringUtils).hasText('${arkos.secret-key:}')")
     public ArkosClient arkosClient(ArkosProperties props) {
         int partSize = Math.max(5, props.getPartSizeMb()) * 1024 * 1024;
         long threshold = (long) Math.max(5, props.getMultipartThresholdMb()) * 1024L * 1024L;
@@ -35,7 +39,9 @@ public class ArkosAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
-    @ConditionalOnProperty(prefix = "arkos.admin", name = "endpoint")
+    @ConditionalOnExpression("T(org.springframework.util.StringUtils).hasText('${arkos.admin.endpoint:}')"
+            + " && T(org.springframework.util.StringUtils).hasText('${arkos.admin.username:}')"
+            + " && T(org.springframework.util.StringUtils).hasText('${arkos.admin.password:}')")
     public ArkosAdminClient arkosAdminClient(ArkosProperties props) {
         ArkosProperties.Admin adm = props.getAdmin();
         return new ArkosAdminClient(adm.getEndpoint(), adm.getUsername(), adm.getPassword());

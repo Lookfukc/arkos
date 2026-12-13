@@ -10,7 +10,8 @@
   },
   "devDependencies": {
     "@nestjs/common": "^9.0.0",
-    "@types/node": "^18.19.0"
+    "@types/node": "^18.19.0",
+    "typescript": "^5.8.0"
   },
   "dependencies": {
     "@arkos/sdk": "file:../js"

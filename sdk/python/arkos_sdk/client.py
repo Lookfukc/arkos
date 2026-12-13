@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import email.utils
 import hashlib
 import hmac
 import os
@@ -11,7 +12,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Tuple
 
 DEFAULT_REGION = "us-east-1"
 DEFAULT_PART_SIZE = 8 * 1024 * 1024  # 8 MB
@@ -31,6 +32,7 @@ class ObjectInfo:
     size: int = 0
     etag: str = ""
     content_type: str = ""
+    # 最后修改时间，ISO-8601（UTC）。列举来自 S3 XML，head / get 由响应头的 HTTP 日期转换而来。
     last_modified: str = ""
 
 
@@ -140,7 +142,7 @@ class ArkosClient:
             size=len(body),
             etag=(headers.get("ETag") or "").strip('"'),
             content_type=headers.get("Content-Type") or "",
-            last_modified=headers.get("Last-Modified") or "",
+            last_modified=_iso_utc(headers.get("Last-Modified")),
         )
         return body, info
 
@@ -151,7 +153,7 @@ class ArkosClient:
             size=int(headers.get("Content-Length") or "0"),
             etag=(headers.get("ETag") or "").strip('"'),
             content_type=headers.get("Content-Type") or "",
-            last_modified=headers.get("Last-Modified") or "",
+            last_modified=_iso_utc(headers.get("Last-Modified")),
         )
 
     def delete(self, bucket: str, key: str) -> None:
@@ -223,7 +225,14 @@ class ArkosClient:
             etag = (root.findtext(f"{ns}ETag") or "").strip('"')
         except Exception:
             pass
-        return ObjectInfo(key=key, etag=etag)
+        info = ObjectInfo(key=key, etag=etag)
+        # 合并接口的响应里没有大小和类型，补一次 head 拿准；head 失败不影响“已合并成功”这个事实。
+        try:
+            filled = self.head(bucket, key)
+        except ArkosError:
+            return info
+        filled.etag = etag or filled.etag
+        return filled
 
     def abort_multipart(self, bucket: str, key: str, upload_id: str) -> None:
         self._request("DELETE", _object_path(bucket, key), query={"uploadId": upload_id})
@@ -297,7 +306,7 @@ class ArkosClient:
         query: Optional[Dict[str, str]] = None,
         headers: Optional[Dict[str, str]] = None,
         body: bytes = b"",
-    ) -> Tuple[bytes, Dict[str, str]]:
+    ) -> Tuple[bytes, Mapping[str, str]]:
         payload_hash = _sha256_hex(body)
         now = _dt.datetime.now(_dt.timezone.utc)
         amz_date = now.strftime("%Y%m%dT%H%M%SZ")
@@ -321,7 +330,9 @@ class ArkosClient:
         req = urllib.request.Request(url, data=body if method in ("PUT", "POST") else None, headers=req_headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-                return resp.read(), dict(resp.headers.items())
+                # 直接返回 resp.headers：它查头名不区分大小写。服务端回的是 Etag 而不是 ETag，
+                # 转成普通 dict 以后 ETag 永远取不到，分片上传会带着空 ETag 提交而被拒。
+                return resp.read(), resp.headers
         except urllib.error.HTTPError as e:
             msg = e.read().decode("utf-8", errors="replace").strip()
             raise ArkosError(e.code, msg) from None
@@ -329,6 +340,20 @@ class ArkosClient:
 
 def _aws_encode(s: str) -> str:
     return urllib.parse.quote(s, safe="-_.~")
+
+
+def _iso_utc(value: Optional[str]) -> str:
+    """把响应头里的 HTTP 日期（RFC 1123）规范成 ISO-8601 UTC，与列举接口给的时间同一个格式。"""
+    text = (value or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = email.utils.parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return text
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=_dt.timezone.utc)
+    return parsed.astimezone(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _object_path(bucket: str, key: str) -> str:

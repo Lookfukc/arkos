@@ -9,6 +9,8 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+from .client import ArkosError
+
 
 @dataclass
 class CreatedKey:
@@ -83,7 +85,15 @@ class ArkosAdminClient:
                 env = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             msg = e.read().decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"arkos admin: HTTP {e.code}: {msg}") from None
+            raise ArkosError(e.code, msg) from None
         if env.get("code") != 200:
-            raise RuntimeError(f"arkos admin: code={env.get('code')}: {env.get('msg')}")
+            raise ArkosError(_status_of(env.get("code")), str(env.get("msg") or "admin call failed"))
         return env.get("data")
+
+
+def _status_of(code: Any) -> int:
+    """管理口的业务码就是 HTTP 状态码；拿不到整数时按 500 处理。"""
+    try:
+        return int(code)
+    except (TypeError, ValueError):
+        return 500

@@ -8,14 +8,16 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
     }
   },
   "scripts": {
     "build": "tsc"
   },
   "devDependencies": {
-    "@types/node": "^18.19.0"
+    "@types/node": "^18.19.0",
+    "typescript": "^5.8.0"
   },
   "engines": {
     "node": ">=18.0.0"

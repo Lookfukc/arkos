@@ -15,6 +15,8 @@ import java.util.regex.Pattern;
  * arkos 管理口 Java 8+ 客户端：用于通过代码创建存储桶与访问密钥（零第三方依赖，兼容 Java 8–21）。
  */
 public class ArkosAdminClient {
+    private static final Pattern SUCCESS_CODE = Pattern.compile("\"code\"\\s*:\\s*200(?![0-9])");
+
     private final String endpoint;
     private final String username;
     private final String password;
@@ -33,6 +35,9 @@ public class ArkosAdminClient {
     }
 
     public ArkosAdminClient(String adminEndpoint, String username, String password) {
+        if (adminEndpoint == null || adminEndpoint.trim().isEmpty()) {
+            throw new IllegalArgumentException("arkos admin: adminEndpoint is required");
+        }
         String raw = adminEndpoint.contains("://") ? adminEndpoint : "http://" + adminEndpoint;
         while (raw.endsWith("/")) raw = raw.substring(0, raw.length() - 1);
         this.endpoint = raw;
@@ -101,7 +106,9 @@ public class ArkosAdminClient {
         InputStream in = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
         String respText = new String(readAll(in), StandardCharsets.UTF_8);
         conn.disconnect();
-        if (status < 200 || status >= 300 || !respText.contains("\"code\":200")) {
+        // 业务码写在响应体里；不留死 JSON 的排版（冒号两边有没有空格都认）。
+        boolean ok = SUCCESS_CODE.matcher(respText).find();
+        if (status < 200 || status >= 300 || !ok) {
             throw new IOException("arkos admin: HTTP " + status + ": " + respText);
         }
         return respText;
