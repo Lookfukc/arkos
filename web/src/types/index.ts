@@ -38,6 +38,8 @@ export interface Admin {
   grants: Grant[];
   /** 最终生效的权限（直接授权 + 所属用户组的授权）。只有登录、刷新、个人资料的响应里带 */
   effectiveGrants?: Grant[];
+  /** 所属用户组关掉的控制台操作（各组取并集），对应的按钮不显示。和 effectiveGrants 一样只在登录、刷新、个人资料的响应里带 */
+  restrictions?: Restriction[];
   /** 所属用户组的名字。只有用户列表的响应里带 */
   groupNames?: string[];
   createTime: string;
@@ -66,6 +68,8 @@ export interface BucketDistItem {
   name: string;
   objects: number;
   size: number;
+  /** true 表示只统计了当前用户有权查看的那部分（他只有桶里某几条路径的权限） */
+  partial?: boolean;
 }
 
 export interface Overview {
@@ -100,6 +104,8 @@ export interface Bucket {
   createTime: string;
   objects: number;
   size: number;
+  /** true 表示 objects、size 只统计了当前用户有权查看的那部分，不是整个桶的数字 */
+  partial?: boolean;
 }
 
 export interface StoreObject {
@@ -121,6 +127,9 @@ export interface ObjectPage {
 }
 
 export type Perm = "readonly" | "readwrite" | "admin";
+
+/** 用户组能关掉的控制台操作：勾了哪项，组内成员就看不到对应的按钮 */
+export type Restriction = "upload" | "mkdir" | "delete" | "share" | "upload_link" | "copy";
 
 /** 一条授权：某个桶（"*" 表示全部桶）的某个前缀下给什么权限 */
 export interface Grant {
@@ -152,6 +161,8 @@ export interface UserGroup {
   description: string;
   grants: Grant[];
   memberIds: number[];
+  /** 关掉的控制台操作。老版本服务端的数据里没有这个字段，按没有限制处理 */
+  restrictions?: Restriction[];
   createTime: string;
 }
 

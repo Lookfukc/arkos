@@ -549,6 +549,13 @@ func TestCopy(t *testing.T) {
 	if err != nil || usage["dst"].Objects != 1 || usage["dst"].Size != 7 || usage["src"].Objects != 1 {
 		t.Errorf("BucketUsage 不对: %+v %v", usage, err)
 	}
+	// 前缀之间有重叠（b/ 包住了 b/c）时同一个对象只算一次；没有前缀可查时不带条件，直接是 0。
+	if u, err := e.Meta.PrefixUsage(ctx, "dst", []string{"b/", "b/c", "nope/"}); err != nil || u.Objects != 1 || u.Size != 7 {
+		t.Errorf("PrefixUsage 不对: %+v %v", u, err)
+	}
+	if u, err := e.Meta.PrefixUsage(ctx, "dst", []string{""}); err != nil || u.Objects != 0 || u.Size != 0 {
+		t.Errorf("没有可用的前缀时应为 0: %+v %v", u, err)
+	}
 }
 
 func TestDirLockAndCleanup(t *testing.T) {

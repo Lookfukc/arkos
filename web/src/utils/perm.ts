@@ -83,3 +83,60 @@ export function canWriteAnywhere(user: Admin | null | undefined): boolean {
 export function canCreateKey(user: Admin | null | undefined): boolean {
   return isSuperAdmin(user) || effectiveGrants(user).length > 0;
 }
+
+// ===== 用户组的界面限制 =====
+// 授权决定「能不能」，界面限制决定「给不给」：超级管理员在用户组里勾掉哪项操作，组内成员就算有读写授权，
+// 控制台里也看不到对应的按钮。限制只在用户组上配，按所属各组取并集（口径同后端 internal/admin/restrict.go）。
+
+/** 能在用户组里关掉的控制台操作 */
+export type Restriction = "upload" | "mkdir" | "delete" | "share" | "upload_link" | "copy";
+
+/** 全部限制项，固定顺序 */
+export const RESTRICTIONS: Restriction[] = ["upload", "mkdir", "delete", "share", "upload_link", "copy"];
+
+/** 这项操作有没有被用户组关掉。超级管理员不在用户组里，不受限制 */
+export function restricted(user: Admin | null | undefined, op: Restriction): boolean {
+  return !isSuperAdmin(user) && (user?.restrictions ?? []).includes(op);
+}
+
+/** 当前用户被关掉的操作，按固定顺序排好；用来画「用户组限制」提示 */
+export function restrictionsOf(user: Admin | null | undefined): Restriction[] {
+  const rs = user?.restrictions ?? [];
+  return RESTRICTIONS.filter((r) => rs.includes(r));
+}
+
+/** 限制项的名字。文字随当前语言变，所以是函数 */
+export function restrictionLabel(op: Restriction): string {
+  switch (op) {
+    case "upload":
+      return t("上传文件");
+    case "mkdir":
+      return t("新建文件夹");
+    case "delete":
+      return t("删除文件");
+    case "share":
+      return t("分享链接");
+    case "upload_link":
+      return t("上传链接");
+    case "copy":
+      return t("复制和移动");
+  }
+}
+
+/** 限制项在用户组编辑框里的一句话说明：关掉的是哪些按钮 */
+export function restrictionDesc(op: Restriction): string {
+  switch (op) {
+    case "upload":
+      return t("上传文件、上传文件夹、拖拽上传");
+    case "mkdir":
+      return t("在能写的目录里建文件夹");
+    case "delete":
+      return t("删除文件和文件夹");
+    case "share":
+      return t("公开直链、浏览链接、下载链接");
+    case "upload_link":
+      return t("谁拿到都能覆盖这个文件的链接");
+    case "copy":
+      return t("复制到别的位置；移动要同时能删除");
+  }
+}

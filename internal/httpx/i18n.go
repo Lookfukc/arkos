@@ -52,6 +52,14 @@ var enMessages = map[string]string{
 	"用户组编号不合法":            "Invalid group id",
 	"成员里有找不到的用户，请刷新后重试":   "A member no longer exists. Refresh and try again",
 	"超级管理员不能加入用户组：%s":     "Super admins can't join groups: %s",
+	// 用户组的界面限制
+	"不认识的限制项：%s":        "Unknown restriction: %s",
+	"你所在的用户组不允许上传文件":    "A group you belong to doesn't allow uploading files",
+	"你所在的用户组不允许新建文件夹":   "A group you belong to doesn't allow creating folders",
+	"你所在的用户组不允许删除文件":    "A group you belong to doesn't allow deleting files",
+	"你所在的用户组不允许生成分享链接":  "A group you belong to doesn't allow creating share links",
+	"你所在的用户组不允许生成上传链接":  "A group you belong to doesn't allow creating upload links",
+	"你所在的用户组不允许复制或移动文件": "A group you belong to doesn't allow copying or moving files",
 	// 访问密钥
 	"至少给一条授权":                          "Provide at least one grant",
 	"权限只能是 readonly、readwrite 或 admin": "Permission must be readonly, readwrite or admin",

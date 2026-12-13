@@ -176,7 +176,11 @@ const Overview: React.FC = () => {
         textStyle: { color: tooltipText, fontSize: 12 },
         formatter: (p: unknown) => {
           const item = p as { name?: string; value?: number; percent?: number };
-          return `${item.name}: <b>${formatSize(Number(item.value ?? 0))}</b> (${item.percent ?? 0}%)`;
+          // 只看得到某个桶里一部分路径的人，这一块只算了他看得到的那部分，提示里说明一下
+          const partialNote = data?.bucketDist.some((b) => b.name === item.name && b.partial)
+            ? ` · ${t("只统计你有权限查看的部分")}`
+            : "";
+          return `${item.name}: <b>${formatSize(Number(item.value ?? 0))}</b> (${item.percent ?? 0}%)${partialNote}`;
         },
       },
       legend: {
@@ -196,7 +200,7 @@ const Overview: React.FC = () => {
         },
       ],
     };
-  }, [data, axisColor, tooltipBg, tooltipBorder, tooltipText]);
+  }, [data, axisColor, tooltipBg, tooltipBorder, tooltipText, t]);
 
   const hasDistData = (data?.bucketDist ?? []).some((b) => b.size > 0);
 

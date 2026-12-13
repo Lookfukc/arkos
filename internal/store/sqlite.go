@@ -158,6 +158,8 @@ CREATE TABLE traffic_stats (
   egress_bytes  INTEGER NOT NULL DEFAULT 0,
   requests      INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
+`, `
+ALTER TABLE user_groups ADD COLUMN restrictions TEXT NOT NULL DEFAULT '[]';
 `}
 
 func (m *sqliteMeta) migrate() error {
@@ -270,6 +272,24 @@ func decodeGrants(s string) []Grant {
 	var g []Grant
 	_ = json.Unmarshal([]byte(s), &g)
 	return g
+}
+
+// encodeList 把字符串列表存成 JSON 数组；解码回来是 asRows 保证的非 nil 列表。
+func encodeList(items []string) string {
+	if len(items) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(items)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+func decodeList(s string) []string {
+	var out []string
+	_ = json.Unmarshal([]byte(s), &out)
+	return asRows(out)
 }
 
 func asRows[T any](rows []T) []T {

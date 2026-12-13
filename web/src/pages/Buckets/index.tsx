@@ -1,4 +1,4 @@
-import { Button, Card, Form, Input, InputNumber, Modal, Popconfirm, Radio, Select, Space, Switch, Table, Tag, message, type TableProps } from "antd";
+import { Button, Card, Form, Input, InputNumber, Modal, Popconfirm, Radio, Select, Space, Switch, Table, Tag, Tooltip, message, type TableProps } from "antd";
 import { FolderOpenOutlined, PlusOutlined, ReloadOutlined } from "@ant-design/icons";
 import { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
@@ -43,6 +43,21 @@ interface QuotaForm {
 }
 
 const toBytes = (f: QuotaForm): number => (f.kind === "none" || !f.value ? 0 : Math.round(f.value * UNIT[f.unit]));
+
+/**
+ * 用量数字。row.partial 为 true 表示只统计了当前用户有权查看的部分（他只有桶里某几条路径的权限），
+ * 加一条虚线和提示，免得被当成整个桶的数字
+ */
+function usageCell(row: Bucket, text: string) {
+  if (!row.partial) return <span className="mono">{text}</span>;
+  return (
+    <Tooltip title={tr("只统计你有权限查看的部分")}>
+      <span className="mono usage-partial" tabIndex={0}>
+        {text}
+      </span>
+    </Tooltip>
+  );
+}
 
 const Buckets: React.FC = () => {
   const navigate = useNavigate();
@@ -222,6 +237,8 @@ const Buckets: React.FC = () => {
       width: 150,
       render: (quota: number, row) => {
         if (!quota) return <span style={{ color: "var(--tl-text-faint)" }}>{t("不限")}</span>;
+        // 只看得到桶里一部分路径的人，手里的用量不是整个桶的，算不出「已用百分之几」，只给配额
+        if (row.partial) return <span className="mono">{formatSize(quota)}</span>;
         const used = Math.min(100, Math.round((row.size / quota) * 100));
         return (
           <span>
@@ -236,14 +253,14 @@ const Buckets: React.FC = () => {
       dataIndex: "objects",
       width: 90,
       align: "right",
-      render: (n: number) => n.toLocaleString(),
+      render: (n: number, row) => usageCell(row, n.toLocaleString()),
     },
     {
       title: t("大小"),
       dataIndex: "size",
       width: 100,
       align: "right",
-      render: (n: number) => formatSize(n),
+      render: (n: number, row) => usageCell(row, formatSize(n)),
     },
     {
       title: t("common.createdAt"),

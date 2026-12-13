@@ -296,6 +296,14 @@
   color: var(--tl-text-2);
 }
 
+// 工具栏上的「用户组限制：…」标签：关掉的操作多时一行放不下，允许换行
+.browser-restrict-tag {
+  max-width: 100%;
+  height: auto;
+  margin-inline-end: 0;
+  white-space: normal;
+}
+
 // 存储桶列表里普通用户的「我的权限」：标签下面一行小字，列出这个桶里能写的位置
 .mine-places {
   margin-top: 4px;
@@ -305,6 +313,43 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+// 用量数字下面一条虚线：表示只统计了这个用户有权查看的部分，不是整个桶的数字
+.usage-partial {
+  padding-bottom: 1px;
+  border-bottom: 1px dashed var(--tl-text-faint);
+  cursor: help;
+}
+
+// 用户组列表：名称下面那行小字说明，太长就省略，鼠标放上去看全文
+.group-desc {
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--tl-text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+// 用户组编辑框里的「界面限制」：两项一排，每项名字下面一行小字说明关的是哪些按钮
+.restriction-group {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  column-gap: 24px;
+  row-gap: 6px;
+}
+
+.restriction-option {
+  display: flex;
+  flex-direction: column;
+}
+
+.restriction-desc {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--tl-text-faint);
 }
 
 .browser-more {

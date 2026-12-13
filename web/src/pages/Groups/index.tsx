@@ -1,4 +1,4 @@
-import { Button, Card, Form, Input, Modal, Popconfirm, Select, Space, Table, Tag, Tooltip, message, type TableProps } from "antd";
+import { Button, Card, Checkbox, Form, Input, Modal, Popconfirm, Select, Space, Table, Tag, Tooltip, message, type TableProps } from "antd";
 import { PlusOutlined, ReloadOutlined, TeamOutlined } from "@ant-design/icons";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import userService from "@/api/service/userService";
@@ -6,8 +6,9 @@ import bucketService from "@/api/service/bucketService";
 import groupService, { type GroupPayload } from "@/api/service/groupService";
 import GrantEditor from "@/components/GrantEditor";
 import GrantTags from "@/components/GrantTags";
-import type { Admin, Grant, UserGroup } from "@/types";
+import type { Admin, Grant, Restriction, UserGroup } from "@/types";
 import { formatTime } from "@/utils/time";
+import { RESTRICTIONS, restrictionDesc, restrictionLabel } from "@/utils/perm";
 import { useI18n } from "@/contexts/I18nContext";
 import "../console.scss";
 
@@ -16,6 +17,7 @@ interface GroupForm {
   description: string;
   grants: Grant[];
   memberIds: number[];
+  restrictions: Restriction[];
 }
 
 const Groups: React.FC = () => {
@@ -60,7 +62,7 @@ const Groups: React.FC = () => {
 
   const openCreate = () => {
     setEditing(null);
-    form.setFieldsValue({ name: "", description: "", grants: [], memberIds: [] });
+    form.setFieldsValue({ name: "", description: "", grants: [], memberIds: [], restrictions: [] });
     setOpen(true);
   };
 
@@ -71,6 +73,7 @@ const Groups: React.FC = () => {
       description: row.description ?? "",
       grants: row.grants ?? [],
       memberIds: row.memberIds ?? [],
+      restrictions: row.restrictions ?? [],
     });
     setOpen(true);
   };
@@ -81,6 +84,8 @@ const Groups: React.FC = () => {
       description: values.description?.trim() ?? "",
       grants: values.grants ?? [],
       memberIds: values.memberIds ?? [],
+      // 服务端不收这个字段时按「不改」处理，所以每次都把它带上
+      restrictions: values.restrictions ?? [],
     };
     setSaving(true);
     try {
@@ -109,21 +114,28 @@ const Groups: React.FC = () => {
 
   const columns: TableProps<UserGroup>["columns"] = [
     {
+      // 名称下面一行小字是说明：单独占一列的话，1280 宽的窗口里放不下「界面限制」列
       title: t("common.name"),
       dataIndex: "name",
-      width: 200,
-      render: (name: string) => (
-        <Space size={6}>
-          <TeamOutlined />
-          <span>{name}</span>
-        </Space>
+      width: 250,
+      render: (name: string, row) => (
+        <div>
+          <Space size={6}>
+            <TeamOutlined />
+            <span>{name}</span>
+          </Space>
+          {row.description ? (
+            <div className="group-desc" title={row.description}>
+              {row.description}
+            </div>
+          ) : null}
+        </div>
       ),
     },
-    { title: t("说明"), dataIndex: "description", width: 220, ellipsis: true, render: (v: string) => v || "—" },
     {
       title: t("成员"),
       dataIndex: "memberIds",
-      width: 260,
+      width: 150,
       render: (ids: number[]) => {
         const names = (ids ?? []).map(nameOf);
         if (!names.length) return "—";
@@ -144,14 +156,33 @@ const Groups: React.FC = () => {
     {
       title: t("授权"),
       dataIndex: "grants",
-      width: 320,
+      width: 260,
       render: (grants: Grant[]) => <GrantTags grants={grants} />,
+    },
+    {
+      // 放在创建时间前面：这四列加起来正好填满 1280 宽窗口里「操作」左边的位置，创建时间要向右滚动才看得到
+      title: t("界面限制"),
+      dataIndex: "restrictions",
+      width: 192,
+      // 关掉的操作列成标签；一项都没关显示「无」
+      render: (rs: Restriction[]) =>
+        rs?.length ? (
+          <Space size={[4, 4]} wrap>
+            {RESTRICTIONS.filter((r) => rs.includes(r)).map((r) => (
+              <Tag key={r} color="orange" style={{ marginInlineEnd: 0 }}>
+                {restrictionLabel(r)}
+              </Tag>
+            ))}
+          </Space>
+        ) : (
+          <span style={{ color: "var(--tl-text-faint)" }}>{t("无")}</span>
+        ),
     },
     { title: t("common.createdAt"), dataIndex: "createTime", width: 170, render: (v: string) => formatTime(v) },
     {
       title: t("common.actions"),
       key: "actions",
-      width: 140,
+      width: 110,
       fixed: "right",
       render: (_: unknown, row) => (
         <Space size={0}>
@@ -201,7 +232,7 @@ const Groups: React.FC = () => {
             pageSizeOptions: [10, 20, 50, 100],
             showTotal: (total) => t("共 {total} 条", { total: total }),
           }}
-          scroll={{ x: 1100 }}
+          scroll={{ x: 1132 }}
           locale={{ emptyText: t("还没有用户组，适合放「所有人都只能读某个桶」「运维组能写某个目录」这类共用权限") }}
         />
       </Card>
@@ -248,6 +279,22 @@ const Groups: React.FC = () => {
           </Form.Item>
           <Form.Item label={t("授权")} style={{ marginBottom: 8 }}>
             <GrantEditor buckets={buckets} allowAdmin={false} />
+          </Form.Item>
+          <Form.Item
+            label={t("界面限制")}
+            name="restrictions"
+            extra={t("勾选后，组内成员在控制台里看不到对应的按钮，直接调接口也会被拒绝；不影响他们用密钥走 S3 接口")}
+          >
+            <Checkbox.Group className="restriction-group">
+              {RESTRICTIONS.map((code) => (
+                <Checkbox key={code} value={code}>
+                  <span className="restriction-option">
+                    <span>{restrictionLabel(code)}</span>
+                    <span className="restriction-desc">{restrictionDesc(code)}</span>
+                  </span>
+                </Checkbox>
+              ))}
+            </Checkbox.Group>
           </Form.Item>
         </Form>
       </Modal>

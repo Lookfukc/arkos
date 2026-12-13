@@ -373,8 +373,8 @@ func (m *sqliteMeta) InsertGroup(ctx context.Context, g *UserGroup) error {
 		return err
 	}
 	return m.write(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `INSERT INTO user_groups (name, description, grants, created_at) VALUES (?, ?, ?, ?)`,
-			g.Name, g.Description, enc, fmtTime(g.CreatedAt))
+		res, err := tx.ExecContext(ctx, `INSERT INTO user_groups (name, description, grants, restrictions, created_at) VALUES (?, ?, ?, ?, ?)`,
+			g.Name, g.Description, enc, encodeList(g.Restrictions), fmtTime(g.CreatedAt))
 		if isUniqueViolation(err) {
 			return ErrNameTaken
 		}
@@ -393,9 +393,9 @@ func (m *sqliteMeta) InsertGroup(ctx context.Context, g *UserGroup) error {
 
 func (m *sqliteMeta) GetGroup(ctx context.Context, id int64) (UserGroup, error) {
 	var g UserGroup
-	var grants, at string
-	err := m.db.QueryRowContext(ctx, `SELECT id, name, description, grants, created_at FROM user_groups WHERE id = ?`, id).
-		Scan(&g.ID, &g.Name, &g.Description, &grants, &at)
+	var grants, restrictions, at string
+	err := m.db.QueryRowContext(ctx, `SELECT id, name, description, grants, restrictions, created_at FROM user_groups WHERE id = ?`, id).
+		Scan(&g.ID, &g.Name, &g.Description, &grants, &restrictions, &at)
 	if errors.Is(err, sql.ErrNoRows) {
 		return g, ErrNotFound
 	}
@@ -403,13 +403,14 @@ func (m *sqliteMeta) GetGroup(ctx context.Context, id int64) (UserGroup, error) 
 		return g, err
 	}
 	g.Grants = decodeGrants(grants)
+	g.Restrictions = decodeList(restrictions)
 	g.CreatedAt = parseTime(at)
 	g.MemberIDs, err = m.loadGroupMembers(ctx, g.ID)
 	return g, err
 }
 
 func (m *sqliteMeta) ListGroups(ctx context.Context) ([]UserGroup, error) {
-	rows, err := m.db.QueryContext(ctx, `SELECT id, name, description, grants, created_at FROM user_groups ORDER BY id`)
+	rows, err := m.db.QueryContext(ctx, `SELECT id, name, description, grants, restrictions, created_at FROM user_groups ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -417,11 +418,12 @@ func (m *sqliteMeta) ListGroups(ctx context.Context) ([]UserGroup, error) {
 	var out []UserGroup
 	for rows.Next() {
 		var g UserGroup
-		var grants, at string
-		if err := rows.Scan(&g.ID, &g.Name, &g.Description, &grants, &at); err != nil {
+		var grants, restrictions, at string
+		if err := rows.Scan(&g.ID, &g.Name, &g.Description, &grants, &restrictions, &at); err != nil {
 			return nil, err
 		}
 		g.Grants = decodeGrants(grants)
+		g.Restrictions = decodeList(restrictions)
 		g.CreatedAt = parseTime(at)
 		out = append(out, g)
 	}
@@ -436,16 +438,22 @@ func (m *sqliteMeta) ListGroups(ctx context.Context) ([]UserGroup, error) {
 	return asRows(out), nil
 }
 
-// UpdateGroup 改用户组的名称、说明和授权；g.MemberIDs 不为 nil 时连成员一起整体替换。
-// 两样写在同一个事务里，不会出现授权改了、成员没改的半截状态。
+// UpdateGroup 改用户组的名称、说明、授权和界面限制；g.MemberIDs 不为 nil 时连成员一起整体替换。
+// g.Restrictions 为 nil 表示界面限制不改（传空列表才是清空）。
+// 全部写在同一个事务里，不会出现授权改了、成员没改的半截状态。
 func (m *sqliteMeta) UpdateGroup(ctx context.Context, g *UserGroup) error {
 	enc, err := encodeGrants(g.Grants)
 	if err != nil {
 		return err
 	}
+	// 限制传 nil 时用 COALESCE 留着库里原来的值。
+	var restrictions any
+	if g.Restrictions != nil {
+		restrictions = encodeList(g.Restrictions)
+	}
 	return m.write(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `UPDATE user_groups SET name = ?, description = ?, grants = ? WHERE id = ?`,
-			g.Name, g.Description, enc, g.ID)
+		res, err := tx.ExecContext(ctx, `UPDATE user_groups SET name = ?, description = ?, grants = ?, restrictions = COALESCE(?, restrictions) WHERE id = ?`,
+			g.Name, g.Description, enc, restrictions, g.ID)
 		if isUniqueViolation(err) {
 			return ErrNameTaken
 		}
@@ -487,7 +495,7 @@ func (m *sqliteMeta) DeleteGroup(ctx context.Context, id int64) error {
 }
 
 func (m *sqliteMeta) ListUserGroups(ctx context.Context, userID int64) ([]UserGroup, error) {
-	rows, err := m.db.QueryContext(ctx, `SELECT g.id, g.name, g.description, g.grants, g.created_at
+	rows, err := m.db.QueryContext(ctx, `SELECT g.id, g.name, g.description, g.grants, g.restrictions, g.created_at
 		FROM user_groups g JOIN user_group_members m ON g.id = m.group_id
 		WHERE m.user_id = ? ORDER BY g.id`, userID)
 	if err != nil {
@@ -497,11 +505,12 @@ func (m *sqliteMeta) ListUserGroups(ctx context.Context, userID int64) ([]UserGr
 	var out []UserGroup
 	for rows.Next() {
 		var g UserGroup
-		var grants, at string
-		if err := rows.Scan(&g.ID, &g.Name, &g.Description, &grants, &at); err != nil {
+		var grants, restrictions, at string
+		if err := rows.Scan(&g.ID, &g.Name, &g.Description, &grants, &restrictions, &at); err != nil {
 			return nil, err
 		}
 		g.Grants = decodeGrants(grants)
+		g.Restrictions = decodeList(restrictions)
 		g.CreatedAt = parseTime(at)
 		out = append(out, g)
 	}

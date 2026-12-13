@@ -65,12 +65,15 @@ type Admin struct {
 	Grants       []Grant `json:"grants"` // 普通用户的直接授权；超级管理员忽略此字段
 	// EffectiveGrants 只在登录、刷新、个人资料的响应里带出：直接授权加上所属用户组的授权。
 	// 前端靠它决定给密钥选哪些桶、文件页要不要显示写操作；不落库。
-	EffectiveGrants []Grant    `json:"effectiveGrants,omitempty"`
-	Status          int        `json:"status"` // 1 启用，0 停用
-	MustChangePwd   bool       `json:"mustChangePwd"`
-	TokenVersion    int        `json:"-"`
-	CreatedAt       time.Time  `json:"createTime"`
-	LastLoginAt     *time.Time `json:"lastLoginTime"`
+	EffectiveGrants []Grant `json:"effectiveGrants,omitempty"`
+	// Restrictions 是最终生效的控制台限制（所属各用户组关掉的操作取并集），和 EffectiveGrants 一样
+	// 只在登录、刷新、个人资料的响应里带出，不落库。
+	Restrictions  []string   `json:"restrictions,omitempty"`
+	Status        int        `json:"status"` // 1 启用，0 停用
+	MustChangePwd bool       `json:"mustChangePwd"`
+	TokenVersion  int        `json:"-"`
+	CreatedAt     time.Time  `json:"createTime"`
+	LastLoginAt   *time.Time `json:"lastLoginTime"`
 }
 
 // IsSuperAdmin 判断该账号是否为超级管理员（兼容历史空值按超级管理员处理）。
@@ -80,12 +83,16 @@ func (a Admin) IsSuperAdmin() bool {
 
 // UserGroup 是用户组：组内成员继承该组的所有授权规则。
 type UserGroup struct {
-	ID          int64     `json:"id"`
-	Name        string    `json:"name"`
-	Description string    `json:"description"`
-	Grants      []Grant   `json:"grants"`
-	MemberIDs   []int64   `json:"memberIds"`
-	CreatedAt   time.Time `json:"createTime"`
+	ID          int64   `json:"id"`
+	Name        string  `json:"name"`
+	Description string  `json:"description"`
+	Grants      []Grant `json:"grants"`
+	MemberIDs   []int64 `json:"memberIds"`
+	// Restrictions 是这个组关掉的控制台操作（upload、mkdir、delete、share、upload_link、copy）：
+	// 组内成员在控制台里看不到对应的按钮，管理接口也一并拒绝。
+	// 它只管控制台，不影响成员名下的密钥走 S3 接口。
+	Restrictions []string  `json:"restrictions"`
+	CreatedAt    time.Time `json:"createTime"`
 }
 
 // Session 是管理口的一次登录。refresh token 的哈希存在这里，登出即删。
@@ -171,6 +178,8 @@ type Meta interface {
 	// ScanObjects 按对象名升序扫出 (lo, hi) 或 [lo, hi) 内的对象，最多 limit 条，逐条回调。
 	ScanObjects(ctx context.Context, bucket, lo string, loIncl bool, hi string, limit int, fn func(Object) error) error
 	BucketUsage(ctx context.Context) (map[string]Usage, error)
+	// PrefixUsage 统计一个桶里落在任意一条前缀下的对象数和总大小；前缀之间有重叠时同一个对象只算一次。
+	PrefixUsage(ctx context.Context, bucket string, prefixes []string) (Usage, error)
 
 	// 分片上传
 	InsertUpload(ctx context.Context, u Upload) error
@@ -215,7 +224,8 @@ type Meta interface {
 	InsertGroup(ctx context.Context, g *UserGroup) error
 	GetGroup(ctx context.Context, id int64) (UserGroup, error)
 	ListGroups(ctx context.Context) ([]UserGroup, error)
-	// UpdateGroup 改名称、说明和授权；g.MemberIDs 不为 nil 时连成员一起整体替换。
+	// UpdateGroup 改名称、说明和授权；g.MemberIDs 不为 nil 时连成员一起整体替换；
+	// g.Restrictions 不为 nil 时连界面限制一起整体替换，为 nil 表示不改。
 	UpdateGroup(ctx context.Context, g *UserGroup) error
 	DeleteGroup(ctx context.Context, id int64) error
 	ListUserGroups(ctx context.Context, userID int64) ([]UserGroup, error)

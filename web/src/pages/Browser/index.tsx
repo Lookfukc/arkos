@@ -22,6 +22,7 @@ import {
     LinkOutlined,
     ReloadOutlined,
     SearchOutlined,
+    StopOutlined,
     VideoCameraOutlined,
 } from "@ant-design/icons";
 import {
@@ -38,6 +39,7 @@ import {
     Table,
     type TableProps,
     Tag,
+    Tooltip,
     Typography,
 } from "antd";
 import bucketService from "@/api/service/bucketService";
@@ -50,7 +52,7 @@ import {enqueue, UPLOADED_EVENT} from "@/utils/uploader";
 import {collectDropped, type DroppedFile} from "@/utils/drop";
 import {copyText, isPreviewable} from "@/utils";
 import {formatSize} from "@/utils/formatSize";
-import {canWriteAnywhere, canWriteAt, canWriteBucket, writablePrefixes} from "@/utils/perm";
+import {canWriteAnywhere, canWriteAt, canWriteBucket, restricted, restrictionLabel, restrictionsOf, writablePrefixes} from "@/utils/perm";
 import {formatTime} from "@/utils/time";
 import "../console.scss";
 import { useI18n } from "@/contexts/I18nContext";
@@ -140,6 +142,17 @@ const Browser: React.FC = () => {
     const writableList = useMemo(() => (writable ? [] : writablePrefixes(me, bucket)), [me, bucket, writable]);
     // 「复制」要把文件写进另一个位置，一处能写的都没有就不给这个按钮
     const copyable = canWriteAnywhere(me);
+    // 用户组关掉的操作：有读写授权也不给按钮（口径同后端，接口那头也会拒绝）
+    const canUpload = writable && !restricted(me, "upload");
+    const canMkdir = writable && !restricted(me, "mkdir");
+    const canDelete = writable && !restricted(me, "delete");
+    const canShare = !restricted(me, "share");
+    const canUploadLink = !restricted(me, "upload_link");
+    const canCopy = copyable && !restricted(me, "copy");
+    // 移动 = 复制过去 + 删掉原文件，删不了就不能移动
+    const canMove = !restricted(me, "delete");
+    // 被关掉的操作的名字，工具栏上提示用。就六项，名字又随语言变，不用缓存
+    const restrictedNames = restrictionsOf(me).map((r) => restrictionLabel(r));
 
     const [info, setInfo] = useState<Bucket | null>(null);
     const [s3Endpoint, setS3Endpoint] = useState("");
@@ -423,7 +436,16 @@ const Browser: React.FC = () => {
             messageApi.error(res?.msg || t("复制失败"));
             return;
         }
-        if (values.move) await objectService.remove(bucket, copySource.key);
+        if (values.move) {
+            // 复制已经成了，删除这一步失败要单独说清楚，不能报一句「已移动」把人糊弄过去
+            const rm = await objectService.remove(bucket, copySource.key);
+            if (rm?.code !== 200) {
+                messageApi.error(t("已复制到新位置，但原文件没有删掉：{p1}", { p1: rm?.msg || t("删除失败") }));
+                setCopyOpen(false);
+                reload();
+                return;
+            }
+        }
         messageApi.success(values.move ? t("已移动") : t("已复制"));
         setCopyOpen(false);
         reload();
@@ -504,8 +526,9 @@ const Browser: React.FC = () => {
             render: (_: unknown, row) => {
                 // 每一行按自己的路径判：授权只覆盖某一段时，列表里会有「看得见但删不得」的行
                 const rowWritable = canWriteAt(me, bucket, row.key);
+                const rowDeletable = rowWritable && canDelete;
                 return row.dir ? (
-                    rowWritable ? (
+                    rowDeletable ? (
                         <Button type="link" size="small" danger icon={<DeleteOutlined/>}
                                 onClick={() => confirmRemove([row.key], t("文件夹"))}>
                             {t("common.delete")}</Button>
@@ -518,30 +541,36 @@ const Browser: React.FC = () => {
                         )}
                         <Button type="link" size="small" onClick={() => void openObject(row, false)}>
                             {t("下载")}</Button>
-                        <Dropdown
-                            trigger={["click"]}
-                            menu={{
-                                items: [
-                                    ...(info?.publicRead ? [{
-                                        key: "PUBLIC",
-                                        label: t("公开直链（永久有效，可直接当外链）")
-                                    }] : []),
-                                    {key: "VIEW", label: t("浏览链接（浏览器直接打开看图/PDF）")},
-                                    {key: "DOWNLOAD", label: t("下载链接（强制下载文件）")},
-                                    // 上传链接等于把这个文件的写入权限送出去，自己写不了的文件不能发
-                                    ...(rowWritable ? [{key: "PUT", label: t("上传链接（谁拿到都能覆盖这个文件）")}] : []),
-                                ],
-                                onClick: ({key}) => void share(row, key as "PUBLIC" | "VIEW" | "DOWNLOAD" | "PUT"),
-                            }}
-                        >
-                            <Button type="link" size="small" icon={<LinkOutlined/>}>
-                                {t("链接")}</Button>
-                        </Dropdown>
-                        {copyable && (
+                        {/* 链接菜单里的几样各看各的用户组限制：公开直链、浏览、下载算分享链接，上传链接单算；
+                            一样都不剩就不放这个菜单 */}
+                        {(canShare || (rowWritable && canUploadLink)) && (
+                            <Dropdown
+                                trigger={["click"]}
+                                menu={{
+                                    items: [
+                                        ...(canShare && info?.publicRead ? [{
+                                            key: "PUBLIC",
+                                            label: t("公开直链（永久有效，可直接当外链）")
+                                        }] : []),
+                                        ...(canShare ? [
+                                            {key: "VIEW", label: t("浏览链接（浏览器直接打开看图/PDF）")},
+                                            {key: "DOWNLOAD", label: t("下载链接（强制下载文件）")},
+                                        ] : []),
+                                        // 上传链接等于把这个文件的写入权限送出去，自己写不了的文件不能发
+                                        ...(rowWritable && canUploadLink ? [{key: "PUT", label: t("上传链接（谁拿到都能覆盖这个文件）")}] : []),
+                                    ],
+                                    onClick: ({key}) => void share(row, key as "PUBLIC" | "VIEW" | "DOWNLOAD" | "PUT"),
+                                }}
+                            >
+                                <Button type="link" size="small" icon={<LinkOutlined/>}>
+                                    {t("链接")}</Button>
+                            </Dropdown>
+                        )}
+                        {canCopy && (
                             <Button type="link" size="small" icon={<CopyOutlined/>} onClick={() => void openCopy(row)}>
                                 {t("复制")}</Button>
                         )}
-                        {rowWritable && (
+                        {rowDeletable && (
                             <Button type="link" size="small" danger icon={<DeleteOutlined/>}
                                     onClick={() => confirmRemove([row.key], t("文件"))}>
                                 {t("common.delete")}</Button>
@@ -557,18 +586,28 @@ const Browser: React.FC = () => {
     // 当前列出的条数；条数太多被截断时带个加号
     const countText = `${list.length}${truncated ? "+" : ""}`;
 
+    // 用户组关掉了什么，工具栏上说一声，免得有人纳闷按钮去哪了
+    const restrictedNote =
+        restrictedNames.length > 0 ? (
+            <Tooltip title={t("你所在的用户组关掉了这些操作，需要的话找管理员")}>
+                <Tag icon={<StopOutlined/>} color="warning" className="browser-restrict-tag">
+                    {t("用户组限制：{p1}", { p1: restrictedNames.join("、") })}
+                </Tag>
+            </Tooltip>
+        ) : null;
+
     return (
         <div
-            onDragOver={writable ? (e) => {
+            onDragOver={canUpload ? (e) => {
                 e.preventDefault();
                 setDropOver(true);
             } : undefined}
-            onDragLeave={writable ? (e) => {
+            onDragLeave={canUpload ? (e) => {
                 // 拖到子元素上也会触发 dragleave，只有真的拖出整个页面才收起提示
                 if (e.currentTarget.contains(e.relatedTarget as Node)) return;
                 setDropOver(false);
             } : undefined}
-            onDrop={writable ? (e) => void onDrop(e) : undefined}
+            onDrop={canUpload ? (e) => void onDrop(e) : undefined}
         >
             {contextHolder}
             <div className="page-head">
@@ -584,12 +623,15 @@ const Browser: React.FC = () => {
                     )}
                 </div>
                 <Space wrap>
-                    <Select
-                        value={expiry}
-                        options={expiryOptions()}
-                        onChange={changeExpiry}
-                        title={t("预签名下载链接有效期")}
-                    />
+                    {/* 有效期只跟链接有关：分享链接和上传链接都被用户组关掉时，这个选择框也就没有用处了 */}
+                    {(canShare || canUploadLink) && (
+                        <Select
+                            value={expiry}
+                            options={expiryOptions()}
+                            onChange={changeExpiry}
+                            title={t("预签名下载链接有效期")}
+                        />
+                    )}
                     <Button icon={<ReloadOutlined/>} onClick={reload} loading={loading}>
                         {t("common.refresh")}</Button>
                 </Space>
@@ -598,15 +640,24 @@ const Browser: React.FC = () => {
             {writable ? (
                 <>
                     <div className="toolbar">
-                        <Button type="primary" icon={<CloudUploadOutlined/>} onClick={() => fileRef.current?.click()}>
-                            {t("上传文件")}</Button>
-                        <Button icon={<CloudUploadOutlined/>} onClick={() => dirRef.current?.click()}>
-                            {t("上传文件夹")}</Button>
-                        <Button icon={<FolderAddOutlined/>} onClick={() => setFolderOpen(true)}>
-                            {t("新建文件夹")}</Button>
-                        <Button danger disabled={!selected.length} icon={<DeleteOutlined/>}
-                                onClick={() => confirmRemove(selected, t("选中的项"))}>
-                            {t("删除选中{p1}", { p1: selected.length ? `(${selected.length})` : "" })}</Button>
+                        {canUpload && (
+                            <>
+                                <Button type="primary" icon={<CloudUploadOutlined/>} onClick={() => fileRef.current?.click()}>
+                                    {t("上传文件")}</Button>
+                                <Button icon={<CloudUploadOutlined/>} onClick={() => dirRef.current?.click()}>
+                                    {t("上传文件夹")}</Button>
+                            </>
+                        )}
+                        {canMkdir && (
+                            <Button icon={<FolderAddOutlined/>} onClick={() => setFolderOpen(true)}>
+                                {t("新建文件夹")}</Button>
+                        )}
+                        {canDelete && (
+                            <Button danger disabled={!selected.length} icon={<DeleteOutlined/>}
+                                    onClick={() => confirmRemove(selected, t("选中的项"))}>
+                                {t("删除选中{p1}", { p1: selected.length ? `(${selected.length})` : "" })}</Button>
+                        )}
+                        {restrictedNote}
                         <div className="toolbar-spacer"/>
                         <Input
                             allowClear
@@ -616,38 +667,52 @@ const Browser: React.FC = () => {
                             onChange={(e) => setSearchInput(e.target.value)}
                             style={{width: 260}}
                         />
-                        <input ref={fileRef} type="file" multiple hidden onChange={(e) => onPicked(e.target.files, false)}/>
-                        <input
-                            ref={(el) => {
-                                dirRef.current = el;
-                                // React 的类型里没有 webkitdirectory 这个属性，只能直接设在元素上（选整个文件夹用）
-                                if (el) el.setAttribute("webkitdirectory", "");
-                            }}
-                            type="file"
-                            multiple
-                            hidden
-                            onChange={(e) => onPicked(e.target.files, true)}
-                        />
+                        {canUpload && (
+                            <>
+                                <input ref={fileRef} type="file" multiple hidden onChange={(e) => onPicked(e.target.files, false)}/>
+                                <input
+                                    ref={(el) => {
+                                        dirRef.current = el;
+                                        // React 的类型里没有 webkitdirectory 这个属性，只能直接设在元素上（选整个文件夹用）
+                                        if (el) el.setAttribute("webkitdirectory", "");
+                                    }}
+                                    type="file"
+                                    multiple
+                                    hidden
+                                    onChange={(e) => onPicked(e.target.files, true)}
+                                />
+                            </>
+                        )}
                     </div>
 
-                    <div
-                        className={`dropzone${dropOver ? " over" : ""}`}
-                        onClick={() => fileRef.current?.click()}
-                        role="button"
-                        tabIndex={0}
-                    >
-                        {t("把文件或文件夹拖到这里上传，或点这里选择文件，同名文件会被覆盖")}</div>
+                    {canUpload && (
+                        <div
+                            className={`dropzone${dropOver ? " over" : ""}`}
+                            onClick={() => fileRef.current?.click()}
+                            role="button"
+                            tabIndex={0}
+                        >
+                            {t("把文件或文件夹拖到这里上传，或点这里选择文件，同名文件会被覆盖")}</div>
+                    )}
                 </>
             ) : (
                 <div className="toolbar">
                     <Tag icon={<EyeOutlined/>}>{t("只读")}</Tag>
                     <span className="browser-readonly-tip">
+                        {/* 分享被用户组关掉时不提「分享」，免得说了能做却找不到按钮 */}
                         {writableList.length
-                            ? t("当前目录只能读，可以下载和分享；能上传、新建、删除的位置：{p1}", { p1: writableList.join("、") })
-                            : copyable
-                                ? t("你在这个桶里只有读取权限，可以下载、分享，或把文件复制到别的桶，不能在这里上传或删除")
-                                : t("你在这个桶里只有读取权限，可以下载和分享，不能上传、复制或删除")}
+                            ? t(canShare
+                                ? "当前目录只能读，可以下载和分享；能上传、新建、删除的位置：{p1}"
+                                : "当前目录只能读，可以下载；能上传、新建、删除的位置：{p1}", { p1: writableList.join("、") })
+                            : (copyable && canCopy)
+                                ? t(canShare
+                                    ? "你在这个桶里只有读取权限，可以下载、分享，或把文件复制到别的桶，不能在这里上传或删除"
+                                    : "你在这个桶里只有读取权限，可以下载，或把文件复制到别的桶，不能在这里上传或删除")
+                                : t(canShare
+                                    ? "你在这个桶里只有读取权限，可以下载和分享，不能上传、复制或删除"
+                                    : "你在这个桶里只有读取权限，可以下载，不能上传、复制或删除")}
                     </span>
+                    {restrictedNote}
                     <div className="toolbar-spacer"/>
                     <Input
                         allowClear
@@ -688,7 +753,8 @@ const Browser: React.FC = () => {
                 <div className="toolbar-spacer"/>
                 <span className="browser-count">
                     {search ? t("搜到 {n} 个文件", { n: countText }) : t("共 {total} 项", { total: countText })}
-                    {info && info.objects > 0 && t(" · 桶内 {n} 个文件，{size}", { n: info.objects, size: formatSize(info.size) })}
+                    {/* 整个桶都能看的人才告诉他桶里一共有多少；只看得到某几条路径的人只显示当前列出的条数 */}
+                    {info && !info.partial && info.objects > 0 && t(" · 桶内 {n} 个文件，{size}", { n: info.objects, size: formatSize(info.size) })}
                 </span>
             </div>
 
@@ -705,22 +771,22 @@ const Browser: React.FC = () => {
                     showTotal: (total) => t("共 {total} 项", { total: total }),
                 }}
                 scroll={{x: 1000}}
-                // 勾选只用于批量删除，只读的人没必要勾
-                rowSelection={writable ? {
+                // 勾选只用于批量删除：只读的人、或者删除被用户组关掉的人，都没必要勾
+                rowSelection={canDelete ? {
                     selectedRowKeys: selected,
                     onChange: (keys) => setSelected(keys.map(String)),
                 } : undefined}
                 locale={{
                     emptyText: search
                         ? t("没有匹配的文件")
-                        : writable
+                        : canUpload
                             ? t("这个目录是空的，把文件拖到上面那块，或者点「上传文件」")
                             : t("这个目录是空的"),
                 }}
                 summary={() =>
                     truncated ? (
                         <Table.Summary.Row>
-                            <Table.Summary.Cell index={0} colSpan={writable ? 6 : 5}>
+                            <Table.Summary.Cell index={0} colSpan={canDelete ? 6 : 5}>
                                 <div className="browser-more">
                                     <Button
                                         type="link"
@@ -785,8 +851,8 @@ const Browser: React.FC = () => {
                     >
                         <Input placeholder="folder/name.txt"/>
                     </Form.Item>
-                    {/* 原文件删不了就不能移动；复制不需要原文件可写 */}
-                    {sourceWritable && (
+                    {/* 原文件删不了、或者删除被用户组关掉了，就不能移动；复制不需要原文件可写 */}
+                    {sourceWritable && canMove && (
                         <Form.Item name="move" valuePropName="checked">
                             <Checkbox>{t("完成后删除原文件（相当于移动）")}</Checkbox>
                         </Form.Item>

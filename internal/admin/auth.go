@@ -330,10 +330,11 @@ func (s *Server) profile(c *gin.Context) {
 	httpx.OK(c, a)
 }
 
-// fillEffectiveGrants 把用户最终生效的权限（直接授权 + 所属用户组）写进要返回的那份资料里。
+// fillEffectiveGrants 把用户最终生效的权限（直接授权 + 所属用户组）和被用户组关掉的控制台操作，
+// 写进要返回的那份资料里。
 // 查不出来就留空：真正拦越权的是每个接口里的鉴权，这里只是给前端画界面用。
 func (s *Server) fillEffectiveGrants(ctx context.Context, a *store.Admin) {
-	grants, err := s.effectiveGrants(ctx, *a)
+	grants, restrictions, err := s.memberAccess(ctx, *a)
 	if err != nil {
 		s.log.Warn("读取用户有效权限失败", "user", a.UserName, "err", err)
 		return
@@ -342,6 +343,7 @@ func (s *Server) fillEffectiveGrants(ctx context.Context, a *store.Admin) {
 		grants = []store.Grant{}
 	}
 	a.EffectiveGrants = grants
+	a.Restrictions = restrictions
 }
 
 // changePassword 修改自己的密码。改完后这个账号在别处的登录全部作废，当前这一处换一个新会话继续用。

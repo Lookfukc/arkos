@@ -86,10 +86,32 @@ func TestUserFacingMessagesHaveEnglish(t *testing.T) {
 		}
 	}
 	// 经由常量交给接口的提示读不出字面量：逐个点名。
-	for _, msg := range []string{msgLoginFailed, msgLoginExpired, msgNeedChangePwd, msgBadUserName} {
+	constants := []string{msgLoginFailed, msgLoginExpired, msgNeedChangePwd, msgBadUserName}
+	for _, msg := range restrictionMessages {
+		constants = append(constants, msg)
+	}
+	for _, msg := range constants {
 		if !httpx.HasEnglish(msg) {
 			t.Errorf("提示没有登记英文文案：%q", msg)
 		}
+	}
+}
+
+// 界面限制：每一项都得有一句对应的提示，提示里的代码也得和顺序表对得上。
+func TestRestrictionCatalogIsConsistent(t *testing.T) {
+	if len(restrictionOrder) != len(restrictionMessages) {
+		t.Fatalf("限制项和提示的数量对不上：%d 项，%d 句", len(restrictionOrder), len(restrictionMessages))
+	}
+	for _, code := range restrictionOrder {
+		if restrictionMessages[code] == "" {
+			t.Errorf("限制项 %s 没有对应的提示", code)
+		}
+	}
+	if out, err := normalizeRestrictions([]string{RestrictCopy, RestrictDelete, RestrictCopy}); err != nil || len(out) != 2 || out[0] != RestrictDelete || out[1] != RestrictCopy {
+		t.Errorf("限制项应去重并按固定顺序排好：%v %v", out, err)
+	}
+	if _, err := normalizeRestrictions([]string{RestrictDelete, "format-disk"}); err == nil {
+		t.Errorf("不认识的限制项应被拒掉")
 	}
 }
 

@@ -275,6 +275,39 @@ func (m *sqliteMeta) BucketUsage(ctx context.Context) (map[string]Usage, error) 
 	return out, rows.Err()
 }
 
+// PrefixUsage 统计一个桶里落在任意一条前缀下的对象数和总大小。各条前缀用 OR 连在一个查询里，
+// 所以前缀之间有重叠（a/ 和 a/b/）时同一个对象也只算一次。空的前缀会被跳过，一条都不剩就都是 0。
+func (m *sqliteMeta) PrefixUsage(ctx context.Context, bucket string, prefixes []string) (Usage, error) {
+	var u Usage
+	var sb strings.Builder
+	args := make([]any, 0, 1+2*len(prefixes))
+	sb.WriteString(`SELECT COUNT(*), COALESCE(SUM(size), 0) FROM objects WHERE bucket = ? AND (`)
+	args = append(args, bucket)
+	for _, p := range prefixes {
+		if p == "" {
+			continue
+		}
+		if len(args) > 1 {
+			sb.WriteString(" OR ")
+		}
+		// hi 为空表示这条前缀后面再没有更大的键，上界条件去掉就是「到结尾」。
+		if lo, hi := prefixRange(p); hi != "" {
+			sb.WriteString(`(key >= ? AND key < ?)`)
+			args = append(args, lo, hi)
+		} else {
+			sb.WriteString(`key >= ?`)
+			args = append(args, lo)
+		}
+	}
+	// 没有可用的前缀时不带条件去查（那样会数出整个桶），直接返回 0。
+	if len(args) == 1 {
+		return u, nil
+	}
+	sb.WriteString(`)`)
+	err := m.db.QueryRowContext(ctx, sb.String(), args...).Scan(&u.Objects, &u.Size)
+	return u, err
+}
+
 // ---- 分片上传 ----
 
 func (m *sqliteMeta) InsertUpload(ctx context.Context, u Upload) error {

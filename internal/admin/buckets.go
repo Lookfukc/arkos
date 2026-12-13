@@ -9,11 +9,13 @@ import (
 	"arkos/internal/store"
 )
 
-// bucketVO 是桶加上它的用量。
+// bucketVO 是桶加上它的用量。Partial 为 true 表示 objects、size 只统计了当前登录用户有权查看的那部分：
+// 他只有桶里某几条路径的权限，整个桶的数字不给他。
 type bucketVO struct {
 	store.Bucket
 	Objects int64 `json:"objects"`
 	Size    int64 `json:"size"`
+	Partial bool  `json:"partial"`
 }
 
 type createBucketIn struct {
@@ -47,6 +49,17 @@ func (s *Server) bucketVOs(ctx context.Context) ([]bucketVO, error) {
 	return rows, nil
 }
 
+// visibleUsage 返回 a 在 bucket 里看得到的那部分的对象数和大小，以及它是不是整个桶的数字。
+// 能读到整个桶的人拿全桶的数字；只有某几条路径的权限时只统计这几条路径下的对象——
+// 不然只看得到一个目录的人，从「桶内 N 个文件、占了多大」里就知道整桶有多少东西。
+func (s *Server) visibleUsage(ctx context.Context, a store.Admin, grants []store.Grant, bucket string, whole store.Usage) (store.Usage, bool, error) {
+	if a.IsSuperAdmin() || readsWholeBucket(grants, bucket) {
+		return whole, false, nil
+	}
+	u, err := s.e.Meta.PrefixUsage(ctx, bucket, readablePrefixes(grants, bucket))
+	return u, true, err
+}
+
 func (s *Server) listBuckets(c *gin.Context) {
 	ctx := c.Request.Context()
 	rows, err := s.bucketVOs(ctx)
@@ -55,21 +68,29 @@ func (s *Server) listBuckets(c *gin.Context) {
 		return
 	}
 	a := currentAdmin(c)
-	if !a.IsSuperAdmin() {
-		grants, err := s.effectiveGrants(ctx, a)
+	if a.IsSuperAdmin() {
+		httpx.OK(c, rows)
+		return
+	}
+	grants, err := s.effectiveGrants(ctx, a)
+	if err != nil {
+		s.fail(c, err)
+		return
+	}
+	filtered := make([]bucketVO, 0, len(rows))
+	for _, r := range rows {
+		if !canSeeBucket(a, grants, r.Name) {
+			continue
+		}
+		u, partial, err := s.visibleUsage(ctx, a, grants, r.Name, store.Usage{Objects: r.Objects, Size: r.Size})
 		if err != nil {
 			s.fail(c, err)
 			return
 		}
-		filtered := make([]bucketVO, 0, len(rows))
-		for _, r := range rows {
-			if canSeeBucket(a, grants, r.Name) {
-				filtered = append(filtered, r)
-			}
-		}
-		rows = filtered
+		r.Objects, r.Size, r.Partial = u.Objects, u.Size, partial
+		filtered = append(filtered, r)
 	}
-	httpx.OK(c, rows)
+	httpx.OK(c, filtered)
 }
 
 func (s *Server) createBucket(c *gin.Context) {
@@ -121,8 +142,19 @@ func (s *Server) bucketDetail(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
-	u := usage[name]
-	httpx.OK(c, bucketVO{Bucket: b, Objects: u.Objects, Size: u.Size})
+	a := currentAdmin(c)
+	grants, err := s.effectiveGrants(ctx, a)
+	if err != nil {
+		s.fail(c, err)
+		return
+	}
+	// 只看得到桶里一部分路径的人，拿到的是那一部分的用量，不是整个桶的。
+	u, partial, err := s.visibleUsage(ctx, a, grants, name, usage[name])
+	if err != nil {
+		s.fail(c, err)
+		return
+	}
+	httpx.OK(c, bucketVO{Bucket: b, Objects: u.Objects, Size: u.Size, Partial: partial})
 }
 
 // updateBucket 改桶的「公开读」开关或「容量配额」。

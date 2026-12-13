@@ -1020,6 +1020,7 @@ func TestTeamPermissions(t *testing.T) {
 	}
 
 	// 只看得到被授权的桶；概览只统计自己看得到的桶和自己的密钥。
+	// dev 只有 team 桶 docs/ 的权限，docs/ 外的 private/b.txt 不算进他的对象数。
 	var buckets []bucketVO
 	en.do(http.MethodGet, "/api/v1/buckets", dt, nil).want(t, http.StatusOK, &buckets)
 	if len(buckets) != 1 || buckets[0].Name != "team" {
@@ -1027,7 +1028,7 @@ func TestTeamPermissions(t *testing.T) {
 	}
 	var ov overviewVO
 	en.do(http.MethodGet, "/api/v1/overview", dt, nil).want(t, http.StatusOK, &ov)
-	if ov.BucketCount != 1 || ov.ObjectCount != 2 || ov.Users != 0 || ov.Groups != 0 {
+	if ov.BucketCount != 1 || ov.ObjectCount != 1 || ov.Users != 0 || ov.Groups != 0 {
 		t.Fatalf("普通用户的概览不对：%+v", ov)
 	}
 
@@ -1240,6 +1241,215 @@ func TestTeamPermissions(t *testing.T) {
 		t.Fatalf("删除用户组后只靠该组授权的密钥应被停用：%+v %v", k, err)
 	}
 	en.do(http.MethodGet, "/api/v1/buckets", dt, nil).want(t, http.StatusUnauthorized, nil)
+}
+
+// 用户组的界面限制：勾了的操作，成员在控制台里做不了（接口 403），没勾的照常；
+// 限制是所属各组的并集；它只管控制台，成员名下的密钥走 S3 接口不受影响。
+func TestGroupRestrictions(t *testing.T) {
+	en := newEnv(t)
+	tok := en.signIn()
+	const base, groups = "/api/v1/buckets/team", "/api/v1/groups"
+	en.do(http.MethodPost, "/api/v1/buckets", tok, map[string]string{"name": "team"}).want(t, http.StatusOK, nil)
+	en.upload(tok, "team", "a.txt", "a.txt", []byte("hello"), "text/plain").want(t, http.StatusOK, nil)
+
+	// dev 自己没有任何授权，权限全来自用户组。
+	var dev store.Admin
+	en.do(http.MethodPost, "/api/v1/users", tok, map[string]any{
+		"userName": "dev", "password": "dev-password", "role": "user",
+	}).want(t, http.StatusOK, &dev)
+
+	// 有不认识的限制项就整份拒掉，组不会建出来。
+	en.do(http.MethodPost, groups, tok, map[string]any{
+		"name": "careful", "memberIds": []int64{dev.ID}, "restrictions": []string{RestrictDelete, "format-disk"},
+	}).want(t, http.StatusBadRequest, nil)
+
+	var g store.UserGroup
+	en.do(http.MethodPost, groups, tok, map[string]any{
+		"name": "careful", "memberIds": []int64{dev.ID},
+		"grants":       []grantMap{{"bucket": "team", "perm": "readwrite"}},
+		"restrictions": []string{RestrictShare, RestrictDelete, RestrictDelete},
+	}).want(t, http.StatusOK, &g)
+	// 去重，按固定顺序排好，并且落了库。
+	if len(g.Restrictions) != 2 || g.Restrictions[0] != RestrictDelete || g.Restrictions[1] != RestrictShare {
+		t.Fatalf("用户组的限制项不对：%+v", g.Restrictions)
+	}
+	if saved, err := en.e.Meta.GetGroup(context.Background(), g.ID); err != nil || len(saved.Restrictions) != 2 {
+		t.Fatalf("限制项应落库：%+v %v", saved, err)
+	}
+
+	d := en.changePassword(en.login("dev", "dev-password").AccessToken, "dev-password", "dev-changed")
+	dt := d.AccessToken
+	// 登录和个人资料里带出生效的限制，前端靠它决定画不画按钮。
+	if len(d.Profile.Restrictions) != 2 || d.Profile.Restrictions[0] != RestrictDelete {
+		t.Fatalf("登录结果应带出界面限制：%+v", d.Profile)
+	}
+	var me store.Admin
+	en.do(http.MethodGet, "/api/v1/auth/profile", dt, nil).want(t, http.StatusOK, &me)
+	if len(me.Restrictions) != 2 || len(me.EffectiveGrants) != 1 {
+		t.Fatalf("个人资料应带出界面限制和有效授权：%+v", me)
+	}
+
+	// 关掉的是删除和分享链接；提示要说清是用户组关的。
+	if got := en.do(http.MethodDelete, base+"/objects?key=a.txt", dt, nil); got.Status != http.StatusForbidden || got.Msg != "你所在的用户组不允许删除文件" {
+		t.Errorf("删除应被用户组的限制拒掉：%d %q", got.Status, got.Msg)
+	}
+	if got := en.do(http.MethodPost, base+"/objects/delete", dt, map[string][]string{"keys": {"a.txt"}}); got.Status != http.StatusForbidden || got.Msg != "你所在的用户组不允许删除文件" {
+		t.Errorf("批量删除应被用户组的限制拒掉：%d %q", got.Status, got.Msg)
+	}
+	if got := en.do(http.MethodPost, base+"/objects/presign", dt, map[string]string{"key": "a.txt"}); got.Status != http.StatusForbidden || got.Msg != "你所在的用户组不允许生成分享链接" {
+		t.Errorf("分享链接应被用户组的限制拒掉：%d %q", got.Status, got.Msg)
+	}
+	req := httptest.NewRequest(http.MethodDelete, "http://console.test"+base+"/objects?key=a.txt", nil)
+	req.Header.Set("Authorization", "Bearer "+dt)
+	req.Header.Set("X-Lang", "en-US")
+	if got := en.serve(req); got.Status != http.StatusForbidden || got.Msg != "A group you belong to doesn't allow deleting files" {
+		t.Errorf("英文界面下的提示不对：%d %q", got.Status, got.Msg)
+	}
+
+	// 没关的照常：上传、新建文件夹、上传链接、复制、下载，开分片上传也行。
+	en.upload(dt, "team", "b.txt", "b.txt", []byte("bb"), "text/plain").want(t, http.StatusOK, nil)
+	en.do(http.MethodPost, base+"/objects/folder", dt, map[string]string{"prefix": "docs"}).want(t, http.StatusOK, nil)
+	en.do(http.MethodPost, base+"/objects/presign", dt, map[string]string{"key": "a.txt", "method": "PUT"}).want(t, http.StatusOK, nil)
+	en.do(http.MethodPost, base+"/objects/copy", dt, map[string]string{"sourceKey": "a.txt", "targetKey": "docs/copy.txt"}).want(t, http.StatusOK, nil)
+	en.ticket(dt, "team", "a.txt")
+	var up struct {
+		UploadID string `json:"uploadId"`
+	}
+	en.do(http.MethodPost, base+"/objects/uploads", dt, map[string]string{"key": "big.bin"}).want(t, http.StatusOK, &up)
+	uploadBase := base + "/objects/uploads/" + up.UploadID
+
+	// 全部关掉：只剩浏览、下载，别的写操作一律 403。成员不传表示不改。
+	en.do(http.MethodPut, groups+id(g.ID), tok, map[string]any{
+		"name": "careful", "grants": []grantMap{{"bucket": "team", "perm": "readwrite"}},
+		"restrictions": restrictionOrder,
+	}).want(t, http.StatusOK, &g)
+	if len(g.Restrictions) != len(restrictionOrder) || len(g.MemberIDs) != 1 {
+		t.Fatalf("限制项应整体替换、成员不变：%+v", g)
+	}
+	en.upload(dt, "team", "c.txt", "c.txt", []byte("cc"), "text/plain").want(t, http.StatusForbidden, nil)
+	en.do(http.MethodPost, base+"/objects/folder", dt, map[string]string{"prefix": "x"}).want(t, http.StatusForbidden, nil)
+	en.do(http.MethodPost, base+"/objects/presign", dt, map[string]string{"key": "a.txt"}).want(t, http.StatusForbidden, nil)
+	en.do(http.MethodPost, base+"/objects/presign", dt, map[string]string{"key": "a.txt", "method": "PUT"}).want(t, http.StatusForbidden, nil)
+	en.do(http.MethodPost, base+"/objects/copy", dt, map[string]string{"sourceKey": "a.txt", "targetKey": "e.txt"}).want(t, http.StatusForbidden, nil)
+	en.do(http.MethodDelete, base+"/objects?key=b.txt", dt, nil).want(t, http.StatusForbidden, nil)
+	en.do(http.MethodPost, base+"/objects/uploads", dt, map[string]string{"key": "big2.bin"}).want(t, http.StatusForbidden, nil)
+	// 限制之前开的那次分片上传也传不动了。
+	en.putPart(dt, uploadBase, 1, []byte("part"), nil).want(t, http.StatusForbidden, nil)
+	en.do(http.MethodPost, uploadBase+"/complete", dt, nil).want(t, http.StatusForbidden, nil)
+	// 读不受影响：a.txt 还在，列表、下载凭证照常。
+	var page objectPageVO
+	en.do(http.MethodGet, base+"/objects", dt, nil).want(t, http.StatusOK, &page)
+	if len(page.Objects) != 2 || page.Objects[0].Key != "a.txt" || len(page.Prefixes) != 1 {
+		t.Fatalf("被拒的操作不应改动文件：%+v", page)
+	}
+	en.ticket(dt, "team", "a.txt")
+
+	// 改用户组时不带限制项：限制保持不变。传空列表才是清空。
+	en.do(http.MethodPut, groups+id(g.ID), tok, map[string]any{
+		"name": "careful", "description": "改名", "grants": []grantMap{{"bucket": "team", "perm": "readwrite"}},
+	}).want(t, http.StatusOK, &g)
+	if len(g.Restrictions) != len(restrictionOrder) || g.Description != "改名" {
+		t.Fatalf("不传限制项时不应改动限制：%+v", g)
+	}
+	en.do(http.MethodPut, groups+id(g.ID), tok, map[string]any{
+		"name": "careful", "grants": []grantMap{{"bucket": "team", "perm": "readwrite"}}, "restrictions": []string{},
+	}).want(t, http.StatusOK, &g)
+	if len(g.Restrictions) != 0 {
+		t.Fatalf("空列表应清空限制：%+v", g.Restrictions)
+	}
+	en.do(http.MethodDelete, base+"/objects?key=b.txt", dt, nil).want(t, http.StatusOK, nil)
+
+	// 在好几个组里：限制取并集，只要有一个组关了就是关的。
+	en.do(http.MethodPost, groups, tok, map[string]any{
+		"name": "no-upload", "memberIds": []int64{dev.ID}, "restrictions": []string{RestrictUpload},
+	}).want(t, http.StatusOK, nil)
+	en.do(http.MethodPost, groups, tok, map[string]any{
+		"name": "no-copy", "memberIds": []int64{dev.ID}, "restrictions": []string{RestrictCopy},
+	}).want(t, http.StatusOK, nil)
+	en.do(http.MethodGet, "/api/v1/auth/profile", dt, nil).want(t, http.StatusOK, &me)
+	if len(me.Restrictions) != 2 || me.Restrictions[0] != RestrictUpload || me.Restrictions[1] != RestrictCopy {
+		t.Fatalf("限制应是所属各组的并集：%+v", me.Restrictions)
+	}
+	en.upload(dt, "team", "d.txt", "d.txt", []byte("dd"), "text/plain").want(t, http.StatusForbidden, nil)
+	en.do(http.MethodPost, base+"/objects/copy", dt, map[string]string{"sourceKey": "a.txt", "targetKey": "f.txt"}).want(t, http.StatusForbidden, nil)
+
+	// 限制只管控制台：dev 照常能给自己签一把读写的密钥，用它走 S3 接口上传、删除都不受限制。
+	var dk store.AccessKey
+	en.do(http.MethodPost, "/api/v1/keys", dt, map[string]any{
+		"name": "dev-key", "grants": []grantMap{{"bucket": "team", "perm": "readwrite"}},
+	}).want(t, http.StatusOK, &dk)
+	en.wantCode(en.s3Do(http.MethodPut, "/team/c.txt", dk.AccessKey, dk.SecretKey, "cc", nil), http.StatusOK)
+	en.wantCode(en.s3Do(http.MethodDelete, "/team/c.txt", dk.AccessKey, dk.SecretKey, "", nil), http.StatusNoContent)
+
+	// 超级管理员不在用户组里，做什么都不受限制。
+	en.do(http.MethodDelete, base+"/objects?key=a.txt", tok, nil).want(t, http.StatusOK, nil)
+}
+
+// 看不全整个桶的人拿不到整个桶的用量：桶详情、存储桶列表、概览都只统计他有权限查看的那几条路径。
+func TestScopedBucketUsage(t *testing.T) {
+	en := newEnv(t)
+	tok := en.signIn()
+	for _, name := range []string{"mixed", "open"} {
+		en.do(http.MethodPost, "/api/v1/buckets", tok, map[string]string{"name": name}).want(t, http.StatusOK, nil)
+	}
+	// mixed：docs/ 下 2 个共 10 字节，private/ 下 1 个 100 字节；open 下 1 个 5 字节。
+	en.upload(tok, "mixed", "docs/a.txt", "a.txt", []byte("aaaaa"), "text/plain").want(t, http.StatusOK, nil)
+	en.upload(tok, "mixed", "docs/2026/b.txt", "b.txt", []byte("bbbbb"), "text/plain").want(t, http.StatusOK, nil)
+	en.upload(tok, "mixed", "private/secret.bin", "s.bin", bytes.Repeat([]byte("x"), 100), "application/octet-stream").want(t, http.StatusOK, nil)
+	en.upload(tok, "open", "readme.txt", "r.txt", []byte("hello"), "text/plain").want(t, http.StatusOK, nil)
+
+	// 超级管理员：全桶的数字，不带 partial。
+	var detail bucketVO
+	en.do(http.MethodGet, "/api/v1/buckets/mixed", tok, nil).want(t, http.StatusOK, &detail)
+	if detail.Objects != 3 || detail.Size != 110 || detail.Partial {
+		t.Fatalf("超级管理员应看到整个桶的用量：%+v", detail)
+	}
+	var ov overviewVO
+	en.do(http.MethodGet, "/api/v1/overview", tok, nil).want(t, http.StatusOK, &ov)
+	if ov.ObjectCount != 4 || ov.UsedBytes != 115 {
+		t.Fatalf("超级管理员的概览不对：%+v", ov)
+	}
+
+	// dev 只有 mixed 桶 docs/ 的授权；另给一条叠在里面的 docs/2026/，不能重复算。
+	var dev store.Admin
+	en.do(http.MethodPost, "/api/v1/users", tok, map[string]any{
+		"userName": "dev", "password": "dev-password", "role": "user",
+		"grants": []grantMap{
+			{"bucket": "mixed", "prefix": "docs/2026/", "perm": "readonly"},
+			{"bucket": "mixed", "prefix": "docs/", "perm": "readwrite"},
+		},
+	}).want(t, http.StatusOK, &dev)
+	dt := en.changePassword(en.login("dev", "dev-password").AccessToken, "dev-password", "dev-changed").AccessToken
+
+	en.do(http.MethodGet, "/api/v1/buckets/mixed", dt, nil).want(t, http.StatusOK, &detail)
+	if detail.Objects != 2 || detail.Size != 10 || !detail.Partial {
+		t.Fatalf("只看得到 docs/ 的人，桶详情只应统计 docs/ 下的对象：%+v", detail)
+	}
+	var rows []bucketVO
+	en.do(http.MethodGet, "/api/v1/buckets", dt, nil).want(t, http.StatusOK, &rows)
+	if len(rows) != 1 || rows[0].Name != "mixed" || rows[0].Objects != 2 || rows[0].Size != 10 || !rows[0].Partial {
+		t.Fatalf("存储桶列表的用量应只统计看得到的部分：%+v", rows)
+	}
+	en.do(http.MethodGet, "/api/v1/overview", dt, nil).want(t, http.StatusOK, &ov)
+	if ov.BucketCount != 1 || ov.ObjectCount != 2 || ov.UsedBytes != 10 || len(ov.BucketDist) != 1 || !ov.BucketDist[0].Partial {
+		t.Fatalf("概览应只统计看得到的部分：%+v", ov)
+	}
+
+	// 能读整个桶的普通用户：数字和超级管理员一样，不带 partial。
+	var eve store.Admin
+	en.do(http.MethodPost, "/api/v1/users", tok, map[string]any{
+		"userName": "eve", "password": "eve-password", "role": "user",
+		"grants": []grantMap{{"bucket": "*", "perm": "readonly"}},
+	}).want(t, http.StatusOK, &eve)
+	et := en.changePassword(en.login("eve", "eve-password").AccessToken, "eve-password", "eve-changed").AccessToken
+	en.do(http.MethodGet, "/api/v1/buckets/mixed", et, nil).want(t, http.StatusOK, &detail)
+	if detail.Objects != 3 || detail.Size != 110 || detail.Partial {
+		t.Fatalf("能读整个桶的人应看到整个桶的用量：%+v", detail)
+	}
+	en.do(http.MethodGet, "/api/v1/overview", et, nil).want(t, http.StatusOK, &ov)
+	if ov.ObjectCount != 4 || ov.UsedBytes != 115 || ov.BucketDist[0].Partial || ov.BucketDist[1].Partial {
+		t.Fatalf("能读整个桶的人的概览不对：%+v", ov)
+	}
 }
 
 func TestBucketQuota(t *testing.T) {

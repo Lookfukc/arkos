@@ -100,7 +100,7 @@ func (s *Server) deleteObject(c *gin.Context) {
 	}
 	var n int
 	var err error
-	if !s.checkBucketAccess(c, name, key, permReadWrite) {
+	if !s.checkBucketAccess(c, name, key, permReadWrite) || !s.checkNotRestricted(c, RestrictDelete) {
 		return
 	}
 	if strings.HasSuffix(key, "/") {
@@ -154,6 +154,9 @@ func (s *Server) deleteObjects(c *gin.Context) {
 	}
 	ctx := c.Request.Context()
 	name := bucketName(c)
+	if !s.checkNotRestricted(c, RestrictDelete) {
+		return
+	}
 	for _, k := range in.Keys {
 		if !s.checkBucketAccess(c, name, k, permReadWrite) {
 			return
@@ -206,7 +209,7 @@ func (s *Server) createFolder(c *gin.Context) {
 		return
 	}
 	name := bucketName(c)
-	if !s.checkBucketAccess(c, name, key, permReadWrite) {
+	if !s.checkBucketAccess(c, name, key, permReadWrite) || !s.checkNotRestricted(c, RestrictMkdir) {
 		return
 	}
 	o, err := s.e.PutObject(c.Request.Context(), name, key, strings.NewReader(""), 0, store.Object{ContentType: folderContentType}, nil)
@@ -242,7 +245,8 @@ func (s *Server) copyObject(c *gin.Context) {
 	if dst == "" {
 		dst = name
 	}
-	if !s.checkBucketAccess(c, name, in.SourceKey, permReadOnly) || !s.checkBucketAccess(c, dst, in.TargetKey, permReadWrite) {
+	if !s.checkBucketAccess(c, name, in.SourceKey, permReadOnly) || !s.checkBucketAccess(c, dst, in.TargetKey, permReadWrite) ||
+		!s.checkNotRestricted(c, RestrictCopy) {
 		return
 	}
 	o, err := s.e.CopyObject(c.Request.Context(), name, in.SourceKey, dst, in.TargetKey, nil)
@@ -298,7 +302,11 @@ func (s *Server) presign(c *gin.Context) {
 	if method == http.MethodPut {
 		need = permReadWrite
 	}
-	if !s.checkBucketAccess(c, name, in.Key, need) {
+	need, op := permReadOnly, RestrictShare
+	if method == http.MethodPut {
+		need, op = permReadWrite, RestrictUploadLink
+	}
+	if !s.checkBucketAccess(c, name, in.Key, need) || !s.checkNotRestricted(c, op) {
 		return
 	}
 	raw := strings.TrimRight(s.s3URL(c), "/") + "/" + name + "/" + pathEscape(in.Key)
@@ -475,7 +483,7 @@ func (s *Server) upload(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
-	if !s.checkBucketAccess(c, name, key, permReadWrite) {
+	if !s.checkBucketAccess(c, name, key, permReadWrite) || !s.checkNotRestricted(c, RestrictUpload) {
 		return
 	}
 	f, err := fh.Open()
@@ -520,7 +528,7 @@ func (s *Server) initUpload(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
-	if !s.checkBucketAccess(c, name, key, permReadWrite) {
+	if !s.checkBucketAccess(c, name, key, permReadWrite) || !s.checkNotRestricted(c, RestrictUpload) {
 		return
 	}
 	id, err := s.e.NewMultipartUpload(c.Request.Context(), name, key, in.ContentType, nil)
@@ -540,7 +548,7 @@ func (s *Server) uploadPart(c *gin.Context) {
 		httpx.Fail(c, httpx.Invalid("partNumber 不合法"))
 		return
 	}
-	if !s.checkUploadAccess(c, bucketName(c), id, permReadWrite) {
+	if !s.checkUploadAccess(c, bucketName(c), id, permReadWrite) || !s.checkNotRestricted(c, RestrictUpload) {
 		return
 	}
 	if c.Request.ContentLength < 0 {
@@ -602,7 +610,7 @@ func (s *Server) completeUpload(c *gin.Context) {
 	}
 	ctx := c.Request.Context()
 	id := c.Param("uploadId")
-	if !s.checkUploadAccess(c, bucketName(c), id, permReadWrite) {
+	if !s.checkUploadAccess(c, bucketName(c), id, permReadWrite) || !s.checkNotRestricted(c, RestrictUpload) {
 		return
 	}
 	uploaded, err := s.e.ListParts(ctx, id)

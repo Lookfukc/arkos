@@ -17,6 +17,8 @@ type groupIn struct {
 	Description string    `json:"description"`
 	Grants      []grantIn `json:"grants"`
 	MemberIDs   []int64   `json:"memberIds"`
+	// Restrictions 是关掉的控制台操作；修改时不传表示不改。
+	Restrictions []string `json:"restrictions"`
 }
 
 func (s *Server) listGroups(c *gin.Context) {
@@ -48,12 +50,18 @@ func (s *Server) createGroup(c *gin.Context) {
 		httpx.Fail(c, err)
 		return
 	}
+	restrictions, err := normalizeRestrictions(in.Restrictions)
+	if err != nil {
+		httpx.Fail(c, err)
+		return
+	}
 	g := &store.UserGroup{
-		Name:        name,
-		Description: strings.TrimSpace(in.Description),
-		Grants:      grants,
-		MemberIDs:   members,
-		CreatedAt:   s.now(),
+		Name:         name,
+		Description:  strings.TrimSpace(in.Description),
+		Grants:       grants,
+		MemberIDs:    members,
+		Restrictions: restrictions,
+		CreatedAt:    s.now(),
 	}
 	if err := s.e.Meta.InsertGroup(c.Request.Context(), g); err != nil {
 		s.fail(c, err)
@@ -90,10 +98,9 @@ func (s *Server) updateGroup(c *gin.Context) {
 		return
 	}
 	g := &store.UserGroup{
-		ID:          id,
-		Name:        name,
-		Description: strings.TrimSpace(in.Description),
-		Grants:      grants,
+		ID:     id,
+		Name:   name,
+		Grants: grants,
 	}
 	// 成员不传表示不改。
 	if in.MemberIDs != nil {
@@ -102,7 +109,15 @@ func (s *Server) updateGroup(c *gin.Context) {
 			return
 		}
 	}
-	// 授权和成员在同一个事务里落库，校验不过时什么都不会改。
+	// 界面限制不传表示不改；传了就整体替换，传空列表是清空。
+	if in.Restrictions != nil {
+		if g.Restrictions, err = normalizeRestrictions(in.Restrictions); err != nil {
+			httpx.Fail(c, err)
+			return
+		}
+	}
+	g.Description = strings.TrimSpace(in.Description)
+	// 授权、成员和界面限制在同一个事务里落库，校验不过时什么都不会改。
 	if err := s.e.Meta.UpdateGroup(ctx, g); err != nil {
 		s.fail(c, err)
 		return

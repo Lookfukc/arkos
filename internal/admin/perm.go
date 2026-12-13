@@ -46,18 +46,41 @@ func memberGrants(in []store.Grant) []store.Grant {
 
 // effectiveGrants 返回用户的有效授权：直接授权 ∪ 所属所有用户组的授权。
 func (s *Server) effectiveGrants(ctx context.Context, a store.Admin) ([]store.Grant, error) {
+	grants, _, err := s.memberAccess(ctx, a)
+	return grants, err
+}
+
+// memberAccess 一次读出用户「自己 + 所属用户组」给出的东西：有效授权和控制台里的界面限制。
+// 超级管理员什么都行，授权是全部桶的管理权、没有任何限制。
+func (s *Server) memberAccess(ctx context.Context, a store.Admin) (grants []store.Grant, restrictions []string, err error) {
 	if a.IsSuperAdmin() {
-		return []store.Grant{{Bucket: "*", Prefix: "", Perm: "admin"}}, nil
+		return []store.Grant{{Bucket: "*", Prefix: "", Perm: "admin"}}, nil, nil
 	}
 	out := memberGrants(a.Grants)
 	groups, err := s.e.Meta.ListUserGroups(ctx, a.ID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	seen := make(map[string]bool, len(groups))
 	for _, g := range groups {
 		out = append(out, memberGrants(g.Grants)...)
+		for _, r := range g.Restrictions {
+			seen[r] = true
+		}
 	}
-	return out, nil
+	return out, orderRestrictions(seen), nil
+}
+
+// orderRestrictions 把一组限制代码按固定顺序排成列表。
+func orderRestrictions(seen map[string]bool) []string {
+	var out []string
+	for _, r := range restrictionOrder {
+		// 库里万一存了不认识的代码，直接忽略，不能让它变成一条拦人的规则。
+		if seen[r] {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // canSeeBucket 判断用户是否能看到某个桶（只要对该桶或通配桶有任意有效授权）。
@@ -71,6 +94,42 @@ func canSeeBucket(a store.Admin, grants []store.Grant, bucket string) bool {
 		}
 	}
 	return false
+}
+
+// readsWholeBucket 判断这组授权里有没有一条能读到整个桶的：对这个桶（或全部桶）不带前缀的读授权。
+// 没有的时候，用户只看得到桶里的某几条路径，整个桶的对象数、大小这些数字就不该给他。
+func readsWholeBucket(grants []store.Grant, bucket string) bool {
+	for _, g := range grants {
+		if (g.Bucket == "*" || g.Bucket == bucket) && g.Prefix == "" && permRank(g.Perm) >= 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// readablePrefixes 取这组授权在这个桶里能读到的前缀（不带前缀的那种不算，那是整个桶）；
+// 被更外层前缀包住的不再单独列。
+func readablePrefixes(grants []store.Grant, bucket string) []string {
+	var all []string
+	for _, g := range grants {
+		if (g.Bucket == "*" || g.Bucket == bucket) && g.Prefix != "" && permRank(g.Perm) >= 1 {
+			all = append(all, g.Prefix)
+		}
+	}
+	out := make([]string, 0, len(all))
+	for _, p := range all {
+		covered := false
+		for _, q := range out {
+			if p == q || strings.HasPrefix(p, q) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // canAccessObject 判断用户是否对 bucket/key 拥有至少 needPerm（readonly | readwrite | admin）的权限。

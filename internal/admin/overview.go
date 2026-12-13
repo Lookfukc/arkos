@@ -18,11 +18,12 @@ type trafficPoint struct {
 	Requests     int64  `json:"requests"`
 }
 
-// bucketDistItem 是存储桶容量分布项。
+// bucketDistItem 是存储桶容量分布项。Partial 为 true 表示只统计了当前用户有权查看的那部分。
 type bucketDistItem struct {
 	Name    string `json:"name"`
 	Objects int64  `json:"objects"`
 	Size    int64  `json:"size"`
+	Partial bool   `json:"partial"`
 }
 
 // overviewVO 是概览页的数据。
@@ -51,6 +52,7 @@ type overviewVO struct {
 
 // overview 给概览页：桶和对象的数量、占用的空间、数据目录所在磁盘的容量。
 // 超级管理员看到全站数字；普通用户只统计自己有权限的桶和自己的密钥，人数一栏不展示。
+// 普通用户只有桶里某几条路径的权限时，这个桶只统计那几条路径下的对象。
 func (s *Server) overview(c *gin.Context) {
 	ctx := c.Request.Context()
 	buckets, err := s.e.Meta.ListBuckets(ctx)
@@ -69,6 +71,7 @@ func (s *Server) overview(c *gin.Context) {
 		return
 	}
 	me := currentAdmin(c)
+	var partial map[string]bool
 	if !me.IsSuperAdmin() {
 		grants, err := s.effectiveGrants(ctx, me)
 		if err != nil {
@@ -83,6 +86,18 @@ func (s *Server) overview(c *gin.Context) {
 		}
 		buckets = filterBuckets(buckets, vis)
 		usage = filterUsage(usage, vis)
+		// 只看得到桶里一部分路径的，用量只算看得到的那部分
+		scoped := make(map[string]store.Usage, len(usage))
+		partial = make(map[string]bool, len(usage))
+		for name, u := range usage {
+			su, p, err := s.visibleUsage(ctx, me, grants, name, u)
+			if err != nil {
+				s.fail(c, err)
+				return
+			}
+			scoped[name], partial[name] = su, p
+		}
+		usage = scoped
 		own := keys[:0:0]
 		for _, k := range keys {
 			if k.OwnerID == me.ID {
@@ -129,6 +144,7 @@ func (s *Server) overview(c *gin.Context) {
 			Name:    b.Name,
 			Objects: u.Objects,
 			Size:    u.Size,
+			Partial: partial[b.Name],
 		})
 	}
 	httpx.OK(c, overviewVO{
