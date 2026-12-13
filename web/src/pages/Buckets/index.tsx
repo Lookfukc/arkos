@@ -7,7 +7,7 @@ import { useAuthStore } from "@/stores";
 import { useI18n } from "@/contexts/I18nContext";
 import type { Bucket } from "@/types";
 import { formatSize } from "@/utils/formatSize";
-import { canWriteBucket, isSuperAdmin } from "@/utils/perm";
+import { isSuperAdmin, writablePrefixes } from "@/utils/perm";
 import { formatTime } from "@/utils/time";
 import "../console.scss";
 import { t as tr } from "@/i18n/runtime";
@@ -195,12 +195,24 @@ const Buckets: React.FC = () => {
           {
             title: t("我的权限"),
             key: "mine" as const,
-            width: 100,
-            render: (_: unknown, row: Bucket) => (
-              <Tag color={canWriteBucket(me, row.name) ? "blue" : "green"} style={{ marginInlineEnd: 0 }}>
-                {canWriteBucket(me, row.name) ? t("读写") : t("只读")}
-              </Tag>
-            ),
+            width: 170,
+            render: (_: unknown, row: Bucket) => {
+              // 整个桶都能写 →「读写」；桶里全只读 →「只读」；只有某几个目录能写 →「部分读写」，下面把能写的位置列出来
+              const places = writablePrefixes(me, row.name);
+              const whole = places.includes("");
+              return (
+                <div>
+                  <Tag color={places.length ? "blue" : "green"} style={{ marginInlineEnd: 0 }}>
+                    {whole ? t("读写") : places.length ? t("部分读写") : t("只读")}
+                  </Tag>
+                  {!whole && places.length > 0 && (
+                    <div className="mine-places mono" title={places.join("、")}>
+                      {t("能写：{p1}", { p1: places.join("、") })}
+                    </div>
+                  )}
+                </div>
+              );
+            },
           },
         ]
       : []),
@@ -319,14 +331,15 @@ const Buckets: React.FC = () => {
             <p>{t("buckets.subtitleUser")}</p>
           )}
         </div>
-        {superUser && (
-          <Space>
-            <Button icon={<ReloadOutlined />} onClick={() => void load()} loading={loading}>
-              {t("common.refresh")}</Button>
+        <Space>
+          {/* 刷新谁都有；新建只有超级管理员有 */}
+          <Button icon={<ReloadOutlined />} onClick={() => void load()} loading={loading}>
+            {t("common.refresh")}</Button>
+          {superUser && (
             <Button type="primary" icon={<PlusOutlined />} onClick={() => setOpen(true)}>
               {t("buckets.new")}</Button>
-          </Space>
-        )}
+          )}
+        </Space>
       </div>
       <Card>
         <Table<Bucket>

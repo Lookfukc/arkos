@@ -15,7 +15,7 @@ import {
   UsergroupAddOutlined,
 } from "@ant-design/icons";
 import { Outlet, useLocation, useNavigate } from "react-router-dom";
-import { Suspense, useMemo, useState } from "react";
+import { Suspense, useEffect, useMemo, useState } from "react";
 import authService from "@/api/service/authService";
 import AvatarBar from "@/components/AvatarBar";
 import UploadPanel from "@/components/UploadPanel";
@@ -50,6 +50,30 @@ const Container: React.FC = () => {
       .filter((n) => !n.superOnly || superUser)
       .map((n) => ({ key: n.key, icon: n.icon, label: n.label }));
   }, [superUser, t]);
+
+  // 管理员改了你的授权之后，页面上的按钮要跟着变。后端每次请求都按最新的授权判，这里存的用户信息
+  // 却是登录时那一份，所以打开控制台、切回这个标签页时重新拉一次（半分钟内不重复拉）
+  useEffect(() => {
+    let lastAt = 0;
+    const sync = async () => {
+      const now = Date.now();
+      if (now - lastAt < 30_000) return;
+      lastAt = now;
+      try {
+        const res = await authService.profile(true);
+        if (res?.code === 200 && res.data) useAuthStore.getState().setUser(res.data);
+      } catch {
+        // 拉不到就先用原来的；真正拦越权的是后端
+      }
+    };
+    void sync();
+    window.addEventListener("focus", sync);
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      window.removeEventListener("focus", sync);
+      document.removeEventListener("visibilitychange", sync);
+    };
+  }, []);
 
   const onMenuClick: MenuProps["onClick"] = (e) => navigate(e.key);
 

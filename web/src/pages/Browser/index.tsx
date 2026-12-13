@@ -50,7 +50,7 @@ import {enqueue, UPLOADED_EVENT} from "@/utils/uploader";
 import {collectDropped, type DroppedFile} from "@/utils/drop";
 import {copyText, isPreviewable} from "@/utils";
 import {formatSize} from "@/utils/formatSize";
-import {canWriteBucket} from "@/utils/perm";
+import {canWriteAnywhere, canWriteAt, canWriteBucket, writablePrefixes} from "@/utils/perm";
 import {formatTime} from "@/utils/time";
 import "../console.scss";
 import { useI18n } from "@/contexts/I18nContext";
@@ -132,9 +132,14 @@ const Browser: React.FC = () => {
     const [params, setParams] = useSearchParams();
     const prefix = params.get("prefix") ?? "";
     const [messageApi, contextHolder] = message.useMessage();
-    // 只读权限的人在这个桶里只能看、下载、分享，不能改任何东西
+    // 当前目录能不能写：上传、新建文件夹、删除选中、拖拽上传都看它
+    // 授权可能只覆盖桶里的某一段路径，所以按当前目录判，不按整个桶判
     const me = useAuthStore((s) => s.user);
-    const writable = canWriteBucket(me, bucket);
+    const writable = canWriteAt(me, bucket, prefix);
+    // 当前目录只读时，桶里还有没有别的地方能写：有就在提示里把位置告诉人家
+    const writableList = useMemo(() => (writable ? [] : writablePrefixes(me, bucket)), [me, bucket, writable]);
+    // 「复制」要把文件写进另一个位置，一处能写的都没有就不给这个按钮
+    const copyable = canWriteAnywhere(me);
 
     const [info, setInfo] = useState<Bucket | null>(null);
     const [s3Endpoint, setS3Endpoint] = useState("");
@@ -373,18 +378,42 @@ const Browser: React.FC = () => {
 
     // ===== 复制 / 移动 =====
     const openCopy = async (obj: Row) => {
-        setCopySource(obj);
-        copyForm.setFieldsValue({targetBucket: bucket, targetKey: obj.key, move: false});
-        setCopyOpen(true);
-        if (!allBuckets.length) {
+        let names = allBuckets;
+        if (!names.length) {
             const res = await bucketService.list();
-            if (res?.code === 200 && Array.isArray(res.data)) setAllBuckets(res.data.map((b) => b.name));
+            if (res?.code === 200 && Array.isArray(res.data)) {
+                names = res.data.map((b) => b.name);
+                setAllBuckets(names);
+            }
         }
+        // 目标桶只列能写的。默认挑一个「按原路径放过去也写得进」的桶，免得一打开就是个没权限的目标
+        const targets = names.filter((b) => canWriteBucket(me, b));
+        const targetBucket = canWriteAt(me, bucket, obj.key)
+            ? bucket
+            : targets.find((b) => canWriteAt(me, b, obj.key)) ?? targets[0] ?? bucket;
+        // 哪个桶按原路径都写不进时，把目标路径落到这个桶的第一处可写位置下面（只给 2026/ 的权限就落到 2026/ 里）
+        let targetKey: string = obj.key;
+        if (!canWriteAt(me, targetBucket, targetKey)) {
+            const place = writablePrefixes(me, targetBucket)[0];
+            if (place !== undefined) targetKey = place + (obj.key.split("/").pop() || obj.key);
+        }
+        setCopySource(obj);
+        copyForm.setFieldsValue({targetBucket, targetKey, move: false});
+        setCopyOpen(true);
     };
 
     const doCopy = async (values: { targetBucket: string; targetKey: string; move: boolean }) => {
         if (!copySource) return;
         const targetKey = values.targetKey.trim();
+        // 后端也会判；这里先拦一道，省得填了半天点下去才报 403
+        if (!canWriteAt(me, values.targetBucket, targetKey)) {
+            messageApi.error(t("你对目标位置没有写入权限"));
+            return;
+        }
+        if (values.move && !canWriteAt(me, bucket, copySource.key)) {
+            messageApi.error(t("你对原文件没有写入权限，不能移动"));
+            return;
+        }
         const res = await objectService.copy(bucket, {
             sourceKey: copySource.key,
             targetBucket: values.targetBucket,
@@ -419,6 +448,10 @@ const Browser: React.FC = () => {
     };
 
     const list = useMemo(() => [...rows, ...extra], [rows, extra]);
+    // 原文件能不能删。只有能删的时候才给「移动」（移动 = 复制过去 + 删掉原文件）
+    const sourceWritable = !!copySource && canWriteAt(me, bucket, copySource.key);
+    // 复制弹窗里的目标桶：只列这个账号写得进的
+    const copyTargets = useMemo(() => allBuckets.filter((b) => canWriteBucket(me, b)), [allBuckets, me]);
 
     const columns: TableProps<Row>["columns"] = [
         {
@@ -468,9 +501,11 @@ const Browser: React.FC = () => {
             key: "actions",
             // 五个文字按钮（预览 下载 链接 复制 删除）连图标大约 292px，给少了最后一个会被裁掉
             width: 310,
-            render: (_: unknown, row) =>
-                row.dir ? (
-                    writable ? (
+            render: (_: unknown, row) => {
+                // 每一行按自己的路径判：授权只覆盖某一段时，列表里会有「看得见但删不得」的行
+                const rowWritable = canWriteAt(me, bucket, row.key);
+                return row.dir ? (
+                    rowWritable ? (
                         <Button type="link" size="small" danger icon={<DeleteOutlined/>}
                                 onClick={() => confirmRemove([row.key], t("文件夹"))}>
                             {t("common.delete")}</Button>
@@ -493,8 +528,8 @@ const Browser: React.FC = () => {
                                     }] : []),
                                     {key: "VIEW", label: t("浏览链接（浏览器直接打开看图/PDF）")},
                                     {key: "DOWNLOAD", label: t("下载链接（强制下载文件）")},
-                                    // 上传链接等于把写入权限送出去，只读的人不能发
-                                    ...(writable ? [{key: "PUT", label: t("上传链接（谁拿到都能覆盖这个文件）")}] : []),
+                                    // 上传链接等于把这个文件的写入权限送出去，自己写不了的文件不能发
+                                    ...(rowWritable ? [{key: "PUT", label: t("上传链接（谁拿到都能覆盖这个文件）")}] : []),
                                 ],
                                 onClick: ({key}) => void share(row, key as "PUBLIC" | "VIEW" | "DOWNLOAD" | "PUT"),
                             }}
@@ -502,17 +537,18 @@ const Browser: React.FC = () => {
                             <Button type="link" size="small" icon={<LinkOutlined/>}>
                                 {t("链接")}</Button>
                         </Dropdown>
-                        {writable && (
-                            <>
-                                <Button type="link" size="small" icon={<CopyOutlined/>} onClick={() => void openCopy(row)}>
-                                    {t("复制")}</Button>
-                                <Button type="link" size="small" danger icon={<DeleteOutlined/>}
-                                        onClick={() => confirmRemove([row.key], t("文件"))}>
-                                    {t("common.delete")}</Button>
-                            </>
+                        {copyable && (
+                            <Button type="link" size="small" icon={<CopyOutlined/>} onClick={() => void openCopy(row)}>
+                                {t("复制")}</Button>
+                        )}
+                        {rowWritable && (
+                            <Button type="link" size="small" danger icon={<DeleteOutlined/>}
+                                    onClick={() => confirmRemove([row.key], t("文件"))}>
+                                {t("common.delete")}</Button>
                         )}
                     </Space>
-                ),
+                );
+            },
         },
     ];
 
@@ -605,7 +641,13 @@ const Browser: React.FC = () => {
             ) : (
                 <div className="toolbar">
                     <Tag icon={<EyeOutlined/>}>{t("只读")}</Tag>
-                    <span className="browser-readonly-tip">{t("你在这个桶里只有读取权限，可以下载和分享，不能上传、复制或删除")}</span>
+                    <span className="browser-readonly-tip">
+                        {writableList.length
+                            ? t("当前目录只能读，可以下载和分享；能上传、新建、删除的位置：{p1}", { p1: writableList.join("、") })
+                            : copyable
+                                ? t("你在这个桶里只有读取权限，可以下载、分享，或把文件复制到别的桶，不能在这里上传或删除")
+                                : t("你在这个桶里只有读取权限，可以下载和分享，不能上传、复制或删除")}
+                    </span>
                     <div className="toolbar-spacer"/>
                     <Input
                         allowClear
@@ -678,7 +720,7 @@ const Browser: React.FC = () => {
                 summary={() =>
                     truncated ? (
                         <Table.Summary.Row>
-                            <Table.Summary.Cell index={0} colSpan={5}>
+                            <Table.Summary.Cell index={0} colSpan={writable ? 6 : 5}>
                                 <div className="browser-more">
                                     <Button
                                         type="link"
@@ -733,7 +775,7 @@ const Browser: React.FC = () => {
                       style={{marginTop: 16}}>
                     <Form.Item label={t("目标存储桶")} name="targetBucket"
                                rules={[{required: true, message: t("请选择存储桶")}]}>
-                        <Select options={allBuckets.map((b) => ({value: b, label: b}))}/>
+                        <Select options={copyTargets.map((b) => ({value: b, label: b}))}/>
                     </Form.Item>
                     <Form.Item
                         label={t("目标路径")}
@@ -743,9 +785,12 @@ const Browser: React.FC = () => {
                     >
                         <Input placeholder="folder/name.txt"/>
                     </Form.Item>
-                    <Form.Item name="move" valuePropName="checked">
-                        <Checkbox>{t("完成后删除原文件（相当于移动）")}</Checkbox>
-                    </Form.Item>
+                    {/* 原文件删不了就不能移动；复制不需要原文件可写 */}
+                    {sourceWritable && (
+                        <Form.Item name="move" valuePropName="checked">
+                            <Checkbox>{t("完成后删除原文件（相当于移动）")}</Checkbox>
+                        </Form.Item>
+                    )}
                 </Form>
             </Modal>
         </div>

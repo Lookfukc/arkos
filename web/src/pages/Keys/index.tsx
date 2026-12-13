@@ -1,4 +1,4 @@
-import { Button, Card, Form, Input, Modal, Popconfirm, Select, Space, Switch, Table, Tag, Tooltip, Typography, message, type TableProps } from "antd";
+import { Alert, Button, Card, Form, Input, Modal, Popconfirm, Select, Space, Switch, Table, Tag, Tooltip, Typography, message, type TableProps } from "antd";
 import { CopyOutlined, KeyOutlined, PlusOutlined, ReloadOutlined } from "@ant-design/icons";
 import { useCallback, useEffect, useState } from "react";
 import bucketService from "@/api/service/bucketService";
@@ -10,7 +10,7 @@ import { useI18n } from "@/contexts/I18nContext";
 import type { AccessKey, Grant } from "@/types";
 import { copyText } from "@/utils";
 import { maxPermWithin } from "@/utils/grants";
-import { effectiveGrants, isSuperAdmin } from "@/utils/perm";
+import { canCreateKey, effectiveGrants, isSuperAdmin } from "@/utils/perm";
 import { formatTime } from "@/utils/time";
 import "../console.scss";
 
@@ -44,6 +44,8 @@ const Keys: React.FC = () => {
   // 普通用户签发的密钥不能超出自己的权限：给编辑器一份上限，选项就只在这份权限里
   const superUser = isSuperAdmin(me);
   const limits = superUser ? undefined : effectiveGrants(me);
+  // 一条授权都没有的普通用户签出来的密钥什么都做不了（后端也会拒），不给他「新建」
+  const canCreate = canCreateKey(me);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -245,10 +247,15 @@ const Keys: React.FC = () => {
         <Space>
           <Button icon={<ReloadOutlined />} onClick={() => void load()} loading={loading}>
             {t("common.refresh")}</Button>
-          <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>
-            {t("keys.new")}</Button>
+          {canCreate && (
+            <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>
+              {t("keys.new")}</Button>
+          )}
         </Space>
       </div>
+      {!canCreate && (
+        <Alert type="info" showIcon message={t("你还没有任何存储桶权限，先找管理员给你授权，再创建密钥")} style={{ marginBottom: 16 }} />
+      )}
       <Card>
         <Table<AccessKey>
           rowKey="accessKey"

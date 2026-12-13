@@ -296,6 +296,17 @@
   color: var(--tl-text-2);
 }
 
+// 存储桶列表里普通用户的「我的权限」：标签下面一行小字，列出这个桶里能写的位置
+.mine-places {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--tl-text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .browser-more {
   text-align: center;
 }

@@ -19,8 +19,9 @@ const authService = {
   logoutAll() {
     return http.post<null>(`${authApi}/logout-all`);
   },
-  profile() {
-    return http.get<Admin>(`${authApi}/profile`);
+  /** 当前用户的信息和最终生效的授权。silent 为 true 时失败不弹提示（后台悄悄同步用） */
+  profile(silent = false) {
+    return http.get<Admin>(`${authApi}/profile`, undefined, { _silent: silent });
   },
   /** 改密码。成功后服务端发还一套新的会话：当前登录继续可用，别处的登录全部作废 */
   changePassword(payload: { oldPassword: string; newPassword: string }) {
