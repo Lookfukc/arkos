@@ -5,11 +5,14 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -129,6 +132,7 @@ func run() error {
 	}
 	defer a.stop()
 
+	printStartup(log, os.Stdout, strings.EqualFold(cfg.LogFormat, "json"), newStartupInfo(cfg, version, a.consoleReady))
 	if a.password != "" {
 		log.Warn("已创建首个管理员，初始密码只在这一次启动日志里显示，请登录后立即修改",
 			"user", cfg.AdminUser, "password", a.password)
@@ -136,12 +140,126 @@ func run() error {
 	if !a.consoleReady {
 		log.Warn("控制台页面没有构建进来：在 web/ 目录里执行 npm install 和 npm run build 后重新编译。管理接口不受影响。")
 	}
-
-	log.Info("arkos 启动", "version", version, "data", cfg.DataDir, "region", cfg.Region)
 	return serve(log,
 		listener{name: "S3 数据口", addr: cfg.Address, handler: a.data},
 		listener{name: "管理口", addr: cfg.ConsoleAddress, handler: a.console},
 	)
+}
+
+// docsURL 是仓库地址，启动时打出来给运维看。
+const docsURL = "https://gitee.com/xie-fanlei/arkos"
+
+// startupInfo 是启动时打印给运维看的几项：服务刚起来时最先要找的就是这些。
+type startupInfo struct {
+	version     string
+	goVersion   string
+	apiURL      string // S3 数据口的对外地址
+	consoleURL  string // 管理口的地址
+	consoleNote string // 管理口的可达性说明，可以为空
+	dataDir     string
+	region      string
+}
+
+// newStartupInfo 按配置算出要打印的内容。
+// 地址是按监听地址推出来的：宿主机把端口映射成多少，程序自己不知道，以 docker run / compose 里的为准。
+// 设了 ARKOS_PUBLIC_URL 就显示它，那也是预签名链接开头的地址。
+func newStartupInfo(cfg *config.Config, version string, consoleReady bool) startupInfo {
+	info := startupInfo{
+		version:    version,
+		goVersion:  runtime.Version() + " " + runtime.GOOS + "/" + runtime.GOARCH,
+		apiURL:     cfg.PublicURL,
+		consoleURL: "http://" + displayAddr(cfg.ConsoleAddress),
+		dataDir:    cfg.DataDir,
+		region:     cfg.Region,
+	}
+	if info.apiURL == "" {
+		info.apiURL = "http://" + displayAddr(cfg.Address)
+	}
+	switch {
+	case !consoleReady:
+		info.consoleNote = "控制台页面没有构建进来，只有管理接口"
+	case isLoopback(listenHost(cfg.ConsoleAddress)):
+		info.consoleNote = "只监听本机，别的机器连不上：走 SSH 隧道或反向代理，在容器里要改成监听 :9001"
+	case isWildcard(listenHost(cfg.ConsoleAddress)):
+		info.consoleNote = "监听所有网卡，谁能打开取决于端口映射和防火墙"
+	}
+	return info
+}
+
+// displayAddr 把监听地址换成能直接贴进浏览器的写法：监听所有网卡时显示 127.0.0.1。
+func displayAddr(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	if isWildcard(host) {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port) // IPv6 字面量会自动带上方括号
+}
+
+// listenHost 取出监听地址里的主机部分；不是「主机:端口」的写法返回空串。
+func listenHost(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return ""
+	}
+	return host
+}
+
+func isWildcard(host string) bool {
+	return host == "" || net.ParseIP(host).IsUnspecified()
+}
+
+func isLoopback(host string) bool {
+	return strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
+}
+
+// printStartup 打印启动信息。text 格式打一块纯文本；json 格式下每一行都得能被解析，
+// 同样的内容并进一条日志。
+func printStartup(log *slog.Logger, w io.Writer, jsonFormat bool, info startupInfo) {
+	attrs := []any{
+		"version", info.version, "go", info.goVersion,
+		"api", info.apiURL, "console", info.consoleURL,
+		"data", info.dataDir, "region", info.region, "docs", docsURL,
+	}
+	if jsonFormat {
+		if info.consoleNote != "" {
+			attrs = append(attrs, "consoleNote", info.consoleNote)
+		}
+		log.Info("arkos 启动", attrs...)
+		return
+	}
+	console := info.consoleURL
+	if info.consoleNote != "" {
+		console += "（" + info.consoleNote + "）"
+	}
+	fmt.Fprintf(w, "arkos %s (%s)\n\n", info.version, info.goVersion)
+	for _, row := range [][2]string{
+		{"S3 接口", info.apiURL},
+		{"控制台", console},
+		{"文档", docsURL + "  （图文指南在 docs/guide.md）"},
+		{"数据目录", info.dataDir},
+		{"区域", info.region},
+	} {
+		fmt.Fprintf(w, "%s%s\n", padLabel(row[0]), row[1])
+	}
+	fmt.Fprintln(w)
+}
+
+// padLabel 把标签补到固定的显示宽度，让后面几行的值对齐。
+// 中文在终端里占两格，按字符数补空格会对不齐，所以按显示宽度算。
+func padLabel(label string) string {
+	const width = 10
+	n := 0
+	for _, r := range label {
+		if r > 0x2e7f { // 中文、日文、韩文的文字都从这个码位往上
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return label + ":" + strings.Repeat(" ", width-n)
 }
 
 type listener struct {
