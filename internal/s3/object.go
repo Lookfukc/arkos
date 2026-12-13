@@ -316,6 +316,12 @@ func deleteObjects(h *Handler, w http.ResponseWriter, r *http.Request, c *s3Req)
 	}
 	out := &DeleteResult{Xmlns: s3Namespace}
 	for _, o := range doc.Objects {
+		// 进门时只查到「这个桶上有写权限」为止，这里要对每个对象名再查一次授权前缀：
+		// 批量删除是整批一个请求，不逐个查的话，只被授权 imgs/ 的密钥能把整桶删光。
+		if !authorize(c.ak, actDeleteObject, c.bucket, o.Key, "") {
+			out.Error = append(out.Error, deleteErrorXML{Key: o.Key, Code: errAccessDenied.Code, Message: errAccessDenied.Message})
+			continue
+		}
 		err := h.e.DeleteObject(r.Context(), c.bucket, o.Key)
 		if err != nil {
 			out.Error = append(out.Error, deleteErrorXML{Key: o.Key, Code: asS3Error(err).Code, Message: asS3Error(err).Message})

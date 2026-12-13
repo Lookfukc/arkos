@@ -67,7 +67,8 @@ func authorize(k *store.AccessKey, action, bucket, key, prefix string) bool {
 				return true
 			}
 		case actDeleteObject:
-			// 批量删除没有单独的对象名：桶上有写权限即可；删单个对象仍要看前缀。
+			// 批量删除进门时没有单独的对象名：桶上有写权限即可放进来，
+			// 每个对象名由 deleteObjects 再查一次前缀；删单个对象在这里就要看前缀。
 			if key == "" || covers(g, key) {
 				return true
 			}

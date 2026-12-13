@@ -770,22 +770,7 @@ func TestDeleteObjects(t *testing.T) {
 	for _, k := range []string{"a", "b", "c"} {
 		mustDo(t, h, http.MethodPut, "/bkt/"+k, k, rwAK, rwSK, nil)
 	}
-	doc := func(quiet bool, keys ...string) string {
-		var b strings.Builder
-		b.WriteString("<Delete>")
-		if quiet {
-			b.WriteString("<Quiet>true</Quiet>")
-		}
-		for _, k := range keys {
-			fmt.Fprintf(&b, "<Object><Key>%s</Key></Object>", k)
-		}
-		b.WriteString("</Delete>")
-		return b.String()
-	}
-	md5Header := func(body string) map[string]string {
-		sum := md5.Sum([]byte(body))
-		return map[string]string{"Content-MD5": base64.StdEncoding.EncodeToString(sum[:])}
-	}
+	doc, md5Header := deleteDoc, md5HeaderOf
 
 	// 批量删除必须带 Content-MD5。
 	body := doc(false, "a", "b", "zzz")
@@ -812,6 +797,67 @@ func TestDeleteObjects(t *testing.T) {
 	}
 	wantError(t, do(t, h, http.MethodGet, "/bkt/c", "", rwAK, rwSK, nil), 404, "NoSuchKey")
 	wantError(t, do(t, h, http.MethodPost, "/nope?delete", doc(false, "a"), rwAK, rwSK, md5Header(doc(false, "a"))), 404, "NoSuchBucket")
+}
+
+// deleteDoc 拼一个批量删除的请求体；quiet 为 true 时服务端不回已删除的清单。
+func deleteDoc(quiet bool, keys ...string) string {
+	var b strings.Builder
+	b.WriteString("<Delete>")
+	if quiet {
+		b.WriteString("<Quiet>true</Quiet>")
+	}
+	for _, k := range keys {
+		fmt.Fprintf(&b, "<Object><Key>%s</Key></Object>", k)
+	}
+	b.WriteString("</Delete>")
+	return b.String()
+}
+
+// md5HeaderOf 算出 body 对应的 Content-MD5 头，批量删除必须带。
+func md5HeaderOf(body string) map[string]string {
+	sum := md5.Sum([]byte(body))
+	return map[string]string{"Content-MD5": base64.StdEncoding.EncodeToString(sum[:])}
+}
+
+// 只被授权某个前缀的密钥走批量删除时，前缀外的对象要逐个被拒，前缀内的照常删。
+func TestDeleteObjectsRespectsPrefix(t *testing.T) {
+	h := newTestHandler(t)
+	newBucket(t, h, "priv", false)
+	for _, k := range []string{"imgs/a.png", "imgs/sub/b.png", "secret.txt", "imgs-backup/c.png"} {
+		mustDo(t, h, http.MethodPut, "/priv/"+k, k, rwAK, rwSK, nil)
+	}
+	// 删单个对象本来就受前缀限制。
+	wantError(t, do(t, h, http.MethodDelete, "/priv/secret.txt", "", singleAK, singleSK, nil), 403, "AccessDenied")
+
+	// "imgs/" 罩不住 "imgs-backup/…"：结尾的斜杠是有意义的。
+	body := deleteDoc(false, "imgs/a.png", "secret.txt", "imgs-backup/c.png")
+	w := mustDo(t, h, http.MethodPost, "/priv?delete", body, singleAK, singleSK, md5HeaderOf(body))
+	var out DeleteResult
+	if err := xml.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("批量删除的响应不是 XML：%s", w.Body.String())
+	}
+	if len(out.Deleted) != 1 || out.Deleted[0].Key != "imgs/a.png" {
+		t.Errorf("前缀内的对象应当被删掉：%+v", out.Deleted)
+	}
+	var denied []string
+	for _, e := range out.Error {
+		if e.Code != "AccessDenied" {
+			t.Errorf("越界的对象应当报 AccessDenied，得到 %+v", e)
+		}
+		denied = append(denied, e.Key)
+	}
+	if strings.Join(denied, ",") != "secret.txt,imgs-backup/c.png" {
+		t.Errorf("被拒的对象不对：%v", denied)
+	}
+	// 被拒的对象原样还在，没被这次请求动过。
+	for _, k := range []string{"secret.txt", "imgs-backup/c.png", "imgs/sub/b.png"} {
+		mustDo(t, h, http.MethodGet, "/priv/"+k, "", rwAK, rwSK, nil)
+	}
+	wantError(t, do(t, h, http.MethodGet, "/priv/imgs/a.png", "", rwAK, rwSK, nil), 404, "NoSuchKey")
+
+	// 在这个桶上没有写权限的密钥：整批请求就进不来，不会走到逐个判定。
+	body = deleteDoc(false, "secret.txt")
+	wantError(t, do(t, h, http.MethodPost, "/priv?delete", body, roAK, roSK, md5HeaderOf(body)), 403, "AccessDenied")
 }
 
 // awsChunked 把 data 编成带逐片签名的 aws-chunked 请求体，并把相关的头配好。
