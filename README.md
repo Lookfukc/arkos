@@ -102,7 +102,7 @@ S3Client s3 = S3Client.builder()
         .build();
 ```
 
-预签名链接以 `ARKOS_PUBLIC_URL` 开头，要填成**客户端能访问到**的数据口地址，不要填容器内部地址。
+预签名链接以 `ARKOS_PUBLIC_URL` 开头，要填成**客户端能访问到**的数据口地址，不要填容器内部地址。前面有 HTTPS 反向代理时填 `https://` 开头的地址，见下面的 [HTTPS 与反向代理](#https-与反向代理)。
 
 ## 团队与权限
 
@@ -128,7 +128,7 @@ S3Client s3 = S3Client.builder()
 | `ARKOS_DATA_DIR` | `./data` | 数据目录，桶、对象、元数据都在这里 |
 | `ARKOS_ADDRESS` | `:9000` | 数据口的监听地址 |
 | `ARKOS_CONSOLE_ADDRESS` | `127.0.0.1:9001` | 管理口的监听地址。默认只有本机能连；要远程管理就改成 `:9001`（建议前面加 HTTPS）。镜像里默认是 `:9001`，对外是否开放由端口映射决定 |
-| `ARKOS_PUBLIC_URL` | 空 | 数据口的对外地址，预签名链接以它开头。留空则按请求里的 Host 推断 |
+| `ARKOS_PUBLIC_URL` | 空 | 数据口的对外地址，预签名链接和分片上传完成后返回的对象地址以它开头。前面有反向代理时填 `https://` 开头的地址；留空则按请求推断，端口按 arkos 自己监听的算，只适合客户端直连 |
 | `ARKOS_REGION` | `us-east-1` | 区域名，只用于展示。验签时以客户端签名里带的区域为准 |
 | `ARKOS_ADMIN_USER` | `admin` | 首次启动时创建的超级管理员账号 |
 | `ARKOS_ADMIN_PASSWORD` | 空 | 该超级管理员的密码。留空则随机生成，并在第一次启动的日志里打印一次 |
@@ -138,7 +138,7 @@ S3Client s3 = S3Client.builder()
 | `ARKOS_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
 | `ARKOS_LOG_FORMAT` | `text` | `text` / `json` |
 | `ARKOS_CORS_ORIGINS` | `*` | 数据口允许跨域的来源，逗号分隔 |
-| `ARKOS_TRUST_PROXY` | `false` | 放在反向代理后面时设为 `true`，日志和登录记录里才能拿到真实的客户端地址 |
+| `ARKOS_TRUST_PROXY` | `false` | 放在反向代理后面时设为 `true`：日志和登录记录里才能拿到真实的客户端地址，没填 `ARKOS_PUBLIC_URL` 时也靠它认出 HTTPS。打开后要保证外部无法绕过代理直连 arkos |
 
 ## 数据目录
 
@@ -167,7 +167,121 @@ S3Client s3 = S3Client.builder()
 - **审计。** 登录日志和操作日志保留 180 天，可以在控制台里查看。
 - **探活。** 两个口的 `/healthz` 只返回 `ok`，不带任何版本或配置信息。
 
-需要你自己补上的一环：arkos 本身不提供 HTTPS。密钥、令牌、对象内容在网络上是明文的，对外的数据口请放在 TLS 反向代理后面，管理口不要直接暴露。
+arkos 本身不提供 HTTPS，对外的数据口和控制台都要放在 TLS 反向代理后面，做法见下一节。不这样做的话，密钥、令牌、对象内容在网络上是明文的。
+
+## HTTPS 与反向代理
+
+HTTPS 由前面的反向代理（Nginx、Caddy、云负载均衡等）来做：代理终结 TLS，再按 HTTP 转给 arkos 的两个口。数据口走 HTTPS 不影响 S3 接口，预签名链接照样能用。
+
+**Nginx**：数据口和控制台各配一个站点。
+
+```nginx
+# 数据口：给程序和预签名链接用
+server {
+    listen 443 ssl;
+    server_name files.example.com;
+
+    ssl_certificate     /etc/nginx/certs/example.com.fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/example.com.key;
+
+    # 不限上传大小；请求体不先落到 Nginx 的磁盘上，直接流给 arkos
+    client_max_body_size 0;
+    proxy_request_buffering off;
+
+    # Nginx 默认两次读写之间最多等 60 秒，大文件传到一半容易被断开
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+
+    location / {
+        # 结尾不要带 /，请求路径和查询串会原样转给 arkos
+        proxy_pass http://127.0.0.1:9000;
+        # Host 必须原样传过去：客户端的签名里有 Host，改了会验签失败（403）
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+
+# 控制台：给登录控制台的人用
+server {
+    listen 443 ssl;
+    server_name console.example.com;
+
+    ssl_certificate     /etc/nginx/certs/example.com.fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/example.com.key;
+
+    # 控制台上传是按 16 MB 分片传的，Nginx 默认只接受 1 MB 的请求体
+    client_max_body_size 0;
+
+    location / {
+        proxy_pass http://127.0.0.1:9001;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+**Caddy**：会自己申请和续期证书（域名要能解析到这台机器，并且这台机器能访问 Let's Encrypt），默认就把 Host 原样传给后端并带上转发头，不用另外配置。
+
+```
+files.example.com {
+    reverse_proxy 127.0.0.1:9000
+}
+
+console.example.com {
+    reverse_proxy 127.0.0.1:9001
+}
+```
+
+只在局域网里用、没有公网域名时，两个站点里各加一行 `tls internal`，改用 Caddy 自己签发的证书；它的根证书在容器里的 `/data/caddy/pki/authorities/local/root.crt`，浏览器要先信任它。
+
+**arkos 这边**改 `docker-compose.yml` 里的三处。两个口只绑在本机回环地址，由同一台机器上的代理对外提供服务：
+
+```yaml
+services:
+  arkos:
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    environment:
+      ARKOS_PUBLIC_URL: "https://files.example.com"
+      ARKOS_TRUST_PROXY: "true"
+```
+
+**代理也跑在容器里**（比如 Nginx 也是用 Docker 起的）：把它和 arkos 放进同一个网络，arkos 不需要再映射端口。这时 `location /` 要换成下面这样。多出来的前两行是为了让 Nginx 按需重新解析 `arkos` 的地址：直接写 `proxy_pass http://arkos:9000;` 的话，Nginx 只在启动时解析一次，arkos 容器重建后地址变了，它还连着旧地址，一直返回 502，直到 Nginx 也重启。
+
+```nginx
+location / {
+    resolver 127.0.0.11 valid=10s ipv6=off;
+    set $upstream http://arkos:9000;
+    proxy_pass $upstream;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+`127.0.0.11` 是 Docker 内置的 DNS。数据口站点用 `9000`，控制台站点换成 `9001`。Caddy 每次连接都会重新解析，不需要这样改。
+
+**要对上的几处**
+
+- **`ARKOS_PUBLIC_URL` 要填。** 留空时 arkos 按请求推断数据口的地址，端口按它自己监听的 `9000` 算，只适合客户端直连 arkos 的情况。前面有代理，对外的地址和端口只有你知道，必须填。填的域名、代理上的域名、客户端配置的 endpoint 三者是同一个：预签名链接的签名里带着 Host，客户端用哪个地址签名，代理就得把那个 Host 原样传给 arkos。
+- **证书要受信任。** 自签证书浏览器要手动信任一次，SDK 和命令行工具会报错。`curl -k`、`mc --insecure` 只适合调试。
+- **时间要准。** 客户端和服务器的时间差不能超过 15 分钟，否则返回 403 `RequestTimeTooSkewed`。
+- **打开 `ARKOS_TRUST_PROXY` 之后，外部不能再直连 arkos。** `X-Forwarded-For`、`X-Forwarded-Proto` 只是请求头，谁都能写。arkos 一律相信它们，所以要靠端口映射和防火墙保证只有代理能连到 arkos。
+- **服务器在中国大陆时，域名走 443 端口对外服务需要 ICP 备案。**
+
+**上线后自查**
+
+```bash
+# 数据口上没有任何页面：返回 403
+curl -i https://files.example.com/
+# 健康检查：返回 200，正文是 ok
+curl -i https://files.example.com/healthz
+```
+
+再到控制台里看三处：「概览」页的 S3 地址是 `https://` 开头；分享一个文件，链接是 `https://` 开头，在浏览器里打开没有「不安全」或混合内容的警告；「登录日志」里的来源地址是访问者的地址，不是代理的地址。最后用 `mc` 或 SDK 把 endpoint 换成 `https://` 地址，上传、下载各试一次。
 
 ## 已知限制
 
@@ -175,6 +289,7 @@ S3Client s3 = S3Client.builder()
 - **授权只到「桶 + 前缀」。** 没有 STS 临时凭证和策略 JSON；「全部桶」只能整桶授权，不能带前缀。配额只能按桶设，不能按用户或用户组设。
 - **角色只有两种。** 超级管理员和普通用户，不能自定义角色。
 - **CORS 是全局的。** 不能按桶配置。
+- **没有内置 HTTPS。** 由反向代理终结 TLS，见 [HTTPS 与反向代理](#https-与反向代理)。
 
 ## 从源码构建
 

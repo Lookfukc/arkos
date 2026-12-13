@@ -91,6 +91,8 @@ func newApp(ctx context.Context, cfg *config.Config, version string, log *slog.L
 	// 控制台的分享链接用这个内部身份签名：它只能签预签名链接，做不了别的。
 	ak, sk := adm.PresignIdentity()
 	data.SetPresignKey(ak, sk)
+	// 分片上传完成后要把对象的完整地址告诉客户端：数据口在反向代理后面时，按对外地址给。
+	data.SetPublicURL(cfg.PublicURL, cfg.TrustProxy)
 
 	// 后台清理（过期的会话、旧日志）跟着 ctx 走；退出时先等它停下，再关库。
 	hctx, stopHousekeeping := context.WithCancel(ctx)

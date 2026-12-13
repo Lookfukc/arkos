@@ -36,6 +36,11 @@ type Handler struct {
 	// presignAK 非空时是管理口登记的内部身份：只用来给预签名链接签名，不进密钥表，
 	// 拿它做的普通签名请求一律拒绝。
 	presignAK, presignSK string
+
+	// publicURL 非空时是数据口的对外地址（ARKOS_PUBLIC_URL），响应里要给出对象的完整地址时以它开头；
+	// 没配时按请求推断协议，trustProxy 为真才相信反向代理传来的 X-Forwarded-Proto。
+	publicURL  string
+	trustProxy bool
 }
 
 // New 建一个 S3 数据口。corsOrigins 为空时不发任何跨域许可头。
@@ -50,6 +55,36 @@ func New(e *store.Engine, region string, corsOrigins []string, log *slog.Logger)
 // 它拥有全部桶的权限，但除了签名过的预签名 URL 之外什么都做不了。要在开始提供服务前调用。
 func (h *Handler) SetPresignKey(accessKey, secretKey string) {
 	h.presignAK, h.presignSK = accessKey, secretKey
+}
+
+// SetPublicURL 登记数据口的对外地址：publicURL 是 ARKOS_PUBLIC_URL（留空表示按请求推断），
+// trustProxy 表示服务只能经反向代理访问、可以相信它传来的 X-Forwarded-Proto。要在开始提供服务前调用。
+func (h *Handler) SetPublicURL(publicURL string, trustProxy bool) {
+	h.publicURL, h.trustProxy = strings.TrimRight(publicURL, "/"), trustProxy
+}
+
+// RequestScheme 判断客户端访问本服务用的是 http 还是 https。
+// 本服务自己只说明文 HTTP：TLS 在前面的反向代理上终结，协议由它用 X-Forwarded-Proto 传过来。
+// 这个头谁都能写，所以只在 trustProxy 为真（只能经代理访问到本服务）时才认；经过多层代理时取第一段。
+func RequestScheme(r *http.Request, trustProxy bool) string {
+	if r.TLS != nil {
+		return "https"
+	}
+	if trustProxy {
+		first, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
+		if strings.EqualFold(strings.TrimSpace(first), "https") {
+			return "https"
+		}
+	}
+	return "http"
+}
+
+// externalBase 给出客户端访问数据口的基址（带协议，结尾不带斜杠）：配了对外地址就用它，否则按请求推断。
+func (h *Handler) externalBase(r *http.Request) string {
+	if h.publicURL != "" {
+		return h.publicURL
+	}
+	return RequestScheme(r, h.trustProxy) + "://" + r.Host
 }
 
 // s3Req 是一个请求解析出来的东西，各处理函数共用。

@@ -26,6 +26,12 @@ func newTestApp(t *testing.T) (*app, *config.Config) {
 		DataDir: t.TempDir(), Address: "127.0.0.1:0", ConsoleAddress: "127.0.0.1:0",
 		Region: "us-east-1", AdminUser: "admin", AccessTTL: time.Hour, RefreshTTL: 24 * time.Hour,
 	}
+	return newTestAppWith(t, cfg), cfg
+}
+
+// newTestAppWith 按给定的配置装配出一个 arkos，用的装配和 main 完全相同。
+func newTestAppWith(t *testing.T, cfg *config.Config) *app {
+	t.Helper()
 	// 只在测试失败时才会看到这里的输出，所以把服务端的内部错误直接打到 stderr，方便定位。
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
 	a, err := newApp(context.Background(), cfg, "test", log)
@@ -33,12 +39,18 @@ func newTestApp(t *testing.T) (*app, *config.Config) {
 		t.Fatal(err)
 	}
 	t.Cleanup(a.stop)
-	return a, cfg
+	return a
 }
 
 func send(t *testing.T, req *http.Request) (int, string) {
 	t.Helper()
-	resp, err := http.DefaultClient.Do(req)
+	return sendBy(t, http.DefaultClient, req)
+}
+
+// sendBy 用给定的客户端发请求，返回状态码和正文。
+func sendBy(t *testing.T, cli *http.Client, req *http.Request) (int, string) {
+	t.Helper()
+	resp, err := cli.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,6 +64,11 @@ func send(t *testing.T, req *http.Request) (int, string) {
 
 // api 调管理接口：body 为空表示不带请求体，token 为空表示不登录。
 func api(t *testing.T, base, method, path, token string, body any) (int, map[string]json.RawMessage) {
+	t.Helper()
+	return apiBy(t, http.DefaultClient, base, method, path, token, body)
+}
+
+func apiBy(t *testing.T, cli *http.Client, base, method, path, token string, body any) (int, map[string]json.RawMessage) {
 	t.Helper()
 	var rd io.Reader
 	if body != nil {
@@ -69,7 +86,7 @@ func api(t *testing.T, base, method, path, token string, body any) (int, map[str
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	status, text := send(t, req)
+	status, text := sendBy(t, cli, req)
 	var env map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(text), &env); err != nil {
 		t.Fatalf("%s %s：管理接口的响应不是 JSON（%d）：%s", method, path, status, text)
@@ -80,7 +97,12 @@ func api(t *testing.T, base, method, path, token string, body any) (int, map[str
 // signIn 登录并完成首次改密码，返回能正常使用的访问令牌。
 func signIn(t *testing.T, base, user, password string) string {
 	t.Helper()
-	status, env := api(t, base, http.MethodPost, "/api/v1/auth/login", "", map[string]string{"username": user, "password": password})
+	return signInBy(t, http.DefaultClient, base, user, password)
+}
+
+func signInBy(t *testing.T, cli *http.Client, base, user, password string) string {
+	t.Helper()
+	status, env := apiBy(t, cli, base, http.MethodPost, "/api/v1/auth/login", "", map[string]string{"username": user, "password": password})
 	if status != http.StatusOK {
 		t.Fatalf("登录失败（%d）：%s", status, env["msg"])
 	}
@@ -94,7 +116,7 @@ func signIn(t *testing.T, base, user, password string) string {
 	if !vo.MustChangePwd {
 		return vo.AccessToken
 	}
-	status, env = api(t, base, http.MethodPut, "/api/v1/auth/password", vo.AccessToken,
+	status, env = apiBy(t, cli, base, http.MethodPut, "/api/v1/auth/password", vo.AccessToken,
 		map[string]string{"oldPassword": password, "newPassword": password + "-changed"})
 	if status != http.StatusOK {
 		t.Fatalf("改初始密码失败（%d）：%s", status, env["msg"])

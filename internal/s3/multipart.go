@@ -106,8 +106,9 @@ func completeMultipartUpload(h *Handler, w http.ResponseWriter, r *http.Request,
 	if err != nil {
 		return fromStore(err)
 	}
+	// 地址按路径形式给（/桶/对象名），对象名里的 / 原样保留，和客户端请求时用的地址一致。
 	return writeXML(w, http.StatusOK, &CompleteMultipartUploadResult{
-		Xmlns: s3Namespace, Location: "http://" + r.Host + "/" + c.bucket + "/" + uriEncode(c.key, true),
+		Xmlns: s3Namespace, Location: h.externalBase(r) + "/" + c.bucket + "/" + uriEncode(c.key, false),
 		Bucket: c.bucket, Key: c.key, ETag: quoteETag(obj.ETag),
 	})
 }

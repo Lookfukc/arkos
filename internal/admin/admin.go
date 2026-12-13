@@ -26,6 +26,7 @@ import (
 
 	"arkos/internal/config"
 	"arkos/internal/httpx"
+	"arkos/internal/s3"
 	"arkos/internal/store"
 )
 
@@ -247,10 +248,7 @@ func (s *Server) s3URL(c *gin.Context) string {
 	if s.cfg.PublicURL != "" {
 		return s.cfg.PublicURL
 	}
-	scheme := "http"
-	if c.Request.TLS != nil || (s.cfg.TrustProxy && c.GetHeader("X-Forwarded-Proto") == "https") {
-		scheme = "https"
-	}
+	scheme := s3.RequestScheme(c.Request, s.cfg.TrustProxy)
 	host := c.Request.Host
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/xml"
@@ -655,6 +656,87 @@ func parseUpload(t *testing.T, w *httptest.ResponseRecorder) string {
 		t.Fatalf("创建分片上传的响应不对：%s %v", w.Body.String(), err)
 	}
 	return out.UploadID
+}
+
+// completeOnce 建一个分片上传、传一片、完成，返回响应里的 Location。
+func completeOnce(t *testing.T, h *Handler, key string, hdr map[string]string) string {
+	t.Helper()
+	target := keyURL("big", key)
+	id := parseUpload(t, mustDo(t, h, http.MethodPost, target+"?uploads", "", rwAK, rwSK, nil))
+	w := putBytes(t, h, fmt.Sprintf("%s?uploadId=%s&partNumber=1", target, id), []byte("part"), rwAK, rwSK, nil)
+	etag := w.Header().Get("ETag")
+	if w.Code != 200 || etag == "" {
+		t.Fatalf("上传分片不对：%d %s", w.Code, w.Body.String())
+	}
+	w = mustDo(t, h, http.MethodPost, target+"?uploadId="+id,
+		`<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>`+etag+`</ETag></Part></CompleteMultipartUpload>`, rwAK, rwSK, hdr)
+	var cr CompleteMultipartUploadResult
+	if err := xml.Unmarshal(w.Body.Bytes(), &cr); err != nil {
+		t.Fatalf("完成上传的响应不对：%s %v", w.Body.String(), err)
+	}
+	return cr.Location
+}
+
+func TestCompleteMultipartUploadLocation(t *testing.T) {
+	const (
+		key  = "dir/a b.bin"
+		path = "/big/dir/a%20b.bin"
+	)
+	forward := map[string]string{"X-Forwarded-Proto": "https, http"}
+	cases := []struct {
+		name      string
+		publicURL string
+		trust     bool
+		hdr       map[string]string
+		want      string
+	}{
+		{name: "没配对外地址", want: "http://s3.test" + path},
+		{name: "配了对外地址", publicURL: "https://files.example.com/", want: "https://files.example.com" + path},
+		{name: "信任代理时按转发的协议头判断", trust: true, hdr: forward, want: "https://s3.test" + path},
+		{name: "不信任代理时不认转发的协议头", hdr: forward, want: "http://s3.test" + path},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHandler(t)
+			newBucket(t, h, "big", false)
+			h.SetPublicURL(tc.publicURL, tc.trust)
+			if got := completeOnce(t, h, key, tc.hdr); got != tc.want {
+				t.Fatalf("Location = %q，want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRequestScheme(t *testing.T) {
+	cases := []struct {
+		name  string
+		tls   bool
+		trust bool
+		proto string
+		want  string
+	}{
+		{name: "明文直连", want: "http"},
+		{name: "自己终结 TLS", tls: true, want: "https"},
+		{name: "信任代理且代理说是 https", trust: true, proto: "https", want: "https"},
+		{name: "大小写和首尾空白不敏感", trust: true, proto: " HTTPS ", want: "https"},
+		{name: "多层代理取第一段", trust: true, proto: "https, http", want: "https"},
+		{name: "信任代理但代理说是 http", trust: true, proto: "http", want: "http"},
+		{name: "不信任代理", proto: "https", want: "http"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "http://s3.test/", nil)
+			if tc.tls {
+				r.TLS = &tls.ConnectionState{}
+			}
+			if tc.proto != "" {
+				r.Header.Set("X-Forwarded-Proto", tc.proto)
+			}
+			if got := RequestScheme(r, tc.trust); got != tc.want {
+				t.Fatalf("RequestScheme = %q，want %q", got, tc.want)
+			}
+		})
+	}
 }
 
 func TestMultipartUpload(t *testing.T) {
