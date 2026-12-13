@@ -216,7 +216,7 @@ const Keys: React.FC = () => {
             {t("common.edit")}</Button>
           <Popconfirm
             title={t("确认删除该访问密钥？")}
-            description={t("删除后该密钥将立即失效。")}
+            description={t("删除后该密钥将立即失效")}
             okText={t("common.delete")}
             okButtonProps={{ danger: true }}
             cancelText={t("common.cancel")}
@@ -282,7 +282,7 @@ const Keys: React.FC = () => {
           <Form.Item
             label={t("common.name")}
             name="name"
-            extra={t("用于标识调用方，例如 media-service、backup-job。")}
+            extra={t("用于标识调用方，例如 media-service、backup-job")}
             rules={[{ max: 64, message: t("名称最多 64 个字") }]}
           >
             <Input placeholder={t("用途说明")} />
@@ -291,9 +291,14 @@ const Keys: React.FC = () => {
             <GrantEditor buckets={buckets} allowAdmin={superUser} limits={limits} />
           </Form.Item>
           <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: -8 }}>
-            {t("只读：能列出和下载。读写：还能上传、删除。")}
-            {superUser && t("管理：全部存储桶的全部权限，包括建桶和删桶。")}
-            {!superUser && t("一条授权都没有的密钥什么都做不了。")}
+            {t("只读：能列出和下载；读写：还能上传、删除")}
+            {superUser && t("；管理：全部存储桶的全部权限，包括建桶和删桶")}
+            {!superUser && (
+              <>
+                <br />
+                {t("一条授权都没有的密钥什么都做不了")}
+              </>
+            )}
           </Typography.Paragraph>
           <Space size={16} align="start">
             <Form.Item label={t("有效期")} name="expiryKind">
@@ -336,7 +341,7 @@ const Keys: React.FC = () => {
         width={560}
       >
         <Typography.Paragraph type="warning">
-          {t("私钥（SecretKey）只显示这一次，关掉这个窗口就再也看不到了。现在就复制到程序的配置里。")}</Typography.Paragraph>
+          {t("私钥（SecretKey）只显示这一次，关掉这个窗口就再也看不到了；现在就复制到程序的配置里")}</Typography.Paragraph>
         {created && (
           <div className="secret-box">
             <div className="secret-row">

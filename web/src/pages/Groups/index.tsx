@@ -159,7 +159,7 @@ const Groups: React.FC = () => {
             {t("common.edit")}</Button>
           <Popconfirm
             title={t("确认删除用户组「{p1}」？", { p1: row.name })}
-            description={t("删除后成员将失去该组权限，名下超出剩余权限的访问密钥将被停用。")}
+            description={t("删除后成员将失去该组权限，名下超出剩余权限的访问密钥将被停用")}
             okText={t("common.delete")}
             okButtonProps={{ danger: true }}
             cancelText={t("common.cancel")}
@@ -202,7 +202,7 @@ const Groups: React.FC = () => {
             showTotal: (total) => t("共 {total} 条", { total: total }),
           }}
           scroll={{ x: 1100 }}
-          locale={{ emptyText: t("还没有用户组。适合「所有人都只能读某个桶」「运维组能写某个目录」这类共用权限") }}
+          locale={{ emptyText: t("还没有用户组，适合放「所有人都只能读某个桶」「运维组能写某个目录」这类共用权限") }}
         />
       </Card>
 

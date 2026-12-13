@@ -300,7 +300,7 @@ const Browser: React.FC = () => {
         const hasFolder = keys.some(isDir);
         Modal.confirm({
             title: t("删除{what}", { what: what }),
-            content: t("{p1}删除后找不回来。确定吗？", { p1: hasFolder ? t("选中的文件夹会连同里面的内容一起删除，") : "" }),
+            content: t("{p1}删除后找不回来，确定吗？", { p1: hasFolder ? t("选中的文件夹会连同里面的内容一起删除，") : "" }),
             okText: t("common.delete"),
             okButtonProps: {danger: true},
             cancelText: t("common.cancel"),
@@ -361,7 +361,7 @@ const Browser: React.FC = () => {
                     ? t("公开直链已复制（永久有效，无需签名）")
                     : kind === "VIEW"
                         ? t("浏览链接已复制（浏览器打开可直接查看）")
-                        : t("链接已复制。到期之前，谁拿到都能用"),
+                        : t("链接已复制，到期之前谁拿到都能用"),
             );
         } else {
             Modal.info({
@@ -543,7 +543,7 @@ const Browser: React.FC = () => {
                     {info?.publicRead && (
                         <span className="browser-public-tip">
                             <Tag color="blue" style={{ marginInlineEnd: 0 }}>{t("common.publicRead")}</Tag>
-                            <span>{t("这个桶里的文件不签名也能下载，别放不想公开的东西。")}</span>
+                            <span>{t("这个桶里的文件不签名也能下载，别放不想公开的东西")}</span>
                         </span>
                     )}
                 </div>
@@ -600,12 +600,12 @@ const Browser: React.FC = () => {
                         role="button"
                         tabIndex={0}
                     >
-                        {t("把文件或文件夹拖到这里上传，或点这里选择文件。同名文件会被覆盖。")}</div>
+                        {t("把文件或文件夹拖到这里上传，或点这里选择文件，同名文件会被覆盖")}</div>
                 </>
             ) : (
                 <div className="toolbar">
                     <Tag icon={<EyeOutlined/>}>{t("只读")}</Tag>
-                    <span className="browser-readonly-tip">{t("你在这个桶里只有读取权限，可以下载和分享，不能上传、复制或删除。")}</span>
+                    <span className="browser-readonly-tip">{t("你在这个桶里只有读取权限，可以下载和分享，不能上传、复制或删除")}</span>
                     <div className="toolbar-spacer"/>
                     <Input
                         allowClear
@@ -672,8 +672,8 @@ const Browser: React.FC = () => {
                     emptyText: search
                         ? t("没有匹配的文件")
                         : writable
-                            ? t("这个目录是空的。把文件拖到上面那块，或者点「上传文件」")
-                            : t("这个目录是空的。"),
+                            ? t("这个目录是空的，把文件拖到上面那块，或者点「上传文件」")
+                            : t("这个目录是空的"),
                 }}
                 summary={() =>
                     truncated ? (
@@ -738,7 +738,7 @@ const Browser: React.FC = () => {
                     <Form.Item
                         label={t("目标路径")}
                         name="targetKey"
-                        extra={t("目标位置已有同名文件时会被覆盖。")}
+                        extra={t("目标位置已有同名文件时会被覆盖")}
                         rules={[{required: true, whitespace: true, message: t("请输入目标路径")}]}
                     >
                         <Input placeholder="folder/name.txt"/>

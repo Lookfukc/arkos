@@ -309,7 +309,7 @@ const Preview: React.FC<Props> = ({ object, onClose }) => {
           label: s.name,
           children: (
             <div className="preview-sheet-wrap">
-              {s.truncated && <div className="preview-sheet-tip">{t("表格行数较多，仅预览前 {MAX_SHEET_ROWS} 行，完整数据请下载查看。", { MAX_SHEET_ROWS: MAX_SHEET_ROWS })}</div>}
+              {s.truncated && <div className="preview-sheet-tip">{t("表格行数较多，仅预览前 {MAX_SHEET_ROWS} 行，完整数据请下载查看", { MAX_SHEET_ROWS: MAX_SHEET_ROWS })}</div>}
               <table className="preview-sheet-table">
                 <tbody>
                   {s.rows.map((row, ri) => (

@@ -52,9 +52,9 @@ const ChangePassword: React.FC = () => {
         <h2 className="standalone-title">{t("修改密码")}</h2>
         {forced ? (
           <p className="standalone-tip">
-            {t("这是首次登录，或者密码刚被重置。设置一个新密码后才能继续使用控制台。")}</p>
+            {t("这是首次登录，或者密码刚被重置；设置一个新密码后才能继续使用控制台")}</p>
         ) : (
-          <p className="standalone-tip">{t("修改成功后，其它设备上的登录会全部失效，需要重新登录。")}</p>
+          <p className="standalone-tip">{t("修改成功后，其它设备上的登录会全部失效，需要重新登录")}</p>
         )}
         <Form onFinish={onFinish} autoComplete="off" layout="vertical" requiredMark={false}>
           <Form.Item

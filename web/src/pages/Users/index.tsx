@@ -254,7 +254,7 @@ const Users: React.FC = () => {
           {me?.id !== row.id && (
             <Popconfirm
               title={t("确认删除用户「{p1}」？", { p1: row.userName })}
-              description={t("删除后该用户的所有会话将立即失效，名下访问密钥将一并删除。")}
+              description={t("删除后该用户的所有会话将立即失效，名下访问密钥将一并删除")}
               okText={t("common.delete")}
               okButtonProps={{ danger: true }}
               cancelText={t("common.cancel")}
@@ -272,12 +272,11 @@ const Users: React.FC = () => {
   const grantEditor = (
     <>
       <Form.Item label={t("直接授权")} style={{ marginBottom: 8 }}>
-        <GrantEditor buckets={buckets} allowAdmin={false} emptyText={t("没有直接授权。也可以之后把他加进用户组，权限取两边的并集。")} />
+        <GrantEditor buckets={buckets} allowAdmin={false} emptyText={t("没有直接授权，也可以之后把他加进用户组，权限取两边的并集")} />
       </Form.Item>
       <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: -8 }}>
-        {t("只读：能在控制台里看到、下载。读写：还能上传、删除、新建文件夹。按前缀授权可以只放开桶里的某一段，比如")}{" "}
+        {t("只读：能在控制台里看到、下载；读写：还能上传、删除、新建文件夹；按前缀授权可以只放开桶里的某一段，比如")}{" "}
         <span className="mono">photos/public/</span>
-        {t("。")}
       </Typography.Paragraph>
     </>
   );
@@ -344,7 +343,7 @@ const Users: React.FC = () => {
           <Form.Item
             label={t("登录名")}
             name="userName"
-            extra={t("3–32 位小写字母、数字、点、下划线或短横线，以字母或数字开头，创建后不可修改。")}
+            extra={t("3–32 位小写字母、数字、点、下划线或短横线，以字母或数字开头，创建后不可修改")}
             normalize={(v: string) => v.trim().toLowerCase()}
             rules={[
               { required: true, message: t("请输入登录名") },
@@ -356,7 +355,7 @@ const Users: React.FC = () => {
           <Form.Item
             label={t("初始密码")}
             name="password"
-            extra={t("至少 8 位字符，首次登录须修改密码。")}
+            extra={t("至少 8 位字符，首次登录须修改密码")}
             rules={[
               { required: true, message: t("请输入初始密码") },
               { min: 8, message: t("密码至少 8 位") },
@@ -397,7 +396,7 @@ const Users: React.FC = () => {
           <Form.Item
             label={t("角色")}
             name="role"
-            extra={me?.id === editing?.id ? t("不能修改自己的角色。") : undefined}
+            extra={me?.id === editing?.id ? t("不能修改自己的角色") : undefined}
           >
             <Radio.Group
               disabled={me?.id === editing?.id}
@@ -409,7 +408,7 @@ const Users: React.FC = () => {
           </Form.Item>
           {editRole === "user" && grantEditor}
           <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
-            {t("收紧授权以后，这个用户名下超出范围的访问密钥会被自动停用；超级管理员的角色不受授权限制。")}</Typography.Paragraph>
+            {t("收紧授权以后，这个用户名下超出范围的访问密钥会被自动停用；超级管理员的角色不受授权限制")}</Typography.Paragraph>
         </Form>
       </Modal>
 
@@ -427,7 +426,7 @@ const Users: React.FC = () => {
         destroyOnHidden
       >
         <Typography.Paragraph type="secondary" style={{ marginTop: 16 }}>
-          {t("重置后对方的登录全部失效，下次登录要先改密码。")}</Typography.Paragraph>
+          {t("重置后对方的登录全部失效，下次登录要先改密码")}</Typography.Paragraph>
         <Form form={resetForm} layout="vertical" requiredMark={false} onFinish={(v) => void onReset(v)}>
           <Form.Item
             label={t("新密码")}

@@ -123,7 +123,7 @@ const Buckets: React.FC = () => {
   const onDelete = (row: Bucket) => {
     Modal.confirm({
       title: t("删除存储桶「{p1}」", { p1: row.name }),
-      content: t("桶里有文件时删不掉。确定删除吗？"),
+      content: t("桶里有文件时删不掉，确定删除吗？"),
       okText: t("common.delete"),
       okButtonProps: { danger: true },
       cancelText: t("common.cancel"),
@@ -137,7 +137,7 @@ const Buckets: React.FC = () => {
         if (res?.code === 409) {
           Modal.confirm({
             title: t("存储桶「{p1}」里还有文件", { p1: row.name }),
-            content: t("要连里面的文件一起删除吗？删掉以后找不回来。"),
+            content: t("要连里面的文件一起删除吗？删掉以后找不回来"),
             okText: t("连文件一起删除"),
             okButtonProps: { danger: true },
             cancelText: t("common.cancel"),
@@ -343,7 +343,7 @@ const Buckets: React.FC = () => {
           }}
           // 各列写死宽度，名称列吃掉剩余空间；窗口太窄时才出现横向滚动
           scroll={{ x: "max-content" }}
-          locale={{ emptyText: superUser ? t("还没有存储桶，点右上角新建一个") : t("还没有你能访问的存储桶。找管理员给你授权，或者把你加进用户组") }}
+          locale={{ emptyText: superUser ? t("还没有存储桶，点右上角新建一个") : t("还没有你能访问的存储桶，找管理员给你授权，或者把你加进用户组") }}
         />
       </Card>
 
@@ -368,7 +368,7 @@ const Buckets: React.FC = () => {
           <Form.Item
             label={t("common.name")}
             name="name"
-            extra={t("创建后不能修改名称。")}
+            extra={t("创建后不能修改名称")}
             rules={[
               { required: true, message: t("请输入存储桶名称") },
               { validator: (_, value: string) => (nameError(value) ? Promise.reject(new Error(nameError(value)!)) : Promise.resolve()) },
@@ -399,7 +399,7 @@ const Buckets: React.FC = () => {
         </Form>
         {quotaTarget && quotaTarget.size > 0 && (
           <div style={{ color: "var(--tl-text-faint)", fontSize: 12 }}>
-            {t("这个桶现在用了 {p1}。把配额调到比已用空间还小不会删文件，只是不能再往里放新文件。", { p1: formatSize(quotaTarget.size) })}</div>
+            {t("这个桶现在用了 {p1}；把配额调到比已用空间还小不会删文件，只是不能再往里放新文件", { p1: formatSize(quotaTarget.size) })}</div>
         )}
       </Modal>
     </div>
