@@ -14,6 +14,7 @@ const Browser = lazy(() => import("@/pages/Browser"));
 const Keys = lazy(() => import("@/pages/Keys"));
 const Users = lazy(() => import("@/pages/Users"));
 const Groups = lazy(() => import("@/pages/Groups"));
+const Nodes = lazy(() => import("@/pages/Nodes"));
 const LoginLogs = lazy(() => import("@/pages/LoginLogs"));
 const OpLogs = lazy(() => import("@/pages/OpLogs"));
 const ChangePassword = lazy(() => import("@/pages/ChangePassword"));
@@ -34,6 +35,7 @@ const router = createBrowserRouter([
       { path: "keys", element: <Keys /> },
       { path: "users", element: <SuperRoute><Users /></SuperRoute> },
       { path: "groups", element: <SuperRoute><Groups /></SuperRoute> },
+      { path: "nodes", element: <SuperRoute><Nodes /></SuperRoute> },
       { path: "logins", element: <LoginLogs /> },
       { path: "ops", element: <OpLogs /> },
     ],

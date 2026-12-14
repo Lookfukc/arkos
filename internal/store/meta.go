@@ -347,8 +347,17 @@ type Meta interface {
 	ChunksOnNode(ctx context.Context, node, after string, limit int) ([]string, error)
 	// PlacedOn 判断名册里是否登记着「块 id 存放在 node 上」。
 	PlacedOn(ctx context.Context, id, node string) (bool, error)
+	// ClusterHealth 统计集群里的数据块健康状况：总块数、在线副本数少于 want 的块数、没有任何在线副本的块数。
+	ClusterHealth(ctx context.Context, want int) (ClusterHealth, error)
 
 	Close() error
+}
+
+// ClusterHealth 是集群数据块的健康汇总。
+type ClusterHealth struct {
+	TotalChunks     int64 `json:"totalChunks"`
+	UnderReplicated int64 `json:"underReplicated"`
+	Unavailable     int64 `json:"unavailable"`
 }
 
 // TrafficBucket 表示单个小时桶的 S3 流量与请求聚合统计。

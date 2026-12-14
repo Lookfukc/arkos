@@ -652,6 +652,12 @@ func (cm *clusterMeta) PlacedOn(ctx context.Context, id string, node string) (bo
 	return r0, err
 }
 
+func (cm *clusterMeta) ClusterHealth(ctx context.Context, want int) (ClusterHealth, error) {
+	cm.read(ctx)
+	r0, err := cm.ro().ClusterHealth(ctx, want)
+	return r0, err
+}
+
 // ---- 应用日志：按操作名分发到状态机 ----
 
 // applyMeta 在状态机上执行一条命令。raw 是参数的 JSON；返回状态机改写后的参数（指针参数里回填的编号）和返回值。

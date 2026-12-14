@@ -12,6 +12,7 @@ import {
   MoonOutlined,
   SunOutlined,
   TeamOutlined,
+  ClusterOutlined,
   UsergroupAddOutlined,
 } from "@ant-design/icons";
 import { Outlet, useLocation, useNavigate } from "react-router-dom";
@@ -43,6 +44,7 @@ const Container: React.FC = () => {
       { key: "/keys", label: t("nav.keys"), icon: <KeyOutlined /> },
       { key: "/groups", label: t("nav.groups"), icon: <UsergroupAddOutlined />, superOnly: true },
       { key: "/users", label: t("nav.users"), icon: <TeamOutlined />, superOnly: true },
+      { key: "/nodes", label: t("nav.nodes"), icon: <ClusterOutlined />, superOnly: true },
       { key: "/logins", label: t("nav.loginLogs"), icon: <AuditOutlined /> },
       { key: "/ops", label: t("nav.opLogs"), icon: <FileSearchOutlined /> },
     ];

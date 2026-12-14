@@ -146,6 +146,12 @@ func (s *Server) Routes(console http.Handler) http.Handler {
 	a.PUT("/groups/:id", s.requireSuperAdmin, s.updateGroup)
 	a.DELETE("/groups/:id", s.requireSuperAdmin, s.deleteGroup)
 
+	// 集群节点管理（仅超级管理员）
+	a.GET("/cluster", s.requireSuperAdmin, s.clusterInfo)
+	a.PUT("/cluster/replicas", s.requireSuperAdmin, s.setClusterReplicas)
+	a.PUT("/cluster/nodes/:id/voter", s.requireSuperAdmin, s.setNodeVoter)
+	a.DELETE("/cluster/nodes/:id", s.requireSuperAdmin, s.removeClusterNode)
+
 	a.GET("/logs/logins", s.loginLogs)
 	a.GET("/logs/ops", s.opLogs)
 

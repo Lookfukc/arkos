@@ -263,3 +263,22 @@ func (m *sqliteMeta) ChunksOnNode(ctx context.Context, node, after string, limit
 	}
 	return out, rows.Err()
 }
+
+func (m *sqliteMeta) ClusterHealth(ctx context.Context, want int) (ClusterHealth, error) {
+	var h ClusterHealth
+	err := m.q.QueryRowContext(ctx, `
+		WITH live AS (
+			SELECT c.id AS chunk, COUNT(n.id) AS cnt
+			FROM (SELECT DISTINCT id FROM chunks) c
+			LEFT JOIN chunk_nodes cn ON cn.chunk = c.id
+			LEFT JOIN nodes n ON n.id = cn.node AND n.status = ?
+			GROUP BY c.id
+		)
+		SELECT
+			COUNT(*),
+			COALESCE(SUM(CASE WHEN cnt > 0 AND cnt < ? THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN cnt = 0 THEN 1 ELSE 0 END), 0)
+		FROM live
+	`, NodeOnline, want).Scan(&h.TotalChunks, &h.UnderReplicated, &h.Unavailable)
+	return h, err
+}

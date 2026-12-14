@@ -244,6 +244,12 @@ func (e *Engine) InternalAddr() string { return e.g.advert }
 // IsLeader 说明本机此刻是不是元数据集群的主节点。
 func (e *Engine) IsLeader() bool { return e.g.isLeader() }
 
+// LeaderID 返回当前元数据主节点的节点名；正在选主时返回空串。
+func (e *Engine) LeaderID() string {
+	_, id := e.g.r.LeaderWithID()
+	return string(id)
+}
+
 // Replicas 返回当前的数据块副本数。
 func (e *Engine) Replicas() int { return int(e.replicas.Load()) }
 
