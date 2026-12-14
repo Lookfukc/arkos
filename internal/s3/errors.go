@@ -21,6 +21,10 @@ type Error struct {
 
 func (e *Error) Error() string { return e.Code + ": " + e.Message }
 
+// CallerError 标记「这个错误已经定好了怎么回给客户端」。读请求体的那一层（internal/chunk 的 Writer）
+// 靠它区分两类错误：签名核对不过、分片格式不对这类要原样回给客户端；单纯的网络中断才归成「数据不完整」。
+func (e *Error) CallerError() {}
+
 func newErr(status int, code, msg string) *Error {
 	return &Error{Status: status, Code: code, Message: msg}
 }

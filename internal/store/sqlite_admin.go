@@ -12,13 +12,13 @@ import (
 
 func (m *sqliteMeta) CountAdmins(ctx context.Context) (int64, error) {
 	var n int64
-	err := m.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&n)
+	err := m.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&n)
 	return n, err
 }
 
 func (m *sqliteMeta) InsertAdmin(ctx context.Context, a *Admin) error {
 	if a.CreatedAt.IsZero() {
-		a.CreatedAt = time.Now()
+		a.CreatedAt = m.now()
 	}
 	if a.Role == "" {
 		a.Role = RoleSuperAdmin
@@ -27,7 +27,7 @@ func (m *sqliteMeta) InsertAdmin(ctx context.Context, a *Admin) error {
 	if err != nil {
 		return err
 	}
-	res, err := m.db.ExecContext(ctx, `INSERT INTO users
+	res, err := m.q.ExecContext(ctx, `INSERT INTO users
 		(user_name, password_hash, role, grants, status, must_change_pwd, token_version, created_at, last_login_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, '')`,
 		a.UserName, a.PasswordHash, a.Role, grants, a.Status, boolInt(a.MustChangePwd), 1, fmtTime(a.CreatedAt))
@@ -42,7 +42,7 @@ func (m *sqliteMeta) InsertAdmin(ctx context.Context, a *Admin) error {
 }
 
 func (m *sqliteMeta) getAdminWhere(ctx context.Context, where string, arg any) (Admin, error) {
-	row := m.db.QueryRowContext(ctx, `SELECT `+adminCols+` FROM users WHERE `+where, arg)
+	row := m.q.QueryRowContext(ctx, `SELECT `+adminCols+` FROM users WHERE `+where, arg)
 	a, err := scanAdmin(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, ErrNotFound
@@ -59,7 +59,7 @@ func (m *sqliteMeta) GetAdminByName(ctx context.Context, name string) (Admin, er
 }
 
 func (m *sqliteMeta) ListAdmins(ctx context.Context) ([]Admin, error) {
-	rows, err := m.db.QueryContext(ctx, `SELECT `+adminCols+` FROM users ORDER BY id`)
+	rows, err := m.q.QueryContext(ctx, `SELECT `+adminCols+` FROM users ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -83,7 +83,7 @@ func (m *sqliteMeta) UpdateAdminRoleGrants(ctx context.Context, id int64, role s
 	if err != nil {
 		return err
 	}
-	res, err := m.db.ExecContext(ctx, `UPDATE users SET role = ?, grants = ? WHERE id = ?`, role, enc, id)
+	res, err := m.q.ExecContext(ctx, `UPDATE users SET role = ?, grants = ? WHERE id = ?`, role, enc, id)
 	if err != nil {
 		return err
 	}
@@ -119,7 +119,7 @@ func (m *sqliteMeta) UpdateAdminPassword(ctx context.Context, id int64, hash str
 }
 
 func (m *sqliteMeta) SetAdminLastLogin(ctx context.Context, id int64, t time.Time) error {
-	_, err := m.db.ExecContext(ctx, `UPDATE users SET last_login_at = ? WHERE id = ?`, fmtTime(t), id)
+	_, err := m.q.ExecContext(ctx, `UPDATE users SET last_login_at = ? WHERE id = ?`, fmtTime(t), id)
 	return err
 }
 
@@ -143,13 +143,13 @@ func (m *sqliteMeta) DeleteAdmin(ctx context.Context, id int64) error {
 // ---- 会话 ----
 
 func (m *sqliteMeta) InsertSession(ctx context.Context, s Session) error {
-	_, err := m.db.ExecContext(ctx, `INSERT INTO sessions (id, admin_id, token_hash, ip, user_agent, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+	_, err := m.q.ExecContext(ctx, `INSERT INTO sessions (id, admin_id, token_hash, ip, user_agent, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		s.ID, s.AdminID, s.TokenHash, s.IP, s.UserAgent, fmtTime(s.CreatedAt), fmtTime(s.ExpiresAt))
 	return err
 }
 
 func (m *sqliteMeta) GetSession(ctx context.Context, id string) (Session, error) {
-	row := m.db.QueryRowContext(ctx, `SELECT id, admin_id, token_hash, ip, user_agent, created_at, expires_at FROM sessions WHERE id = ?`, id)
+	row := m.q.QueryRowContext(ctx, `SELECT id, admin_id, token_hash, ip, user_agent, created_at, expires_at FROM sessions WHERE id = ?`, id)
 	s, err := scanSession(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return s, ErrNotFound
@@ -158,26 +158,26 @@ func (m *sqliteMeta) GetSession(ctx context.Context, id string) (Session, error)
 }
 
 func (m *sqliteMeta) RotateSession(ctx context.Context, id, tokenHash string, expiresAt time.Time) error {
-	_, err := m.db.ExecContext(ctx, `UPDATE sessions SET token_hash = ?, expires_at = ? WHERE id = ?`, tokenHash, fmtTime(expiresAt), id)
+	_, err := m.q.ExecContext(ctx, `UPDATE sessions SET token_hash = ?, expires_at = ? WHERE id = ?`, tokenHash, fmtTime(expiresAt), id)
 	return err
 }
 
 func (m *sqliteMeta) DeleteSession(ctx context.Context, id string) error {
-	_, err := m.db.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, id)
+	_, err := m.q.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, id)
 	return err
 }
 
 func (m *sqliteMeta) DeleteAdminSessions(ctx context.Context, adminID int64, except string) error {
 	if except == "" {
-		_, err := m.db.ExecContext(ctx, `DELETE FROM sessions WHERE admin_id = ?`, adminID)
+		_, err := m.q.ExecContext(ctx, `DELETE FROM sessions WHERE admin_id = ?`, adminID)
 		return err
 	}
-	_, err := m.db.ExecContext(ctx, `DELETE FROM sessions WHERE admin_id = ? AND id <> ?`, adminID, except)
+	_, err := m.q.ExecContext(ctx, `DELETE FROM sessions WHERE admin_id = ? AND id <> ?`, adminID, except)
 	return err
 }
 
 func (m *sqliteMeta) DeleteExpiredSessions(ctx context.Context, now time.Time) (int64, error) {
-	res, err := m.db.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at < ?`, fmtTime(now))
+	res, err := m.q.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at < ?`, fmtTime(now))
 	if err != nil {
 		return 0, err
 	}
@@ -193,16 +193,16 @@ func (m *sqliteMeta) InsertKey(ctx context.Context, k *AccessKey) error {
 		return err
 	}
 	if k.CreatedAt.IsZero() {
-		k.CreatedAt = time.Now()
+		k.CreatedAt = m.now()
 	}
-	_, err = m.db.ExecContext(ctx, `INSERT INTO access_keys (access_key, secret_key, name, grants, enabled, expires_at, owner_id, created_by, created_at, last_used_at)
+	_, err = m.q.ExecContext(ctx, `INSERT INTO access_keys (access_key, secret_key, name, grants, enabled, expires_at, owner_id, created_by, created_at, last_used_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '')`,
 		k.AccessKey, k.SecretKey, k.Name, grants, boolInt(k.Enabled), fmtOpt(k.ExpiresAt), k.OwnerID, k.CreatedBy, fmtTime(k.CreatedAt))
 	return err
 }
 
 func (m *sqliteMeta) GetKey(ctx context.Context, accessKey string) (AccessKey, error) {
-	row := m.db.QueryRowContext(ctx, `SELECT `+keyCols+` FROM access_keys WHERE access_key = ?`, accessKey)
+	row := m.q.QueryRowContext(ctx, `SELECT `+keyCols+` FROM access_keys WHERE access_key = ?`, accessKey)
 	k, err := scanKey(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return k, ErrNotFound
@@ -211,7 +211,7 @@ func (m *sqliteMeta) GetKey(ctx context.Context, accessKey string) (AccessKey, e
 }
 
 func (m *sqliteMeta) ListKeys(ctx context.Context) ([]AccessKey, error) {
-	rows, err := m.db.QueryContext(ctx, `SELECT `+keyCols+` FROM access_keys ORDER BY created_at DESC, access_key`)
+	rows, err := m.q.QueryContext(ctx, `SELECT `+keyCols+` FROM access_keys ORDER BY created_at DESC, access_key`)
 	if err != nil {
 		return nil, err
 	}
@@ -232,7 +232,7 @@ func (m *sqliteMeta) UpdateKey(ctx context.Context, k *AccessKey) error {
 	if err != nil {
 		return err
 	}
-	res, err := m.db.ExecContext(ctx, `UPDATE access_keys SET name = ?, grants = ?, enabled = ?, expires_at = ? WHERE access_key = ?`,
+	res, err := m.q.ExecContext(ctx, `UPDATE access_keys SET name = ?, grants = ?, enabled = ?, expires_at = ? WHERE access_key = ?`,
 		k.Name, grants, boolInt(k.Enabled), fmtOpt(k.ExpiresAt), k.AccessKey)
 	if err != nil {
 		return err
@@ -244,7 +244,7 @@ func (m *sqliteMeta) UpdateKey(ctx context.Context, k *AccessKey) error {
 }
 
 func (m *sqliteMeta) DeleteKey(ctx context.Context, accessKey string) error {
-	res, err := m.db.ExecContext(ctx, `DELETE FROM access_keys WHERE access_key = ?`, accessKey)
+	res, err := m.q.ExecContext(ctx, `DELETE FROM access_keys WHERE access_key = ?`, accessKey)
 	if err != nil {
 		return err
 	}
@@ -258,7 +258,7 @@ func (m *sqliteMeta) DisableKeysByOwner(ctx context.Context, ownerID int64) (int
 	if ownerID <= 0 {
 		return 0, nil
 	}
-	res, err := m.db.ExecContext(ctx, `UPDATE access_keys SET enabled = 0 WHERE owner_id = ? AND enabled = 1`, ownerID)
+	res, err := m.q.ExecContext(ctx, `UPDATE access_keys SET enabled = 0 WHERE owner_id = ? AND enabled = 1`, ownerID)
 	if err != nil {
 		return 0, err
 	}
@@ -267,7 +267,7 @@ func (m *sqliteMeta) DisableKeysByOwner(ctx context.Context, ownerID int64) (int
 }
 
 func (m *sqliteMeta) TouchKey(ctx context.Context, accessKey string, t time.Time) error {
-	_, err := m.db.ExecContext(ctx, `UPDATE access_keys SET last_used_at = ? WHERE access_key = ?`, fmtTime(t), accessKey)
+	_, err := m.q.ExecContext(ctx, `UPDATE access_keys SET last_used_at = ? WHERE access_key = ?`, fmtTime(t), accessKey)
 	return err
 }
 
@@ -275,9 +275,9 @@ func (m *sqliteMeta) TouchKey(ctx context.Context, accessKey string, t time.Time
 
 func (m *sqliteMeta) InsertLoginLog(ctx context.Context, l LoginLog) error {
 	if l.CreatedAt.IsZero() {
-		l.CreatedAt = time.Now()
+		l.CreatedAt = m.now()
 	}
-	_, err := m.db.ExecContext(ctx, `INSERT INTO login_logs (admin_id, user_name, ip, browser, platform, status, error_msg, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+	_, err := m.q.ExecContext(ctx, `INSERT INTO login_logs (admin_id, user_name, ip, browser, platform, status, error_msg, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		l.AdminID, l.UserName, l.IP, l.Browser, l.Platform, l.Status, l.ErrorMsg, fmtTime(l.CreatedAt))
 	return err
 }
@@ -288,10 +288,10 @@ func (m *sqliteMeta) ListLoginLogs(ctx context.Context, adminID int64, page, pag
 		where, args = ` WHERE admin_id = ?`, []any{adminID}
 	}
 	var p Page[LoginLog]
-	if err := m.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM login_logs`+where, args...).Scan(&p.Total); err != nil {
+	if err := m.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM login_logs`+where, args...).Scan(&p.Total); err != nil {
 		return p, err
 	}
-	rows, err := m.db.QueryContext(ctx, fmt.Sprintf(`SELECT id, admin_id, user_name, ip, browser, platform, status, error_msg, created_at FROM login_logs%s ORDER BY created_at DESC, id DESC LIMIT %d OFFSET %d`, where, pageSize, (page-1)*pageSize), args...)
+	rows, err := m.q.QueryContext(ctx, fmt.Sprintf(`SELECT id, admin_id, user_name, ip, browser, platform, status, error_msg, created_at FROM login_logs%s ORDER BY created_at DESC, id DESC LIMIT %d OFFSET %d`, where, pageSize, (page-1)*pageSize), args...)
 	if err != nil {
 		return p, err
 	}
@@ -309,9 +309,9 @@ func (m *sqliteMeta) ListLoginLogs(ctx context.Context, adminID int64, page, pag
 
 func (m *sqliteMeta) InsertOpLog(ctx context.Context, l OpLog) error {
 	if l.CreatedAt.IsZero() {
-		l.CreatedAt = time.Now()
+		l.CreatedAt = m.now()
 	}
-	_, err := m.db.ExecContext(ctx, `INSERT INTO op_logs (admin_id, user_name, action, target, detail, ip, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+	_, err := m.q.ExecContext(ctx, `INSERT INTO op_logs (admin_id, user_name, action, target, detail, ip, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		l.AdminID, l.UserName, l.Action, l.Target, l.Detail, l.IP, fmtTime(l.CreatedAt))
 	return err
 }
@@ -326,10 +326,10 @@ func (m *sqliteMeta) ListOpLogsByAdmin(ctx context.Context, adminID int64, page,
 		where, args = ` WHERE admin_id = ?`, []any{adminID}
 	}
 	var p Page[OpLog]
-	if err := m.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM op_logs`+where, args...).Scan(&p.Total); err != nil {
+	if err := m.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM op_logs`+where, args...).Scan(&p.Total); err != nil {
 		return p, err
 	}
-	rows, err := m.db.QueryContext(ctx, fmt.Sprintf(`SELECT id, admin_id, user_name, action, target, detail, ip, created_at FROM op_logs%s ORDER BY created_at DESC, id DESC LIMIT %d OFFSET %d`, where, pageSize, (page-1)*pageSize), args...)
+	rows, err := m.q.QueryContext(ctx, fmt.Sprintf(`SELECT id, admin_id, user_name, action, target, detail, ip, created_at FROM op_logs%s ORDER BY created_at DESC, id DESC LIMIT %d OFFSET %d`, where, pageSize, (page-1)*pageSize), args...)
 	if err != nil {
 		return p, err
 	}
@@ -348,7 +348,7 @@ func (m *sqliteMeta) ListOpLogsByAdmin(ctx context.Context, adminID int64, page,
 // ---- 用户组 ----
 
 func (m *sqliteMeta) loadGroupMembers(ctx context.Context, groupID int64) ([]int64, error) {
-	rows, err := m.db.QueryContext(ctx, `SELECT user_id FROM user_group_members WHERE group_id = ? ORDER BY user_id`, groupID)
+	rows, err := m.q.QueryContext(ctx, `SELECT user_id FROM user_group_members WHERE group_id = ? ORDER BY user_id`, groupID)
 	if err != nil {
 		return nil, err
 	}
@@ -366,7 +366,7 @@ func (m *sqliteMeta) loadGroupMembers(ctx context.Context, groupID int64) ([]int
 
 func (m *sqliteMeta) InsertGroup(ctx context.Context, g *UserGroup) error {
 	if g.CreatedAt.IsZero() {
-		g.CreatedAt = time.Now()
+		g.CreatedAt = m.now()
 	}
 	enc, err := encodeGrants(g.Grants)
 	if err != nil {
@@ -394,7 +394,7 @@ func (m *sqliteMeta) InsertGroup(ctx context.Context, g *UserGroup) error {
 func (m *sqliteMeta) GetGroup(ctx context.Context, id int64) (UserGroup, error) {
 	var g UserGroup
 	var grants, restrictions, at string
-	err := m.db.QueryRowContext(ctx, `SELECT id, name, description, grants, restrictions, created_at FROM user_groups WHERE id = ?`, id).
+	err := m.q.QueryRowContext(ctx, `SELECT id, name, description, grants, restrictions, created_at FROM user_groups WHERE id = ?`, id).
 		Scan(&g.ID, &g.Name, &g.Description, &grants, &restrictions, &at)
 	if errors.Is(err, sql.ErrNoRows) {
 		return g, ErrNotFound
@@ -410,7 +410,7 @@ func (m *sqliteMeta) GetGroup(ctx context.Context, id int64) (UserGroup, error) 
 }
 
 func (m *sqliteMeta) ListGroups(ctx context.Context) ([]UserGroup, error) {
-	rows, err := m.db.QueryContext(ctx, `SELECT id, name, description, grants, restrictions, created_at FROM user_groups ORDER BY id`)
+	rows, err := m.q.QueryContext(ctx, `SELECT id, name, description, grants, restrictions, created_at FROM user_groups ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -495,7 +495,7 @@ func (m *sqliteMeta) DeleteGroup(ctx context.Context, id int64) error {
 }
 
 func (m *sqliteMeta) ListUserGroups(ctx context.Context, userID int64) ([]UserGroup, error) {
-	rows, err := m.db.QueryContext(ctx, `SELECT g.id, g.name, g.description, g.grants, g.restrictions, g.created_at
+	rows, err := m.q.QueryContext(ctx, `SELECT g.id, g.name, g.description, g.grants, g.restrictions, g.created_at
 		FROM user_groups g JOIN user_group_members m ON g.id = m.group_id
 		WHERE m.user_id = ? ORDER BY g.id`, userID)
 	if err != nil {
@@ -537,7 +537,7 @@ func (m *sqliteMeta) PruneLogs(ctx context.Context, before time.Time) (int64, er
 
 func (m *sqliteMeta) GetSetting(ctx context.Context, key string) (string, error) {
 	var v string
-	err := m.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&v)
+	err := m.q.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&v)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrSettingNotFound
 	}
@@ -545,6 +545,6 @@ func (m *sqliteMeta) GetSetting(ctx context.Context, key string) (string, error)
 }
 
 func (m *sqliteMeta) SetSetting(ctx context.Context, key, value string) error {
-	_, err := m.db.ExecContext(ctx, `INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value)
+	_, err := m.q.ExecContext(ctx, `INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value)
 	return err
 }

@@ -13,9 +13,9 @@ type Bucket struct {
 	CreatedAt  time.Time `json:"createTime"`
 }
 
-// Object 是一个对象的元数据。内容不在结构体里，按 ID 落在 objects/ 下。
+// Object 是一个对象的元数据。内容不在结构体里：ID 是内容编号，按数据块存在各节点的 chunks/ 下。
 type Object struct {
-	ID           string    `json:"-"`
+	ID           string    `json:"id,omitempty"`
 	Bucket       string    `json:"bucket"`
 	Key          string    `json:"key"`
 	Size         int64     `json:"size"`
@@ -43,6 +43,68 @@ type Part struct {
 	Size         int64     `json:"size"`
 	ETag         string    `json:"etag"`
 	LastModified time.Time `json:"lastModified"`
+	// ContentID 是这个分片对应的内容编号；分片的数据块清单挂在它下面。
+	ContentID string `json:"contentId,omitempty"`
+}
+
+// ChunkSpec 是刚写好的一块数据：编号（内容 SHA-256 的十六进制）和在内容里的位置。
+type ChunkSpec struct {
+	ID     string `json:"id"`
+	Offset int64  `json:"offset"`
+	Size   int64  `json:"size"`
+}
+
+// NewContent 是一份刚写完的内容：由哪些块按顺序组成、这些块已经写到了哪些节点上。
+// 写对象时交给 PutObject / PutPart，元数据提交后才算数；提交失败，引擎负责把刚写的块删掉。
+type NewContent struct {
+	Chunks []ChunkSpec `json:"chunks,omitempty"`
+	Nodes  []string    `json:"nodes,omitempty"` // 这些块写到了哪些节点（每一块都写到了这里列出的每个节点）
+	// Reuse 表示这份内容已经在库里（同一份数据别人传过），这次只是再引用一次，没有再写块。
+	// 状态机应用时发现内容其实不在了，会回 ErrContentMismatch，让调用方真写一遍再提交。
+	Reuse bool `json:"reuse,omitempty"`
+}
+
+// FreedChunk 是一份内容彻底删掉后不再需要的块：编号 + 刚才存放在哪些节点上。
+// 每个节点应用同一条日志时都会拿到同一份清单，各自删掉自己磁盘上的那一份。
+type FreedChunk struct {
+	ID    string   `json:"id"`
+	Nodes []string `json:"nodes,omitempty"`
+}
+
+// ContentRef 是读一个内容需要的信息：每一块的位置、长度和它现在存放的节点（本机排第一）。
+type ContentRef struct {
+	ID     string
+	Offset int64
+	Size   int64
+	Nodes  []string
+}
+
+// Placement 是一块数据的副本清单。
+type Placement struct {
+	Chunk string
+	Nodes []string
+}
+
+// 节点状态。
+const (
+	NodeOnline   = "online"
+	NodeOffline  = "offline"
+	NodeRemoving = "removing"
+)
+
+// Node 是集群名册里的一个节点。名册本身也是元数据，每个节点都有完整的一份。
+type Node struct {
+	ID         string    `json:"id"`
+	Addr       string    `json:"addr"` // 内部地址 host:port
+	Hostname   string    `json:"hostname"`
+	Version    string    `json:"version"`
+	StartedAt  time.Time `json:"startTime"`
+	LastSeen   time.Time `json:"lastSeen"`
+	Status     string    `json:"status"` // online | offline | removing
+	Voter      bool      `json:"voter"`  // 有元数据的投票权
+	DiskTotal  int64     `json:"diskTotal"`
+	DiskFree   int64     `json:"diskFree"`
+	ChunkBytes int64     `json:"chunkBytes"`
 }
 
 // Usage 是一个桶的用量。
@@ -159,8 +221,16 @@ type Page[T any] struct {
 	Rows  []T
 }
 
-// Meta 是全部元数据的读写口。现在只有 SQLite 一个实现（sqlite.go）；
-// 将来换 MySQL/PostgreSQL 只需再提供一个实现，上层（引擎、S3 接口、管理接口）不碰 SQL。
+// Meta 是全部元数据的读写口。上层（引擎、S3 接口、管理接口）只认这个接口，不碰 SQL。
+//
+// 有两个实现：sqliteMeta 是状态机（SQL 都在 sqlite_*.go 里，读走只读连接、写走 write()）；
+// clusterMeta 把它包成集群版——写提交成一条 Raft 日志，读之前先对齐。约定见 docs/design-cluster.md 第 10 节。
+//
+// 改这个接口时注意：方法要么只读、要么只写（写方法里可以读，但必须在同一个事务里）；
+// 参数和返回值都要能转成 JSON；改完跑 `go generate ./internal/store/` 重新生成转发代码。
+
+//go:generate go run ./genmeta -in meta.go -out cluster_gen.go
+
 type Meta interface {
 	// 桶
 	InsertBucket(ctx context.Context, b Bucket) error
@@ -172,11 +242,17 @@ type Meta interface {
 	CountObjects(ctx context.Context, bucket, prefix string) (int64, error)
 
 	// 对象
-	PutObject(ctx context.Context, o Object) (prevID string, err error)
+	// PutObject 登记对象（同一个键就是覆盖）。c 是这份内容的块清单和它们已经写到的节点；
+	// 被覆盖的旧内容引用数减一，减到 0 的内容删掉，它的块记进 freed。
+	PutObject(ctx context.Context, o Object, c NewContent) (freed []FreedChunk, err error)
 	GetObject(ctx context.Context, bucket, key string) (Object, error)
-	DeleteObject(ctx context.Context, bucket, key string) (id string, ok bool, err error)
-	// ScanObjects 按对象名升序扫出 (lo, hi) 或 [lo, hi) 内的对象，最多 limit 条，逐条回调。
-	ScanObjects(ctx context.Context, bucket, lo string, loIncl bool, hi string, limit int, fn func(Object) error) error
+	DeleteObject(ctx context.Context, bucket, key string) (freed []FreedChunk, ok bool, err error)
+	// ListObjects 按对象名升序列出 (lo, hi) 或 [lo, hi) 内的对象，最多 limit 条。
+	ListObjects(ctx context.Context, bucket, lo string, loIncl bool, hi string, limit int) ([]Object, error)
+	// ContentRef 给出读一个内容要用的块清单，self 是本机节点名（它的副本排在最前）。
+	ContentRef(ctx context.Context, content, self string) ([]ContentRef, error)
+	// ContentExists 判断一份内容是否已经登记在库（同一份数据别人传过就不用再写一遍块）。
+	ContentExists(ctx context.Context, id string) (bool, error)
 	BucketUsage(ctx context.Context) (map[string]Usage, error)
 	// PrefixUsage 统计一个桶里落在任意一条前缀下的对象数和总大小；前缀之间有重叠时同一个对象只算一次。
 	PrefixUsage(ctx context.Context, bucket string, prefixes []string) (Usage, error)
@@ -184,13 +260,12 @@ type Meta interface {
 	// 分片上传
 	InsertUpload(ctx context.Context, u Upload) error
 	GetUpload(ctx context.Context, id string) (Upload, error)
-	ListUploadIDs(ctx context.Context) (map[string]bool, error)
 	ListUploads(ctx context.Context, bucket, prefix string) ([]Upload, error)
-	PutPart(ctx context.Context, p Part) error
+	PutPart(ctx context.Context, p Part, c NewContent) (freed []FreedChunk, err error)
 	ListParts(ctx context.Context, uploadID string) ([]Part, error)
-	// CommitUpload 登记对象并清掉这次上传及其分片记录，两步在一个事务里。
-	CommitUpload(ctx context.Context, uploadID string, o Object) (prevID string, err error)
-	AbortUpload(ctx context.Context, uploadID string) error
+	// CommitUpload 把各分片的块清单拼成对象的内容、登记对象、清掉这次上传及其分片记录，全部在一个事务里。
+	CommitUpload(ctx context.Context, uploadID string, o Object) (freed []FreedChunk, err error)
+	AbortUpload(ctx context.Context, uploadID string) (freed []FreedChunk, err error)
 
 	// 管理员与会话
 	CountAdmins(ctx context.Context) (int64, error)
@@ -244,6 +319,34 @@ type Meta interface {
 	// 流量统计（按小时桶聚合）
 	RecordTraffic(ctx context.Context, at time.Time, ingressBytes, egressBytes, requests int64) error
 	QueryTraffic(ctx context.Context, since time.Time) ([]TrafficBucket, error)
+
+	// 节点名册与心跳
+	UpsertNode(ctx context.Context, n Node) error
+	GetNode(ctx context.Context, id string) (Node, error)
+	ListNodes(ctx context.Context) ([]Node, error)
+	Heartbeat(ctx context.Context, id string, diskTotal, diskFree, chunkBytes int64) error
+	SetNodeStatus(ctx context.Context, id, status string) error
+	SetNodeVoter(ctx context.Context, id string, voter bool) error
+	DeleteNode(ctx context.Context, id string) error
+
+	// 数据块的副本清单
+	PlaceChunk(ctx context.Context, id, node string) error
+	UnplaceChunk(ctx context.Context, id, node string) error
+	UnplaceChunks(ctx context.Context, ids []string, node string) error
+	// UnderReplicated 按编号升序列出在线副本数少于 want 的块（离线节点上的不算）、编号大于 after 的前 limit 条。
+	UnderReplicated(ctx context.Context, want int, after string, limit int) ([]Placement, error)
+	// OverReplicated 列出在线副本数多于 want 的块，顺序和范围同上。
+	OverReplicated(ctx context.Context, want int, after string, limit int) ([]Placement, error)
+	// ChunkSize 返回一块的长度（它所属的任何内容都记着同一个长度）；没人引用的块查不到。
+	ChunkSize(ctx context.Context, id string) (int64, error)
+	// ChunkNodes 按名册返回一块登记在哪些节点上；self 排第一，本机有就先读本机。
+	ChunkNodes(ctx context.Context, id, self string) ([]string, error)
+	// UnplaceNode 摘掉一个节点上全部块的登记（节点被移出集群时用），返回摘掉的条数。
+	UnplaceNode(ctx context.Context, node string) (int64, error)
+	// ChunksOnNode 按编号升序列出存放在 node 上、编号大于 after 的块，最多 limit 条。
+	ChunksOnNode(ctx context.Context, node, after string, limit int) ([]string, error)
+	// PlacedOn 判断名册里是否登记着「块 id 存放在 node 上」。
+	PlacedOn(ctx context.Context, id, node string) (bool, error)
 
 	Close() error
 }

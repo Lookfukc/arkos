@@ -26,6 +26,21 @@ type Config struct {
 	LogFormat      string        // text | json
 	CORSOrigins    []string      // S3 数据口允许的跨域来源
 	TrustProxy     bool          // 是否信任反向代理传来的 X-Forwarded-For / X-Forwarded-Proto
+
+	// 集群。下面几项都不填就是一个节点的集群，照常使用。
+	NodeID        string // 节点名，多节点时每个节点必须不同；空则用主机名
+	InternalAddr  string // 节点之间通信的内部端口（Raft、数据块复制、心跳）
+	AdvertiseAddr string // 告诉其它节点的内部地址 host:port；空则按监听地址自动算
+	Peers         []Peer // 首次启动时的初始成员，每个节点填同一份
+	Join          string // 加入已有集群：填现有任意一个节点的内部地址
+	ClusterSecret string // 节点间口令；多节点必须设成同一个值
+	Replicas      int    // 每个数据块存几份，1–3；不填则多节点 2、单机 1。之后在控制台改
+}
+
+// Peer 是初始成员里的一个节点：名字和它的内部地址。
+type Peer struct {
+	Name string
+	Addr string
 }
 
 // Load 从环境变量读取配置并校验。
@@ -47,9 +62,46 @@ func Load() (*Config, error) {
 		LogFormat:      env("ARKOS_LOG_FORMAT", "text"),
 		CORSOrigins:    splitList(env("ARKOS_CORS_ORIGINS", "*")),
 		TrustProxy:     envBool("ARKOS_TRUST_PROXY", false),
+
+		NodeID:        os.Getenv("ARKOS_NODE_ID"),
+		InternalAddr:  env("ARKOS_INTERNAL_ADDR", "127.0.0.1:9002"),
+		AdvertiseAddr: os.Getenv("ARKOS_ADVERTISE_ADDR"),
+		Join:          os.Getenv("ARKOS_JOIN"),
+		ClusterSecret: os.Getenv("ARKOS_CLUSTER_SECRET"),
+		Replicas:      0,
 	}
 
 	var err error
+	if c.Peers, err = parsePeers(os.Getenv("ARKOS_PEERS")); err != nil {
+		return nil, err
+	}
+	if c.Replicas, err = envInt("ARKOS_REPLICAS", 0); err != nil {
+		return nil, err
+	}
+	multi := len(c.Peers) > 1 || c.Join != ""
+	switch {
+	case c.Join != "" && len(c.Peers) > 0:
+		return nil, errors.New("ARKOS_JOIN 和 ARKOS_PEERS 只能设一个：空数据目录第一次起多台用 ARKOS_PEERS，往已有集群里加节点用 ARKOS_JOIN")
+	case multi && c.NodeID == "":
+		return nil, errors.New("多节点必须给每个节点设不同的 ARKOS_NODE_ID")
+	case multi && c.ClusterSecret == "":
+		return nil, errors.New("多节点必须设 ARKOS_CLUSTER_SECRET，并且所有节点用同一个值")
+	case c.Peers != nil && c.NodeID == "":
+		return nil, errors.New("设了 ARKOS_PEERS 就要设 ARKOS_NODE_ID，并且是列表里的一个名字")
+	case len(c.Peers) == 1 && c.Peers[0].Name != c.NodeID:
+		return nil, fmt.Errorf("ARKOS_NODE_ID 是 %q，但 ARKOS_PEERS 里只有 %q", c.NodeID, c.Peers[0].Name)
+	case c.Replicas < 0 || c.Replicas > 3:
+		return nil, errors.New("ARKOS_REPLICAS 取值范围是 1–3；不设则多节点 2 份、单机 1 份")
+	}
+	if len(c.Peers) > 1 {
+		found := false
+		for _, p := range c.Peers {
+			found = found || p.Name == c.NodeID
+		}
+		if !found {
+			return nil, fmt.Errorf("ARKOS_NODE_ID（%q）必须出现在 ARKOS_PEERS 里", c.NodeID)
+		}
+	}
 	if c.AccessTTL, err = envDuration("ARKOS_ACCESS_TOKEN_TTL", c.AccessTTL); err != nil {
 		return nil, err
 	}
@@ -104,6 +156,41 @@ func envDuration(key string, def time.Duration) (time.Duration, error) {
 		return 0, fmt.Errorf("%s 取值非法: %q（写成 30m、2h、168h 这类时长）", key, v)
 	}
 	return d, nil
+}
+
+// parsePeers 解析 ARKOS_PEERS：n1=host1:9002,n2=host2:9002。没设返回 nil。
+func parsePeers(v string) ([]Peer, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return nil, nil
+	}
+	seen := map[string]bool{}
+	var out []Peer
+	for _, item := range strings.Split(v, ",") {
+		name, addr, ok := strings.Cut(strings.TrimSpace(item), "=")
+		name, addr = strings.TrimSpace(name), strings.TrimSpace(addr)
+		if !ok || name == "" || addr == "" {
+			return nil, fmt.Errorf("ARKOS_PEERS 里 %q 写得不对，应该像 n1=10.0.0.1:9002 这样，多项用逗号隔开", strings.TrimSpace(item))
+		}
+		if seen[name] {
+			return nil, fmt.Errorf("ARKOS_PEERS 里节点名 %q 出现了两次", name)
+		}
+		seen[name] = true
+		out = append(out, Peer{Name: name, Addr: addr})
+	}
+	return out, nil
+}
+
+func envInt(key string, def int) (int, error) {
+	v, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(v) == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil {
+		return 0, fmt.Errorf("%s 取值非法: %q（要一个整数）", key, v)
+	}
+	return n, nil
 }
 
 func splitList(v string) []string {

@@ -56,7 +56,7 @@ func newEnvWith(t *testing.T, adminPassword string) *env {
 	t.Cleanup(func() { bcryptCost = oldCost })
 
 	log := discardLogger()
-	e, err := store.Open(t.TempDir(), log)
+	e, err := store.Open(t.TempDir(), store.Options{}, log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,7 +348,7 @@ func TestBootstrapRejectsBadConfig(t *testing.T) {
 		{"Admin", "long-enough-pass", ""}, // 大小写不敏感：统一按小写保存
 	} {
 		ctx := context.Background()
-		e, err := store.Open(t.TempDir(), discardLogger())
+		e, err := store.Open(t.TempDir(), store.Options{}, discardLogger())
 		if err != nil {
 			t.Fatal(err)
 		}

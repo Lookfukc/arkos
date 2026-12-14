@@ -155,6 +155,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.op = o.name
+	// 集群里哪个节点都能接请求。本机不是主节点时，先把元数据对齐到主节点当前的进度，
+	// 「刚在别的节点写完、马上到这里读」才读得到；单节点或者自己就是主节点时这一步什么都不做。
+	h.e.Barrier(r.Context())
 	ak, err := h.authenticate(r, o, c)
 	if err != nil {
 		h.writeError(rw, r, c, err)

@@ -38,7 +38,7 @@ const (
 
 func newTestHandler(t *testing.T) *Handler {
 	t.Helper()
-	e, err := store.Open(t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	e, err := store.Open(t.TempDir(), store.Options{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}

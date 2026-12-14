@@ -3,14 +3,15 @@ package store
 import (
 	"bytes"
 	"context"
-	"crypto/md5" // ETag 是 S3 协议规定的 MD5，只用于完整性比对，不作安全用途
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"io"
 	"os"
-	"path/filepath"
+	"slices"
 	"strings"
+	"time"
+
+	"arkos/internal/chunk"
 )
 
 // Checksum 是写入内容时可选的完整性校验：对应请求里的 Content-MD5 与 x-amz-content-sha256。
@@ -19,129 +20,144 @@ type Checksum struct {
 	SHA256 string // x-amz-content-sha256 头的明文十六进制（不是 UNSIGNED-PAYLOAD / STREAMING-*）
 }
 
-// PutObject 写入一个对象并登记元数据。size 是声明的内容长度，未知传 -1；
+// PutObject 写入一个对象并登记元数据（同名的旧对象被覆盖）。size 是声明的内容长度，未知传 -1；
 // o 里的 ContentType 与 Meta 会原样保存，读取时回传。
+//
+// 数据先落到本机临时文件并切块，副本写够之后才提交元数据：提交失败时元数据一点没动，
+// 刚写的块没人引用，各节点的巡检会清掉。同一份数据之前有人传过、并且每一块都还有活着的副本时，
+// 不再写盘，直接引用。
 func (e *Engine) PutObject(ctx context.Context, bucket, key string, r io.Reader, size int64, o Object, chk *Checksum) (Object, error) {
-	if _, err := e.Meta.GetBucket(ctx, bucket); err != nil {
-		return o, err
-	}
-	tmp, id, etag, n, err := e.spill(r, size, chk)
+	b, err := e.Meta.GetBucket(ctx, bucket)
 	if err != nil {
 		return o, err
 	}
-	o.ID, o.Bucket, o.Key, o.Size, o.ETag, o.LastModified = id, bucket, key, n, etag, now()
-	if err := e.commitFile(tmp, id); err != nil {
+	if err := ValidateObjectKey(key); err != nil {
 		return o, err
 	}
-	prev, err := e.Meta.PutObject(ctx, o)
+	// 配额在提交元数据时还会再查一次（那里是权威的）。这里先查一遍，是为了明显超了的时候不用白传一遍数据。
+	if size >= 0 && b.QuotaBytes > 0 {
+		if err := e.checkQuota(ctx, bucket, key, b.QuotaBytes, size); err != nil {
+			return o, err
+		}
+	}
+	res, err := e.receive(ctx, r, size, chk)
 	if err != nil {
-		e.removeContent(id)
 		return o, err
 	}
-	e.removeContent(prev)
-	return o, nil
+	o.ID, err = ContentID(specsOf(res))
+	if err != nil {
+		drop(res)
+		return o, err
+	}
+	o.Bucket, o.Key, o.Size = bucket, key, res.Size
+	o.ETag, o.LastModified = hex.EncodeToString(res.MD5), now()
+	err = e.commitContent(ctx, res, func(c NewContent) error {
+		freed, err := e.Meta.PutObject(ctx, o, c)
+		e.enqueueFree(freed)
+		return err
+	})
+	return o, err
 }
 
-// spill 把 r 写进 tmp 目录下的一个新文件，边写边算 MD5，写完按需校验。
-func (e *Engine) spill(r io.Reader, size int64, chk *Checksum) (path, id, etag string, n int64, err error) {
-	id = newID()
-	path = filepath.Join(e.tmp, id)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+// checkQuota 是写入前的配额预检：算上「同名的旧对象会被替换掉」，这个桶会不会超。
+func (e *Engine) checkQuota(ctx context.Context, bucket, key string, quota, growth int64) error {
+	usage, err := e.Meta.BucketUsage(ctx)
 	if err != nil {
-		return "", "", "", 0, err
-	}
-	defer func() {
-		if err != nil {
-			os.Remove(path)
-		}
-	}()
-
-	h := md5.New()
-	s256 := sha256.New()
-	var w io.Writer = io.MultiWriter(f, h)
-	if chk != nil && chk.SHA256 != "" {
-		w = io.MultiWriter(f, h, s256)
-	}
-	n, err = io.Copy(w, r)
-	if err == nil && size >= 0 && n != size {
-		err = ErrIncompleteBody
-	}
-	if err == nil {
-		err = f.Sync()
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil && chk != nil {
-		if len(chk.MD5) > 0 && !bytes.Equal(chk.MD5, h.Sum(nil)) {
-			err = ErrBadDigest
-		}
-		if err == nil && chk.SHA256 != "" && !strings.EqualFold(chk.SHA256, hex.EncodeToString(s256.Sum(nil))) {
-			err = ErrContentSHA256Mismatch
-		}
-	}
-	return path, id, hex.EncodeToString(h.Sum(nil)), n, err
-}
-
-// commitFile 把写完的临时文件挪进 objects/。之后的写入永远是「新文件 + 改名」，不存在就地修改。
-func (e *Engine) commitFile(tmp, id string) error {
-	dst := e.objectPath(id)
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		os.Remove(tmp)
 		return err
 	}
-	if err := os.Rename(tmp, dst); err != nil {
-		os.Remove(tmp)
+	var old int64
+	if prev, err := e.Meta.GetObject(ctx, bucket, key); err == nil {
+		old = prev.Size
+	} else if !errors.Is(err, ErrNoSuchKey) {
 		return err
+	}
+	if used := usage[bucket].Size; used-old+growth > quota {
+		return newQuotaError(used, quota, growth-old)
 	}
 	return nil
 }
 
-// removeContent 删掉一个内容文件；已不存在时静默返回。
-func (e *Engine) removeContent(id string) {
-	if id != "" {
-		_ = os.Remove(e.objectPath(id))
-	}
-}
-
-// GetObject 取对象元数据与只读文件句柄，调用方负责关闭文件。
-func (e *Engine) GetObject(ctx context.Context, bucket, key string) (Object, *os.File, error) {
+// GetObject 取对象元数据和数据。返回的读取器由调用方关闭：它按块清单逐块读，
+// 本机有副本就读本机，没有（或坏了）就从别的节点拉。
+func (e *Engine) GetObject(ctx context.Context, bucket, key string) (Object, *chunk.Reader, error) {
 	o, err := e.Meta.GetObject(ctx, bucket, key)
 	if err != nil {
 		return o, nil, err
 	}
-	f, err := os.Open(e.objectPath(o.ID))
+	r, err := e.contentReader(ctx, o.ID)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return o, nil, errors.New("对象内容文件缺失: " + o.ID)
-		}
 		return o, nil, err
 	}
-	return o, f, nil
+	return o, r, nil
+}
+
+// contentReader 给一份内容开一个读取器。
+func (e *Engine) contentReader(ctx context.Context, content string) (*chunk.Reader, error) {
+	refs, err := e.Meta.ContentRef(ctx, content, e.id)
+	if err != nil {
+		return nil, err
+	}
+	specs := make([]chunk.Spec, len(refs))
+	for i, c := range refs {
+		specs[i] = chunk.Spec{ID: c.ID, Offset: c.Offset, Size: c.Size}
+	}
+	nodes, err := e.Meta.ListNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	addr := make(map[string]string, len(nodes))
+	for _, n := range nodes {
+		addr[n.ID] = n.Addr
+	}
+	// 每换一块都重新查副本清单：上一块还在这台机器上，这一块可能刚被控制器挪走了。
+	lookup := func(spec chunk.Spec) []chunk.Node {
+		ids, err := e.Meta.ChunkNodes(ctx, spec.ID, e.id)
+		if err != nil {
+			return nil
+		}
+		out := make([]chunk.Node, 0, len(ids))
+		for _, id := range ids {
+			if a := addr[id]; a != "" {
+				out = append(out, chunk.Node{ID: id, Addr: a})
+			}
+		}
+		return out
+	}
+	return e.ch.NewReader(ctx, specs, lookup, e.badChunk), nil
+}
+
+// badChunk 是读取器的回调：某个副本读不出来或校验不过。把这个副本从名册里摘掉，控制器会从别的副本补回来。
+// 同一个「块/节点」三十秒内只处理一次：一次读盘抖动不该变成一次又一次的摘除。
+// 万一摘错了也不丢数据——本机那份文件还在，巡检时校验得过会重新登记上。
+func (e *Engine) badChunk(id, node string) {
+	key := id + "/" + node
+	if last, ok := e.bad.Load(key); ok && time.Since(last.(time.Time)) < 30*time.Second {
+		return
+	}
+	e.bad.Store(key, time.Now())
+	e.log.Warn("读到一个坏副本，已从名册摘掉，等控制器补回", "chunk", id, "node", node)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(e.ctx), 5*time.Second)
+	defer cancel()
+	_ = e.Meta.UnplaceChunk(ctx, id, node)
 }
 
 // DeleteObject 删除对象；对象不存在时也返回成功（与 S3 一致）。
 func (e *Engine) DeleteObject(ctx context.Context, bucket, key string) error {
-	id, ok, err := e.Meta.DeleteObject(ctx, bucket, key)
-	if err != nil {
-		return err
-	}
-	if ok {
-		e.removeContent(id)
-	}
-	return nil
+	freed, _, err := e.Meta.DeleteObject(ctx, bucket, key)
+	e.enqueueFree(freed)
+	return err
 }
 
 // DeleteObjects 批量删除，返回实际删掉的个数。
 func (e *Engine) DeleteObjects(ctx context.Context, bucket string, keys []string) (int, error) {
 	n := 0
 	for _, key := range keys {
-		id, ok, err := e.Meta.DeleteObject(ctx, bucket, key)
+		freed, ok, err := e.Meta.DeleteObject(ctx, bucket, key)
+		e.enqueueFree(freed)
 		if err != nil {
 			return n, err
 		}
 		if ok {
-			e.removeContent(id)
 			n++
 		}
 	}
@@ -153,11 +169,7 @@ func (e *Engine) DeletePrefix(ctx context.Context, bucket, prefix string) (int, 
 	hi := prefixEnd(prefix)
 	total := 0
 	for {
-		var batch []Object
-		err := e.Meta.ScanObjects(ctx, bucket, prefix, true, hi, 500, func(o Object) error {
-			batch = append(batch, o)
-			return nil
-		})
+		batch, err := e.Meta.ListObjects(ctx, bucket, prefix, true, hi, 500)
 		if err != nil {
 			return total, err
 		}
@@ -173,7 +185,8 @@ func (e *Engine) DeletePrefix(ctx context.Context, bucket, prefix string) (int, 
 	}
 }
 
-// CopyObject 复制对象。replace 非 nil 时用它的 ContentType 与 Meta 替换原值，否则沿用源对象。
+// CopyObject 复制对象：只让目标对象引用同一份内容，不搬数据。
+// replace 非 nil 时用它的 ContentType 与 Meta 替换原值，否则沿用源对象。
 func (e *Engine) CopyObject(ctx context.Context, srcBucket, srcKey, dstBucket, dstKey string, replace *Object) (Object, error) {
 	src, err := e.Meta.GetObject(ctx, srcBucket, srcKey)
 	if err != nil {
@@ -183,61 +196,149 @@ func (e *Engine) CopyObject(ctx context.Context, srcBucket, srcKey, dstBucket, d
 		return Object{}, err
 	}
 	o := Object{
-		ID: newID(), Bucket: dstBucket, Key: dstKey, Size: src.Size, ETag: src.ETag,
+		ID: src.ID, Bucket: dstBucket, Key: dstKey, Size: src.Size, ETag: src.ETag,
 		ContentType: src.ContentType, Meta: src.Meta, LastModified: now(),
 	}
 	if replace != nil {
 		o.ContentType, o.Meta = replace.ContentType, replace.Meta
 	}
-	// 同一个对象原地「复制」只是改元数据，内容文件不动。
-	if !(src.Bucket == dstBucket && src.Key == dstKey) {
-		if err := e.linkOrCopy(src.ID, o.ID); err != nil {
-			return Object{}, err
-		}
-	} else {
-		o.ID = src.ID
-	}
-	prev, err := e.Meta.PutObject(ctx, o)
-	if err != nil {
-		if o.ID != src.ID {
-			e.removeContent(o.ID)
-		}
-		return Object{}, err
-	}
-	if prev != o.ID {
-		e.removeContent(prev)
-	}
-	return o, nil
+	freed, err := e.Meta.PutObject(ctx, o, NewContent{Reuse: true})
+	e.enqueueFree(freed)
+	return o, err
 }
 
-// linkOrCopy 让 dstID 指向与 srcID 相同的内容：能硬链接就硬链接（不占额外空间），
-// 文件系统不支持时退化为逐字节复制。两者都不会产生就地修改，硬链接是安全的。
-func (e *Engine) linkOrCopy(srcID, dstID string) error {
-	src, dst := e.objectPath(srcID), e.objectPath(dstID)
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
+// ---- 收数据与登记 ----
+
+// receive 把 r 收成切好块的一份数据，顺带核对声明的长度与校验值。任何一项核对不过都删掉临时文件。
+func (e *Engine) receive(ctx context.Context, r io.Reader, size int64, chk *Checksum) (chunk.Result, error) {
+	w := e.ch.NewWriter(chk != nil && chk.SHA256 != "")
+	if err := w.Stream(ctx, r, size); err != nil {
+		if errors.Is(err, chunk.ErrIncompleteBody) {
+			return chunk.Result{}, ErrIncompleteBody
+		}
+		return chunk.Result{}, err
 	}
-	if err := os.Link(src, dst); err == nil {
+	res, err := w.Finish()
+	if err != nil {
+		return chunk.Result{}, err
+	}
+	if err := verify(res, size, chk); err != nil {
+		drop(res)
+		return chunk.Result{}, err
+	}
+	return res, nil
+}
+
+// verify 核对一份刚收好的数据：声明了长度就要相等，声明了校验值就要对得上。
+func verify(res chunk.Result, size int64, chk *Checksum) error {
+	if size >= 0 && res.Size != size {
+		return ErrIncompleteBody
+	}
+	if chk == nil {
 		return nil
 	}
-	in, err := os.Open(src)
+	if len(chk.MD5) > 0 && !bytes.Equal(res.MD5, chk.MD5) {
+		return ErrBadDigest
+	}
+	if chk.SHA256 != "" && !strings.EqualFold(res.SHA256, chk.SHA256) {
+		return ErrContentSHA256Mismatch
+	}
+	return nil
+}
+
+// commitContent 把刚收好的一份数据登记进库。
+// 去重命中时临时文件先留着：提交的那一刻库里那份恰好被删掉的话（状态机回 ErrContentMismatch），
+// 还要靠它们真写一遍再提交一次。
+func (e *Engine) commitContent(ctx context.Context, res chunk.Result, save func(NewContent) error) error {
+	c, err := e.placeContent(ctx, res, false)
 	if err != nil {
+		drop(res)
 		return err
 	}
-	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err
+	err = save(c)
+	if errors.Is(err, ErrContentMismatch) && c.Reuse {
+		if c, err = e.placeContent(ctx, res, true); err == nil {
+			err = save(c)
+		}
 	}
-	_, err = io.Copy(out, in)
-	if err == nil {
-		err = out.Sync()
-	}
-	if cerr := out.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		os.Remove(dst)
-	}
+	drop(res)
 	return err
+}
+
+// placeContent 决定这份数据怎么进库：库里已经有完好的同一份内容就只引用（Reuse，不写盘），
+// 否则把块写到足够的节点上。提交元数据失败时不删刚写的块——
+// 可能有同一份数据的另一次上传正在提交、沿用的就是这些文件；没人要的留给巡检清。
+func (e *Engine) placeContent(ctx context.Context, res chunk.Result, force bool) (NewContent, error) {
+	c := NewContent{Chunks: specsOf(res)}
+	if len(c.Chunks) == 0 {
+		return c, nil // 空内容没有块
+	}
+	if !force {
+		alive, err := e.contentAlive(ctx, c.Chunks)
+		if err != nil {
+			return c, err
+		}
+		if alive {
+			c.Reuse = true
+			return c, nil
+		}
+	}
+	nodes, err := e.pickNodes(ctx)
+	if err != nil {
+		return c, err
+	}
+	want := min(e.Replicas(), len(nodes))
+	c.Nodes, err = e.ch.Place(ctx, res, nodes, want)
+	if err != nil {
+		return c, err
+	}
+	c.Nodes = slices.Clone(c.Nodes)
+	return c, nil
+}
+
+// contentAlive 判断库里那份内容是不是还能直接引用：内容在库里，并且每一块都至少有一个活着的副本。
+func (e *Engine) contentAlive(ctx context.Context, cs []ChunkSpec) (bool, error) {
+	ids := make([]string, len(cs))
+	for i, c := range cs {
+		ids[i] = c.ID
+	}
+	exists, err := e.Meta.ContentExists(ctx, contentHash(ids))
+	if err != nil || !exists {
+		return false, err
+	}
+	nodes, err := e.Meta.ListNodes(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, c := range cs {
+		placed, err := e.Meta.ChunkNodes(ctx, c.ID, e.id)
+		if err != nil {
+			return false, err
+		}
+		if slices.Contains(placed, e.id) && e.ch.Verify(c.ID, c.Size) {
+			continue
+		}
+		if !slices.ContainsFunc(placed, func(id string) bool {
+			return slices.ContainsFunc(nodes, func(n Node) bool { return n.ID == id && nodeIsLive(n) })
+		}) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// specsOf 把数据块清单换成元数据这边的写法。
+func specsOf(res chunk.Result) []ChunkSpec {
+	cs := make([]ChunkSpec, len(res.Specs))
+	for i, s := range res.Specs {
+		cs[i] = ChunkSpec{ID: s.ID, Offset: s.Offset, Size: s.Size}
+	}
+	return cs
+}
+
+// drop 删掉一份还没登记的数据的临时文件（核对没过、提交前出错时用）。已经不存在的略过。
+func drop(res chunk.Result) {
+	for _, p := range res.Paths {
+		_ = os.Remove(p)
+	}
 }

@@ -18,7 +18,7 @@ import (
 
 func testEngine(t *testing.T) *Engine {
 	t.Helper()
-	e, err := Open(t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	e, err := Open(t.TempDir(), Options{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -176,8 +176,8 @@ func TestObjectRoundTrip(t *testing.T) {
 	old := o.ID
 
 	o2 := put(t, e, "data", "dir/a.txt", "value-two")
-	if _, err := os.Stat(e.objectPath(old)); !os.IsNotExist(err) {
-		t.Errorf("覆盖后旧内容文件应被删除: %v", err)
+	if alive, err := e.Meta.ContentExists(ctx, old); err != nil || alive {
+		t.Errorf("覆盖后旧内容应没人引用: alive=%v %v", alive, err)
 	}
 	if _, body := get(t, e, "data", "dir/a.txt"); body != "value-two" || o2.ID == old {
 		t.Errorf("覆盖没生效: %q", body)
@@ -196,8 +196,8 @@ func TestObjectRoundTrip(t *testing.T) {
 	if _, _, err := e.GetObject(ctx, "data", "dir/a.txt"); err != ErrNoSuchKey {
 		t.Errorf("删后应报 ErrNoSuchKey: %v", err)
 	}
-	if _, err := os.Stat(e.objectPath(o2.ID)); !os.IsNotExist(err) {
-		t.Errorf("删除后内容文件应不存在: %v", err)
+	if alive, err := e.Meta.ContentExists(ctx, o2.ID); err != nil || alive {
+		t.Errorf("删除后内容应没人引用: alive=%v %v", alive, err)
 	}
 }
 
@@ -479,8 +479,8 @@ func TestMultipart(t *testing.T) {
 	if _, err := e.Meta.GetUpload(ctx, id); err != ErrNoSuchUpload {
 		t.Errorf("完成后上传应消失: %v", err)
 	}
-	if _, err := os.Stat(e.uploadDir(id)); !os.IsNotExist(err) {
-		t.Errorf("完成后分片目录应删除: %v", err)
+	if parts, _ := e.Meta.ListParts(ctx, id); len(parts) != 0 {
+		t.Errorf("完成后分片记录应清掉: %+v", parts)
 	}
 
 	// 放弃上传
@@ -501,8 +501,8 @@ func TestMultipart(t *testing.T) {
 	if err := e.AbortMultipartUpload(ctx, "../../etc"); err != nil {
 		t.Errorf("奇怪的 id 不应出事: %v", err)
 	}
-	if _, err := os.Stat(e.uploadDir(id2)); !os.IsNotExist(err) {
-		t.Errorf("放弃后分片目录应删除: %v", err)
+	if parts, _ := e.Meta.ListParts(ctx, id2); len(parts) != 0 {
+		t.Errorf("放弃后分片记录应清掉: %+v", parts)
 	}
 }
 
@@ -517,7 +517,8 @@ func TestCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.ETag != src.ETag || c.Size != src.Size || c.ID == src.ID {
+	// 复制不搬数据：两个对象指向同一份内容
+	if c.ETag != src.ETag || c.Size != src.Size || c.ID != src.ID {
 		t.Errorf("复制出的对象不对: %+v", c)
 	}
 	if _, body := get(t, e, "dst", "b/c.txt"); body != "content" {
@@ -561,29 +562,25 @@ func TestCopy(t *testing.T) {
 func TestDirLockAndCleanup(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
-	e, err := Open(dir, nil)
+	e, err := Open(dir, Options{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	mustBucket(t, e, "data")
 	id, _ := e.NewMultipartUpload(context.Background(), "data", "k", "", nil)
-	stale := filepath.Join(e.uploads, "deadbeefdeadbeefdeadbeefdeadbeef")
-	if err := os.MkdirAll(stale, 0o755); err != nil {
-		t.Fatal(err)
-	}
 	junk := filepath.Join(e.tmp, "junk")
 	if err := os.WriteFile(junk, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := Open(dir, nil); err == nil {
+	if _, err := Open(dir, Options{}, nil); err == nil {
 		t.Fatal("同一目录第二次 Open 应被目录锁拒绝")
 	}
 	if err := e.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// 关掉之后能重新打开；残留的 tmp 文件与无主分片目录被清掉，有记录的上传保留
-	e, err = Open(dir, nil)
+	// 关掉之后能重新打开；残留的 tmp 文件被清掉，有记录的上传保留
+	e, err = Open(dir, Options{}, nil)
 	if err != nil {
 		t.Fatalf("Close 后重新 Open: %v", err)
 	}
@@ -596,9 +593,6 @@ func TestDirLockAndCleanup(t *testing.T) {
 	}
 	if _, err := os.Stat(junk); !os.IsNotExist(err) {
 		t.Errorf("tmp 残留应被清掉: %v", err)
-	}
-	if _, err := os.Stat(stale); !os.IsNotExist(err) {
-		t.Errorf("无主分片目录应被清掉: %v", err)
 	}
 }
 
@@ -688,6 +682,8 @@ func TestAdminsSessionsKeys(t *testing.T) {
 	if err := e.Meta.TouchKey(ctx, "AK1", now); err != nil {
 		t.Fatal(err)
 	}
+	// 「最近使用时间」是攒着批量提交的：这里手动提交一次再查
+	e.Meta.(*clusterMeta).flush(ctx)
 	if k3, _ := e.Meta.GetKey(ctx, "AK1"); k3.LastUsedAt == nil || !k3.LastUsedAt.Equal(now) {
 		t.Errorf("TouchKey 不对: %+v", k3.LastUsedAt)
 	}

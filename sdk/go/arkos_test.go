@@ -20,7 +20,7 @@ import (
 func startTestServer(t *testing.T) (*httptest.Server, string, string) {
 	t.Helper()
 	dir := t.TempDir()
-	eng, err := store.Open(dir, slog.Default())
+	eng, err := store.Open(dir, store.Options{}, slog.Default())
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}

@@ -17,7 +17,7 @@ import (
 
 func TestGoSDK_CreateBucketWithKey(t *testing.T) {
 	dir := t.TempDir()
-	eng, err := store.Open(dir, slog.Default())
+	eng, err := store.Open(dir, store.Options{}, slog.Default())
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}

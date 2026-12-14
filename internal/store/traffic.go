@@ -34,7 +34,7 @@ ON CONFLICT(bucket_hour) DO UPDATE SET
 // QueryTraffic 查询自 since 起的全部小时桶统计（按时间升序）。
 func (m *sqliteMeta) QueryTraffic(ctx context.Context, since time.Time) ([]TrafficBucket, error) {
 	sinceKey := since.UTC().Format(trafficHourLayout)
-	rows, err := m.db.QueryContext(ctx,
+	rows, err := m.q.QueryContext(ctx,
 		`SELECT bucket_hour, ingress_bytes, egress_bytes, requests FROM traffic_stats WHERE bucket_hour >= ? ORDER BY bucket_hour ASC`,
 		sinceKey,
 	)

@@ -101,7 +101,7 @@ func (s *Server) Routes(console http.Handler) http.Handler {
 	r.Use(s.recoverer, secureHeaders, s.requestLog)
 	r.GET("/healthz", func(c *gin.Context) { c.String(http.StatusOK, "ok\n") })
 
-	api := r.Group(apiPrefix)
+	api := r.Group(apiPrefix, s.alignMeta)
 	j := api.Group("", s.limitBody(maxJSONSize))
 	j.POST("/auth/login", s.login)
 	j.POST("/auth/refresh", s.refresh)
@@ -291,6 +291,14 @@ func (s *Server) recoverer(c *gin.Context) {
 			}
 		}
 	}()
+	c.Next()
+}
+
+// alignMeta 让管理接口读到最新的元数据：集群里哪个节点都能接请求，本机不是主节点时
+// 先把自己的元数据对齐到主节点当前的进度，别的节点上刚做的改动这里马上能看到。
+// 单节点、或者自己就是主节点时什么都不做。
+func (s *Server) alignMeta(c *gin.Context) {
+	s.e.Barrier(c.Request.Context())
 	c.Next()
 }
 

@@ -53,16 +53,26 @@ var errStopScan = errors.New("stop scan")
 // scanRange 从游标处扫至多 limit 个键交给 fn。hi 为空表示前缀的区间没有可表达的上界
 // （前缀以 0xFF 字节结尾），这时逐个比对前缀，越界即停。fn 返回 errStopScan 时提前结束且不算错误。
 func (e *Engine) scanRange(ctx context.Context, bucket string, cur listCursor, hi, prefix string, limit int, fn func(Object) error) error {
-	err := e.Meta.ScanObjects(ctx, bucket, cur.key, cur.inclusive, hi, limit, func(o Object) error {
-		if hi == "" && !strings.HasPrefix(o.Key, prefix) {
-			return errStopScan
-		}
-		return fn(o)
-	})
-	if errors.Is(err, errStopScan) {
-		return nil
+	lo, incl := cur.key, cur.inclusive
+	if lo == "" {
+		incl = true
 	}
-	return err
+	objs, err := e.Meta.ListObjects(ctx, bucket, lo, incl, hi, limit)
+	if err != nil {
+		return err
+	}
+	for _, o := range objs {
+		if hi == "" && !strings.HasPrefix(o.Key, prefix) {
+			break
+		}
+		if err := fn(o); err != nil {
+			if errors.Is(err, errStopScan) {
+				return nil
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 // ListObjects 按键序列举一个桶（S3 ListObjectsV1/V2 与管理口文件列表共用）。

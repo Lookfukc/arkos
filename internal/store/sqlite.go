@@ -5,196 +5,81 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"time"
 
 	// 纯 Go 的 SQLite 驱动，编进二进制，部署方不用装任何东西。
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 )
 
 // ErrSettingNotFound 表示设置项还不存在。
 var ErrSettingNotFound = errors.New("setting not found")
 
-// sqliteMeta 是 Meta 的 SQLite 实现。
-type sqliteMeta struct{ db *sql.DB }
+// dbtx 是 *sql.DB 和 *sql.Tx 共有的那部分。状态机里的 SQL 一律通过 m.q 执行：
+// 应用日志时它指向事务，平时指向连接池。这样同一个方法既能单独跑，也能并进一条日志的事务里。
+type dbtx interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
 
-func (e *Engine) openMeta() error {
-	dsn := e.dbPath + "?_txlock=immediate&_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
+// sqliteMeta 是 Meta 的 SQLite 实现（也就是状态机）。
+type sqliteMeta struct {
+	db *sql.DB
+	q  dbtx
+	ro bool // 只读连接：只用来查询，写进去会得到 SQLITE_READONLY
+
+	// 下面三项只在应用一条日志期间有值
+	tx    *sql.Tx
+	at    time.Time
+	freed []FreedChunk
+}
+
+// openMeta 打开元数据库。readonly 为 true 时用只读方式打开（query_only：能正常读 WAL，
+// 但任何写入都会报错），建表只对可写连接做。
+func openMeta(path string, readonly bool) (*sqliteMeta, error) {
+	dsn := path + "?_txlock=immediate&_pragma=busy_timeout(10000)"
+	if readonly {
+		dsn += "&_pragma=query_only(true)"
+	} else {
+		dsn += "&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"
+	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	db.SetMaxOpenConns(4)
-	db.SetMaxIdleConns(4)
-	m := &sqliteMeta{db: db}
-	if err := m.migrate(); err != nil {
-		db.Close()
-		return err
+	m := &sqliteMeta{db: db, q: db, ro: readonly}
+	if !readonly {
+		db.SetMaxOpenConns(4)
+		db.SetMaxIdleConns(4)
+		if err := m.migrate(); err != nil {
+			db.Close()
+			return nil, err
+		}
+		_ = os.Chmod(path, 0o600) // 库里存着密钥明文，文件只给运行账号读；Windows 上忽略结果
+	} else {
+		db.SetMaxOpenConns(8)
 	}
-	_ = os.Chmod(e.dbPath, 0o600) // 库里存着密钥明文，文件只给运行账号读；Windows 上忽略结果
-	e.Meta = m
-	return nil
+	return m, nil
 }
 
 func (m *sqliteMeta) Close() error { return m.db.Close() }
 
-// migrations 按顺序执行，PRAGMA user_version 记录已经执行到第几条；只追加，不改旧条目。
-var migrations = []string{`
-CREATE TABLE buckets (
-  name        TEXT PRIMARY KEY,
-  public_read INTEGER NOT NULL DEFAULT 0,
-  created_at  TEXT NOT NULL,
-  updated_at  TEXT NOT NULL
-);
-CREATE TABLE objects (
-  bucket        TEXT NOT NULL,
-  key           TEXT NOT NULL,
-  id            TEXT NOT NULL,
-  size          INTEGER NOT NULL,
-  etag          TEXT NOT NULL,
-  content_type  TEXT NOT NULL DEFAULT '',
-  meta          TEXT NOT NULL DEFAULT '{}',
-  last_modified TEXT NOT NULL,
-  PRIMARY KEY (bucket, key)
-) WITHOUT ROWID;
-CREATE TABLE uploads (
-  id           TEXT PRIMARY KEY,
-  bucket       TEXT NOT NULL,
-  key          TEXT NOT NULL,
-  content_type TEXT NOT NULL DEFAULT '',
-  meta         TEXT NOT NULL DEFAULT '{}',
-  initiated    TEXT NOT NULL
-);
-CREATE INDEX idx_uploads_bucket ON uploads(bucket, key);
-CREATE TABLE parts (
-  upload_id     TEXT NOT NULL,
-  part_number   INTEGER NOT NULL,
-  size          INTEGER NOT NULL,
-  etag          TEXT NOT NULL,
-  last_modified TEXT NOT NULL,
-  PRIMARY KEY (upload_id, part_number)
-) WITHOUT ROWID;
-CREATE TABLE users (
-  id              INTEGER PRIMARY KEY AUTOINCREMENT,
-  user_name       TEXT NOT NULL UNIQUE,
-  password_hash   TEXT NOT NULL,
-  role            TEXT NOT NULL DEFAULT 'super_admin',
-  grants          TEXT NOT NULL DEFAULT '[]',
-  status          INTEGER NOT NULL DEFAULT 1,
-  must_change_pwd INTEGER NOT NULL DEFAULT 0,
-  token_version   INTEGER NOT NULL DEFAULT 1,
-  created_at      TEXT NOT NULL,
-  last_login_at   TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE sessions (
-  id         TEXT PRIMARY KEY,
-  admin_id   INTEGER NOT NULL,
-  token_hash TEXT NOT NULL,
-  ip         TEXT NOT NULL DEFAULT '',
-  user_agent TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL,
-  expires_at TEXT NOT NULL
-) WITHOUT ROWID;
-CREATE INDEX idx_sessions_admin ON sessions(admin_id);
-CREATE TABLE access_keys (
-  access_key   TEXT PRIMARY KEY,
-  secret_key   TEXT NOT NULL,
-  name         TEXT NOT NULL,
-  grants       TEXT NOT NULL DEFAULT '[]',
-  enabled      INTEGER NOT NULL DEFAULT 1,
-  expires_at   TEXT NOT NULL DEFAULT '',
-  created_by   TEXT NOT NULL DEFAULT '',
-  created_at   TEXT NOT NULL,
-  last_used_at TEXT NOT NULL DEFAULT ''
-) WITHOUT ROWID;
-CREATE TABLE login_logs (
-  id         INTEGER PRIMARY KEY AUTOINCREMENT,
-  admin_id   INTEGER NOT NULL DEFAULT 0,
-  user_name  TEXT NOT NULL DEFAULT '',
-  ip         TEXT NOT NULL DEFAULT '',
-  browser    TEXT NOT NULL DEFAULT '',
-  platform   TEXT NOT NULL DEFAULT '',
-  status     INTEGER NOT NULL,
-  error_msg  TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL
-);
-CREATE INDEX idx_login_logs_admin ON login_logs(admin_id, id);
-CREATE TABLE op_logs (
-  id         INTEGER PRIMARY KEY AUTOINCREMENT,
-  admin_id   INTEGER NOT NULL DEFAULT 0,
-  user_name  TEXT NOT NULL DEFAULT '',
-  action     TEXT NOT NULL,
-  target     TEXT NOT NULL DEFAULT '',
-  detail     TEXT NOT NULL DEFAULT '',
-  ip         TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL
-);
-CREATE TABLE settings (
-  key   TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-) WITHOUT ROWID;
-`, `
-ALTER TABLE buckets ADD COLUMN quota_bytes INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE access_keys ADD COLUMN owner_id INTEGER NOT NULL DEFAULT 0;
-CREATE TABLE user_groups (
-  id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  name        TEXT NOT NULL UNIQUE,
-  description TEXT NOT NULL DEFAULT '',
-  grants      TEXT NOT NULL DEFAULT '[]',
-  created_at  TEXT NOT NULL
-);
-CREATE TABLE user_group_members (
-  group_id INTEGER NOT NULL,
-  user_id  INTEGER NOT NULL,
-  PRIMARY KEY (group_id, user_id)
-) WITHOUT ROWID;
-CREATE INDEX idx_group_members_user ON user_group_members(user_id);
-CREATE INDEX idx_op_logs_admin ON op_logs(admin_id, id);
-`, `
-CREATE TABLE traffic_stats (
-  bucket_hour   TEXT PRIMARY KEY,
-  ingress_bytes INTEGER NOT NULL DEFAULT 0,
-  egress_bytes  INTEGER NOT NULL DEFAULT 0,
-  requests      INTEGER NOT NULL DEFAULT 0
-) WITHOUT ROWID;
-`, `
-ALTER TABLE user_groups ADD COLUMN restrictions TEXT NOT NULL DEFAULT '[]';
-`}
-
-func (m *sqliteMeta) migrate() error {
-	ctx := context.Background()
-	conn, err := m.db.Conn(ctx)
-	if err != nil {
-		return err
+// now 是状态机眼里的「现在」。应用日志时是这条日志的提议时间，这样每个节点算出来的结果一模一样；
+// 不在应用日志时（比如本机测试直接调）才用系统时间。
+func (m *sqliteMeta) now() time.Time {
+	if !m.at.IsZero() {
+		return m.at
 	}
-	defer conn.Close()
-	var version int
-	if err := conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
-		return fmt.Errorf("读取数据库版本: %w", err)
-	}
-	for i := version; i < len(migrations); i++ {
-		tx, err := conn.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, migrations[i]); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("执行第 %d 条迁移: %w", i+1, err)
-		}
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", i+1)); err != nil {
-			tx.Rollback()
-			return err
-		}
-		if err := tx.Commit(); err != nil {
-			return err
-		}
-	}
-	return nil
+	return time.Now().UTC().Truncate(time.Millisecond)
 }
 
-// write 在一个立即加锁的写事务里执行 fn。
+// write 在一个立即加锁的写事务里执行 fn。正在应用日志时直接用那条日志的事务，不再嵌套。
 func (m *sqliteMeta) write(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	if m.tx != nil {
+		return fn(m.tx)
+	}
+	m.freed = nil
 	tx, err := m.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -204,6 +89,18 @@ func (m *sqliteMeta) write(ctx context.Context, fn func(tx *sql.Tx) error) error
 		return err
 	}
 	return tx.Commit()
+}
+
+// isReadonlyError 判断是不是「往只读连接里写」的错：说明这个操作其实是个写操作。
+func isReadonlyError(err error) bool {
+	var e *sqlite.Error
+	return errors.As(err, &e) && e.Code()&0xff == 8
+}
+
+// isConstraintError 判断是不是违反约束（重名、非空、找不到外键）——这类错误是业务上的「不行」，原样告诉调用方。
+func isConstraintError(err error) bool {
+	var e *sqlite.Error
+	return errors.As(err, &e) && e.Code()&0xff == 19
 }
 
 const (
