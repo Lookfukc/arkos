@@ -125,6 +125,10 @@ func (s *Server) Bootstrap(ctx context.Context) (string, error) {
 	}
 	a := &store.Admin{UserName: name, PasswordHash: string(hash), Status: 1, MustChangePwd: generated, CreatedAt: s.now()}
 	if err := s.e.Meta.InsertAdmin(ctx, a); err != nil {
+		// 多节点同时首次启动时，另一个节点可能先一步建好了首个管理员
+		if errors.Is(err, store.ErrNameTaken) {
+			return "", nil
+		}
 		return "", err
 	}
 	if generated {
