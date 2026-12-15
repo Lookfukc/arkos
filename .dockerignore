@@ -16,4 +16,13 @@ bin
 *.md
 Makefile
 docker-compose.yml
+docker-compose.cluster.yml
 .dockerignore
+docs
+sdk
+bench
+
+# 本地部署设置，里面有密码，不进构建目录
+.env
+.env.*
+.env.local

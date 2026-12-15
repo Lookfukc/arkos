@@ -35,4 +35,4 @@ clean:
 	rm -rf bin
 
 docker:
-	docker build --build-arg VERSION=$(VERSION) -t arkos:$(VERSION) .
+	docker build --build-arg VERSION=$(VERSION) --build-arg VCS_REF=$(shell git rev-parse --short HEAD 2>/dev/null) -t arkos:$(VERSION) .

@@ -348,7 +348,7 @@ url := client.PresignGet("assets", "docs/hello.txt", time.Hour)
 export ARKOS_CLUSTER_SECRET=$(openssl rand -hex 24)      # Windows PowerShell 里用：$env:ARKOS_CLUSTER_SECRET = "<一串随机字符>"
 
 docker compose -f docker-compose.cluster.yml up -d
-docker compose -f docker-compose.cluster.yml logs        # 管理员密码在这里：没设 ARKOS_ADMIN_PASSWORD 时随机生成，只打印一次
+docker compose -f docker-compose.cluster.yml logs        # 管理员密码在这里：没设 ARKOS_ADMIN_PASSWORD 时随机生成，改掉之前每次启动都会打一遍
 ```
 
 没设 `ARKOS_CLUSTER_SECRET` 时 compose 会直接报错，不会带着人人都知道的口令起来。
@@ -361,7 +361,7 @@ docker compose -f docker-compose.cluster.yml logs        # 管理员密码在这
 | `arkos2` | `n2` | `http://127.0.0.1:9010` | `http://127.0.0.1:9011` |
 | `arkos3` | `n3` | `http://127.0.0.1:9020` | `http://127.0.0.1:9021` |
 
-随便打开哪一个控制台都是同一个集群。管理员账号在集群里只有一份，在哪个节点建的，密码就只在那个节点的日志里。
+随便打开哪一个控制台都是同一个集群。管理员账号在集群里只有一份；没设 `ARKOS_ADMIN_PASSWORD` 时密码是随机生成的，三个节点每次启动都会把同一个密码打在各自的日志里，改掉之前不会变。
 
 ### 11.3 部署在三台服务器上
 

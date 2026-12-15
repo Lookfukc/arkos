@@ -20,3 +20,7 @@ __pycache__/
 # 压测（bench/）的本地产物：交叉编译出来的二进制和压测结果
 /bench/out/
 /bench/results/
+# 本地部署设置，里面有密码，不进版本库；照着 .env.example 写
+/.env
+/.env.*
+!/.env.example

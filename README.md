@@ -56,12 +56,32 @@ docker compose up -d --build
 docker logs arkos
 ```
 
-也可以在 `docker-compose.yml` 里取消 `ARKOS_ADMIN_PASSWORD` 的注释，自己指定密码（不能为空，最多 72 字节）。自己指定的密码不强制修改；随机生成的密码在首次登录后必须改掉。
+也可以自己指定密码：设 `ARKOS_ADMIN_PASSWORD`（不能为空，最多 72 字节）。自己指定的密码不强制修改；随机生成的密码在首次登录后必须改掉。
+
+要改设置不用动 `docker-compose.yml`：在环境变量里设，或者照着 `.env.example` 写一份 `.env` 放在它旁边，docker compose 会自动读取。能设的变量见下面的 [配置](#配置)。
 
 - S3 地址：`http://<主机>:9000`
 - 控制台：`http://127.0.0.1:9001`。在服务器本机的浏览器里打开；远程管理先用 `ssh -L 9001:127.0.0.1:9001 user@<主机>` 建隧道，再在本地打开这个地址。
 
 国内网络构建镜像时，在 `docker-compose.yml` 的 `build.args` 里打开 `GOPROXY` 和 `NPM_CONFIG_REGISTRY` 两个镜像源。
+
+### 直接用镜像
+
+不从源码构建时，拉下镜像直接起。所有设置都是环境变量，用 `-e` 传：
+
+```bash
+docker run -d --name arkos \
+  -p 9000:9000 -p 127.0.0.1:9001:9001 \
+  -e ARKOS_ADMIN_PASSWORD='换成你自己的密码' \
+  -v arkos-data:/data \
+  --stop-timeout 30 \
+  <镜像名>:<版本>
+```
+
+- **数据在命名卷 `arkos-data` 里。** 要放到指定目录就换成 `-v /path/to/data:/data`，并保证这个目录对 UID 1000 可写。
+- **停止要留够时间。** arkos 收到停止信号后先把手里的请求做完、把节点从集群里退干净，最多要十几秒；`--stop-timeout 30` 就是给它留的这个时间（compose 里对应 `stop_grace_period`）。
+- **镜像里没有 shell。** 除了 arkos 自己没有任何可执行文件，`docker exec` 进去执行命令是不行的；要看数据卷就另起一个带 shell 的容器把它挂进去。
+- **想用 compose：** 把仓库里的 `docker-compose.yml` 和 `.env.example` 拿下来，删掉 `docker-compose.yml` 里 `build:` 那几行，在 `.env` 里把 `ARKOS_IMAGE` 写成镜像名，`docker compose up -d`。
 
 ## 接入
 
@@ -122,7 +142,7 @@ S3Client s3 = S3Client.builder()
 
 ## 配置
 
-全部通过环境变量配置。
+全部通过环境变量配置，没有配置文件。直接运行二进制时用 `export`，用 Docker 时写在 `docker run -e` 或 compose 的 `environment` 里。
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
@@ -132,7 +152,7 @@ S3Client s3 = S3Client.builder()
 | `ARKOS_PUBLIC_URL` | 空 | 数据口的对外地址，预签名链接和分片上传完成后返回的对象地址以它开头。前面有反向代理时填 `https://` 开头的地址；留空则按请求推断，端口按 arkos 自己监听的算，只适合客户端直连 |
 | `ARKOS_REGION` | `us-east-1` | 区域名，只用于展示。验签时以客户端签名里带的区域为准 |
 | `ARKOS_ADMIN_USER` | `admin` | 首次启动时创建的超级管理员账号 |
-| `ARKOS_ADMIN_PASSWORD` | 空 | 该超级管理员的密码。留空则随机生成，并在第一次启动的日志里打印一次 |
+| `ARKOS_ADMIN_PASSWORD` | 空 | 该超级管理员的密码。留空则随机生成，在改掉之前每次启动都打在启动日志里 |
 | `ARKOS_SECRET_KEY` | 空 | 管理口令牌的签名密钥。留空则随机生成并存进数据目录；换掉它会让所有已登录的会话失效 |
 | `ARKOS_ACCESS_TOKEN_TTL` | `2h` | 访问令牌的有效期 |
 | `ARKOS_REFRESH_TOKEN_TTL` | `168h` | 会话的有效期，不能短于访问令牌 |
@@ -153,6 +173,8 @@ S3Client s3 = S3Client.builder()
 | `ARKOS_CLUSTER_SECRET` | 自动生成 | 节点之间互相认人的口令。多节点必须显式设，并且所有节点一样 |
 | `ARKOS_REPLICAS` | 单机 1，多节点 2 | 每个数据块存几份，1–3。也可以以后在控制台「集群节点」页改 |
 | `ARKOS_PPROF_ADDR` | 空（不开） | 性能分析接口的监听地址，排查性能问题时临时打开。它能看到进程内部，不要对外暴露 |
+
+容器里还可以设 `TZ`（如 `Asia/Shanghai`）：日志里的时间按这个时区显示。镜像自带时区数据，不用另外挂载。
 
 ## 数据目录
 
@@ -352,6 +374,16 @@ go build -o bin/arkos .
 ```bash
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o bin/arkos-linux-arm64 .
 ```
+
+镜像一次构建出 amd64 和 arm64 两个平台（需要 [buildx](https://github.com/docker/buildx)）：
+
+```bash
+docker buildx build --platform linux/amd64,linux/arm64 \
+  --build-arg VERSION=0.1.0 --build-arg VCS_REF=$(git rev-parse --short HEAD) \
+  -t <镜像名>:0.1.0 --push .
+```
+
+只构建本机平台的镜像时加 `--load`，不要 `--push`。
 
 其它命令：
 
