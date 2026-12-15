@@ -125,8 +125,8 @@ func Load() (*Config, error) {
 	if c.AccessTTL < time.Minute || c.RefreshTTL < c.AccessTTL {
 		return nil, errors.New("ARKOS_ACCESS_TOKEN_TTL 至少 1m，且 ARKOS_REFRESH_TOKEN_TTL 不能短于它")
 	}
-	if len(c.AdminPassword) > 0 && len(c.AdminPassword) < 8 {
-		return nil, errors.New("ARKOS_ADMIN_PASSWORD 至少 8 位；不设则随机生成")
+	if len(c.AdminPassword) > 72 {
+		return nil, errors.New("ARKOS_ADMIN_PASSWORD 最多 72 字节；不设则随机生成")
 	}
 	return c, nil
 }

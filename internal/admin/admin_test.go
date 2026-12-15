@@ -402,10 +402,34 @@ func TestConfiguredPasswordNeedsNoChange(t *testing.T) {
 	}
 }
 
+// 密码只要求非空：一位也能用，自己指定的初始密码、改密码、新建用户都是。
+func TestOneCharacterPasswordIsAccepted(t *testing.T) {
+	en := newEnvWith(t, "1")
+	vo := en.login(rootUser, "1")
+	if vo.MustChangePwd {
+		t.Fatal("自己指定的一位密码不该强制修改")
+	}
+
+	// 改成另一位可以；空的不行。
+	en.do(http.MethodPut, "/api/v1/auth/password", vo.AccessToken, map[string]string{"oldPassword": "1", "newPassword": "2"}).
+		want(t, http.StatusOK, nil)
+	vo = en.login(rootUser, "2")
+	if vo.MustChangePwd {
+		t.Fatal("改完之后不该强制修改")
+	}
+	en.do(http.MethodPut, "/api/v1/auth/password", vo.AccessToken, map[string]string{"oldPassword": "2", "newPassword": ""}).
+		want(t, http.StatusBadRequest, nil)
+
+	// 新建用户同样只要求非空。
+	en.do(http.MethodPost, "/api/v1/users", vo.AccessToken, map[string]string{"userName": "bob", "password": "x"}).want(t, http.StatusOK, nil)
+	if b := en.login("bob", "x"); !b.MustChangePwd {
+		t.Fatal("新建用户的密码应当要求首次登录修改")
+	}
+}
+
 func TestBootstrapRejectsBadConfig(t *testing.T) {
-	// 宁可启动失败，也不建一个弱密码或用户名不合规的管理员。
+	// 宁可启动失败，也不建一个密码超长或用户名不合规的管理员。
 	for _, c := range []struct{ user, pass, want string }{
-		{"admin", "short", "ARKOS_ADMIN_PASSWORD"},
 		{"admin", strings.Repeat("p", 73), "ARKOS_ADMIN_PASSWORD"},
 		{"bad name", "long-enough-pass", "ARKOS_ADMIN_USER"},
 		{"ab", "long-enough-pass", "ARKOS_ADMIN_USER"},
@@ -463,10 +487,10 @@ func TestFirstLoginMustChangePassword(t *testing.T) {
 	en.do(http.MethodPost, "/api/v1/buckets", vo.AccessToken, map[string]string{"name": "photos"}).want(t, http.StatusForbidden, nil)
 	en.do(http.MethodGet, "/api/v1/auth/profile", vo.AccessToken, nil).want(t, http.StatusOK, nil)
 
-	// 改密码：原密码不对、太短、和原来一样，都不行。
+	// 改密码：原密码不对、新密码为空、和原来一样，都不行。
 	for _, in := range []map[string]string{
 		{"oldPassword": "wrong-password", "newPassword": changedPass},
-		{"oldPassword": en.rootPass, "newPassword": "short"},
+		{"oldPassword": en.rootPass, "newPassword": ""},
 		{"oldPassword": en.rootPass, "newPassword": en.rootPass},
 	} {
 		en.do(http.MethodPut, "/api/v1/auth/password", vo.AccessToken, in).want(t, http.StatusBadRequest, nil)
@@ -963,7 +987,7 @@ func TestAdminManagement(t *testing.T) {
 	for _, name := range []string{"ab", "-abc", "has space", "中文用户名", strings.Repeat("a", 33)} {
 		en.do(http.MethodPost, api, tok, map[string]string{"userName": name, "password": "another-pass"}).want(t, http.StatusBadRequest, nil)
 	}
-	en.do(http.MethodPost, api, tok, map[string]string{"userName": "bob", "password": "short"}).want(t, http.StatusBadRequest, nil)
+	en.do(http.MethodPost, api, tok, map[string]string{"userName": "bob", "password": ""}).want(t, http.StatusBadRequest, nil)
 
 	// 新建：用户名统一成小写，首个密码由创建者定，首次登录后必须改。
 	var bob store.Admin

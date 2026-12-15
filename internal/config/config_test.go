@@ -63,7 +63,7 @@ func TestInvalidValuesAreRejected(t *testing.T) {
 	cases := map[string]string{
 		"ARKOS_LOG_LEVEL":            "verbose",
 		"ARKOS_LOG_FORMAT":           "xml",
-		"ARKOS_ADMIN_PASSWORD":       "short",
+		"ARKOS_ADMIN_PASSWORD":       strings.Repeat("p", 73),
 		"ARKOS_ACCESS_TOKEN_TTL":     "30s",
 		"ARKOS_REFRESH_TOKEN_TTL":    "1h",
 		"ARKOS_ACCESS_TOKEN_TTL Bad": "x",

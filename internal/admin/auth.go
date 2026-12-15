@@ -23,7 +23,7 @@ const (
 	loginMaxFail = 5
 	// 同时做密码哈希校验的上限：bcrypt 很吃 CPU，不设上限的话登录接口就成了打满 CPU 的入口。
 	bcryptConcurrency = 4
-	minPasswordLen    = 8
+	minPasswordLen    = 1  // 只要求非空，设多长由用户自己决定
 	maxPasswordLen    = 72 // bcrypt 只看前 72 字节，超长的直接拒绝而不是悄悄截断
 )
 
@@ -464,7 +464,7 @@ func (s *Server) writeLoginLog(ctx context.Context, adminID int64, name, ip stri
 func checkPassword(pw string) error {
 	switch {
 	case len(pw) < minPasswordLen:
-		return errors.New("密码至少 8 位")
+		return errors.New("密码不能为空")
 	case len(pw) > maxPasswordLen:
 		return errors.New("密码最多 72 字节")
 	}

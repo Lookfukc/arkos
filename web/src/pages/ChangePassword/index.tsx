@@ -67,10 +67,7 @@ const ChangePassword: React.FC = () => {
           <Form.Item
             label={t("新密码")}
             name="newPassword"
-            rules={[
-              { required: true, message: t("请输入新密码") },
-              { min: 8, message: t("新密码至少 8 位") },
-            ]}
+            rules={[{ required: true, message: t("请输入新密码") }]}
           >
             <Input.Password prefix={<LockOutlined />} autoComplete="new-password" />
           </Form.Item>

@@ -33,7 +33,7 @@ var enMessages = map[string]string{
 	"账号已停用":             "Account disabled",
 	"原密码不正确":            "Current password is incorrect",
 	"新密码不能和原密码相同":       "The new password must differ from the current one",
-	"密码至少 8 位":          "Password must be at least 8 characters",
+	"密码不能为空":            "Password cannot be empty",
 	"密码最多 72 字节":        "Password must not exceed 72 bytes",
 	// 权限
 	"需要超级管理员权限":      "Super admin required",

@@ -32,9 +32,9 @@ services:
       ARKOS_CONSOLE_ADDRESS: ":9001"
       # S3 区域名，只用于展示；客户端签名时带的区域以请求为准
       ARKOS_REGION: "us-east-1"
-      # 首个管理员。密码不设的话会随机生成，并在第一次启动的日志里打印一次（docker logs arkos）。
+      # 首个管理员。密码不设的话会随机生成，改掉之前每次启动都会在日志里打印（docker logs arkos）。
       ARKOS_ADMIN_USER: "admin"
-      # ARKOS_ADMIN_PASSWORD: "换成你自己的密码，至少 8 位"
+      # ARKOS_ADMIN_PASSWORD: "换成你自己的密码"
       # 管理口令牌的签名密钥。不设则首次启动随机生成并存进数据目录（换掉它会让所有已登录会话失效）。
       # ARKOS_SECRET_KEY: "一串足够长的随机字符串"
       # 放在反向代理后面时打开，日志与登录记录里才能拿到真实客户端地址，

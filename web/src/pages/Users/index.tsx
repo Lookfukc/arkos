@@ -355,11 +355,8 @@ const Users: React.FC = () => {
           <Form.Item
             label={t("初始密码")}
             name="password"
-            extra={t("至少 8 位字符，首次登录须修改密码")}
-            rules={[
-              { required: true, message: t("请输入初始密码") },
-              { min: 8, message: t("密码至少 8 位") },
-            ]}
+            extra={t("首次登录须修改密码")}
+            rules={[{ required: true, message: t("请输入初始密码") }]}
           >
             <Input.Password
               addonAfter={
@@ -431,10 +428,7 @@ const Users: React.FC = () => {
           <Form.Item
             label={t("新密码")}
             name="password"
-            rules={[
-              { required: true, message: t("请输入新密码") },
-              { min: 8, message: t("密码至少 8 位") },
-            ]}
+            rules={[{ required: true, message: t("请输入新密码") }]}
           >
             <Input.Password
               addonAfter={
