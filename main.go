@@ -186,7 +186,6 @@ type startupInfo struct {
 	apiNICs     []string // 数据口在本机网卡上的地址，别的机器用它们连进来；没有就是空
 	consoleURL  string   // 管理口的地址
 	consoleNICs []string // 管理口在本机网卡上的地址，没有就是空
-	nicNote     string   // 网卡地址后面的说明，没有网卡地址时为空
 	consoleNote string   // 管理口的可达性说明，可以为空
 	dataDir     string
 	region      string
@@ -196,12 +195,11 @@ type startupInfo struct {
 // 地址是按监听地址推出来的：宿主机把端口映射成多少，程序自己不知道，以 docker run / compose 里的为准。
 // 设了 ARKOS_PUBLIC_URL 就显示它，那也是预签名链接开头的地址。
 func newStartupInfo(cfg *config.Config, version string, consoleReady bool) startupInfo {
-	return buildStartupInfo(cfg, version, consoleReady, nicIPv4(), inContainer())
+	return buildStartupInfo(cfg, version, consoleReady, nicIPv4())
 }
 
-// buildStartupInfo 是 newStartupInfo 的主体。本机的网卡地址和「是不是跑在容器里」由调用方给，
-// 这样测试不用依赖跑测试的那台机器。
-func buildStartupInfo(cfg *config.Config, version string, consoleReady bool, nics []string, container bool) startupInfo {
+// buildStartupInfo 是 newStartupInfo 的主体。本机的网卡地址由调用方给，这样测试不用依赖跑测试的那台机器。
+func buildStartupInfo(cfg *config.Config, version string, consoleReady bool, nics []string) startupInfo {
 	info := startupInfo{
 		version:    version,
 		goVersion:  runtime.Version() + " " + runtime.GOOS + "/" + runtime.GOARCH,
@@ -216,12 +214,6 @@ func buildStartupInfo(cfg *config.Config, version string, consoleReady bool, nic
 		info.apiNICs = nicURLs(cfg.Address, nics)
 	}
 	info.consoleNICs = nicURLs(cfg.ConsoleAddress, nics)
-	if len(info.apiNICs) > 0 || len(info.consoleNICs) > 0 {
-		info.nicNote = "本机网卡"
-		if container {
-			info.nicNote = "容器里的地址，别的机器要用宿主机的 IP 加上映射的端口"
-		}
-	}
 	switch {
 	case !consoleReady:
 		info.consoleNote = "控制台页面没有构建进来，只有管理接口"
@@ -306,12 +298,6 @@ func nicIPv4() []string {
 	return out
 }
 
-// inContainer 判断自己是不是跑在容器里。容器里的「本机网卡」是容器自己的地址，不是宿主机的。
-func inContainer() bool {
-	_, err := os.Stat("/.dockerenv")
-	return err == nil
-}
-
 // listenHost 取出监听地址里的主机部分；不是「主机:端口」的写法返回空串。
 func listenHost(addr string) string {
 	host, _, err := net.SplitHostPort(addr)
@@ -344,9 +330,6 @@ func printStartup(log *slog.Logger, w io.Writer, jsonFormat bool, info startupIn
 		if len(info.consoleNICs) > 0 {
 			attrs = append(attrs, "consoleNics", info.consoleNICs)
 		}
-		if info.nicNote != "" {
-			attrs = append(attrs, "nicNote", info.nicNote)
-		}
 		if info.consoleNote != "" {
 			attrs = append(attrs, "consoleNote", info.consoleNote)
 		}
@@ -360,11 +343,8 @@ func printStartup(log *slog.Logger, w io.Writer, jsonFormat bool, info startupIn
 	fmt.Fprintf(w, "arkos %s (%s)\n\n", info.version, info.goVersion)
 	printRow := func(label, value string, nics []string) {
 		fmt.Fprintf(w, "%s%s\n", padLabel(label), value)
-		// 网卡地址接着这一行往下排，值对齐到同一列；说明跟在最后一个地址后面。
-		for i, u := range nics {
-			if i == len(nics)-1 && info.nicNote != "" {
-				u += "  （" + info.nicNote + "）"
-			}
+		// 网卡地址接着这一行往下排，值对齐到同一列。
+		for _, u := range nics {
 			fmt.Fprintln(w, strings.Repeat(" ", labelWidth+1)+u)
 		}
 	}

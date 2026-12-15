@@ -264,13 +264,11 @@ func TestNewStartupInfo(t *testing.T) {
 		name            string
 		cfg             config.Config
 		nics            []string // 本机的网卡地址
-		container       bool     // 是不是跑在容器里
 		ready           bool
 		wantAPI         string
 		wantAPINICs     []string // 数据口在网卡上的地址；nil 表示不该有
 		wantConsole     string
 		wantConsoleNICs []string // 管理口在网卡上的地址；nil 表示不该有
-		wantNicNote     string   // 期望的网卡说明；空串表示不该有
 		wantNote        string   // 期望的控制台提示的开头；空串表示不该有提示
 	}{
 		{
@@ -281,21 +279,18 @@ func TestNewStartupInfo(t *testing.T) {
 			wantAPI:     "http://127.0.0.1:9000",
 			wantAPINICs: []string{"http://" + lan + ":9000"},
 			wantConsole: "http://127.0.0.1:9001",
-			wantNicNote: "本机网卡",
 			wantNote:    "只监听本机",
 		},
 		{
-			// 容器里的默认写法，每次启动都这样，不单独提示；网卡地址是容器自己的，要点明。
-			name:            "容器：两个口都监听所有网卡",
+			// 镜像里的默认写法：两个口都监听所有网卡。探到的是容器自己的地址，和别的机器上一样标成「本机网卡」。
+			name:            "两个口都监听所有网卡",
 			cfg:             config.Config{Address: ":9000", ConsoleAddress: ":9001"},
 			nics:            []string{"172.17.0.2"},
-			container:       true,
 			ready:           true,
 			wantAPI:         "http://127.0.0.1:9000",
 			wantAPINICs:     []string{"http://172.17.0.2:9000"},
 			wantConsole:     "http://127.0.0.1:9001",
 			wantConsoleNICs: []string{"http://172.17.0.2:9001"},
-			wantNicNote:     "容器里的地址",
 		},
 		{
 			name:            "设了对外地址：数据口只显示它",
@@ -305,7 +300,6 @@ func TestNewStartupInfo(t *testing.T) {
 			wantAPI:         "https://files.example.com",
 			wantConsole:     "http://127.0.0.1:9001",
 			wantConsoleNICs: []string{"http://" + lan + ":9001"},
-			wantNicNote:     "本机网卡",
 		},
 		{
 			name:        "指定了网卡地址：只显示那一个，别的地址连不上",
@@ -324,7 +318,6 @@ func TestNewStartupInfo(t *testing.T) {
 			wantAPINICs:     []string{"http://" + lan + ":9000", "http://10.0.0.3:9000"},
 			wantConsole:     "http://127.0.0.1:9001",
 			wantConsoleNICs: []string{"http://" + lan + ":9001", "http://10.0.0.3:9001"},
-			wantNicNote:     "本机网卡",
 		},
 		{
 			name:        "IPv6：数据口监听所有网卡，管理口是本机回环地址",
@@ -334,7 +327,6 @@ func TestNewStartupInfo(t *testing.T) {
 			wantAPI:     "http://127.0.0.1:9000",
 			wantAPINICs: []string{"http://" + lan + ":9000"},
 			wantConsole: "http://[::1]:9001",
-			wantNicNote: "本机网卡",
 			wantNote:    "只监听本机",
 		},
 		{
@@ -353,13 +345,12 @@ func TestNewStartupInfo(t *testing.T) {
 			wantAPINICs:     []string{"http://" + lan + ":9000"},
 			wantConsole:     "http://127.0.0.1:9001",
 			wantConsoleNICs: []string{"http://" + lan + ":9001"},
-			wantNicNote:     "本机网卡",
 			wantNote:        "控制台页面没有构建进来",
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			info := buildStartupInfo(&tc.cfg, "0.1.0", tc.ready, tc.nics, tc.container)
+			info := buildStartupInfo(&tc.cfg, "0.1.0", tc.ready, tc.nics)
 			if info.apiURL != tc.wantAPI || info.consoleURL != tc.wantConsole {
 				t.Errorf("地址不对：api=%q console=%q，应为 %q 和 %q",
 					info.apiURL, info.consoleURL, tc.wantAPI, tc.wantConsole)
@@ -367,12 +358,6 @@ func TestNewStartupInfo(t *testing.T) {
 			if !slices.Equal(info.apiNICs, tc.wantAPINICs) || !slices.Equal(info.consoleNICs, tc.wantConsoleNICs) {
 				t.Errorf("网卡地址不对：数据口 %q 管理口 %q，应为 %q 和 %q",
 					info.apiNICs, info.consoleNICs, tc.wantAPINICs, tc.wantConsoleNICs)
-			}
-			switch {
-			case tc.wantNicNote == "" && info.nicNote != "":
-				t.Errorf("不该有网卡说明，实际是 %q", info.nicNote)
-			case !strings.HasPrefix(info.nicNote, tc.wantNicNote):
-				t.Errorf("网卡说明是 %q，应以 %q 开头", info.nicNote, tc.wantNicNote)
 			}
 			switch {
 			case tc.wantNote == "" && info.consoleNote != "":
@@ -419,7 +404,7 @@ func TestPrintStartupText(t *testing.T) {
 	cfg := &config.Config{Address: ":9000", ConsoleAddress: ":9001", DataDir: "/data", Region: "us-east-1"}
 	var out strings.Builder
 	printStartup(slog.New(slog.NewTextHandler(io.Discard, nil)), &out, false,
-		buildStartupInfo(cfg, "0.1.0", true, []string{"192.168.1.5"}, false))
+		buildStartupInfo(cfg, "0.1.0", true, []string{"192.168.1.5"}))
 
 	lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
 	// 版本、空行、五行内容；「S3 接口」和「控制台」各带一行网卡地址。
@@ -455,7 +440,7 @@ func TestPrintStartupText(t *testing.T) {
 	if want := []string{"S3 接口", "控制台", "文档", "数据目录", "区域"}; strings.Join(labels, ",") != strings.Join(want, ",") {
 		t.Errorf("标签顺序不对：%v", labels)
 	}
-	if want := []string{"http://192.168.1.5:9000  （本机网卡）", "http://192.168.1.5:9001  （本机网卡）"}; !slices.Equal(nics, want) {
+	if want := []string{"http://192.168.1.5:9000", "http://192.168.1.5:9001"}; !slices.Equal(nics, want) {
 		t.Errorf("网卡地址不对：%q，应为 %q：\n%s", nics, want, out.String())
 	}
 	for _, want := range []string{
@@ -473,7 +458,7 @@ func TestPrintStartupJSON(t *testing.T) {
 	// 数据口监听在所有网卡上，管理口只监听本机：只有数据口带网卡地址。
 	cfg := &config.Config{Address: ":9000", ConsoleAddress: "127.0.0.1:9001"}
 	printStartup(slog.New(slog.NewJSONHandler(&buf, nil)), io.Discard, true,
-		buildStartupInfo(cfg, "0.1.0", true, []string{"192.168.1.5"}, false))
+		buildStartupInfo(cfg, "0.1.0", true, []string{"192.168.1.5"}))
 
 	if n := strings.Count(strings.TrimRight(buf.String(), "\n"), "\n"); n != 0 {
 		t.Errorf("应该只有一行，实际有 %d 行：%s", n+1, buf.String())
@@ -482,7 +467,7 @@ func TestPrintStartupJSON(t *testing.T) {
 	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
 		t.Fatalf("不是合法的 JSON：%v\n%s", err, buf.String())
 	}
-	for _, key := range []string{"version", "go", "api", "console", "consoleNote", "data", "region", "docs", "apiNics", "nicNote"} {
+	for _, key := range []string{"version", "go", "api", "console", "consoleNote", "data", "region", "docs", "apiNics"} {
 		if _, ok := got[key]; !ok {
 			t.Errorf("缺少字段 %q：%s", key, buf.String())
 		}
