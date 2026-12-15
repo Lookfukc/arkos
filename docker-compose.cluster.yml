@@ -1,5 +1,10 @@
 # arkos 三节点集群示例：docker compose -f docker-compose.cluster.yml up -d
 #
+#   启动前先设环境变量 ARKOS_CLUSTER_SECRET（节点之间互相认人的口令，一串长的随机字符，
+#   比如 openssl rand -hex 24 的输出）。不设的话 compose 直接报错，不会带着人人都知道的口令起来。
+#   管理员密码没有写死在文件里：不设 ARKOS_ADMIN_PASSWORD 时随机生成，只在第一次启动时
+#   由建出管理员的那一个节点打印一次，用 docker compose -f docker-compose.cluster.yml logs 查看。
+#
 #   内部端口 9002 只在容器内网互通（Raft + 数据块复制 + 心跳），不暴露到宿主机。
 #   三台节点各自暴露数据口（9000/9010/9020）和管理口（仅本机 127.0.0.1:9001/9011/9021），
 #   生产环境建议前面挂 Nginx / HAProxy 做统一入口与 HTTPS 终结。
@@ -11,11 +16,12 @@ x-common: &common
     ARKOS_CONSOLE_ADDRESS: ":9001"
     ARKOS_INTERNAL_ADDR: ":9002"
     ARKOS_PEERS: "n1=arkos1:9002,n2=arkos2:9002,n3=arkos3:9002"
-    ARKOS_CLUSTER_SECRET: "change-me-to-a-long-random-cluster-secret"
+    ARKOS_CLUSTER_SECRET: "${ARKOS_CLUSTER_SECRET:?请先设置环境变量 ARKOS_CLUSTER_SECRET（节点之间互相认人的口令，一串长的随机字符）}"
     ARKOS_REPLICAS: "2"
     ARKOS_REGION: "us-east-1"
     ARKOS_ADMIN_USER: "admin"
-    ARKOS_ADMIN_PASSWORD: "ChangeMe123!"
+    # 想自己定管理员密码就放开下面这一行；不放则随机生成，在首次启动的日志里打印一次
+    # ARKOS_ADMIN_PASSWORD: "换成你自己的密码"
     TZ: "Asia/Shanghai"
 
 services:

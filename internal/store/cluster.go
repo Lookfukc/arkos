@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"slices"
 	"sort"
@@ -444,10 +445,7 @@ func (e *Engine) audit() {
 		case err != nil:
 			e.log.Warn("巡检查块的引用情况失败", "err", err)
 		case e.ch.Verify(id, size):
-			// 查引用和登记之间这块正好被删了的话 PlaceChunk 回 ErrNotFound，那本来就不该登
-			if err := e.Meta.PlaceChunk(ctx, id, e.id); err != nil && !errors.Is(err, ErrNotFound) {
-				e.log.Warn("巡检重新登记数据块失败", "err", err)
-			} else if err == nil {
+			if relink(ctx, e.Meta, id, e.id, e.log) {
 				healed++
 			}
 		default:
@@ -463,6 +461,25 @@ func (e *Engine) audit() {
 	if healed > 0 {
 		e.log.Info("巡检把本机完好的数据块重新登记上了", "count", healed)
 	}
+}
+
+// relinker 是巡检重新登记一块时要用的两个元数据操作。
+type relinker interface {
+	ChunkSize(ctx context.Context, id string) (int64, error)
+	PlaceChunk(ctx context.Context, id, node string) error
+}
+
+// relink 把一块「磁盘上完好、登记里没有」的块重新登记到本机名下，登记上了返回 true。
+// 查引用和登记之间这块正好被删了的话 PlaceChunk 回 ErrNotFound，那本来就不该登，不算错：
+// 删一个对象要删的每一块都会走一遍这里，当成错的话删一次就刷一屏告警。
+func relink(ctx context.Context, m relinker, id, node string, log *slog.Logger) bool {
+	if err := m.PlaceChunk(ctx, id, node); err != nil {
+		if !errors.Is(err, ErrNotFound) {
+			log.Warn("巡检重新登记数据块失败", "err", err)
+		}
+		return false
+	}
+	return true
 }
 
 // missingChunks 算出哪些块「登记在本机、磁盘上却没有」，顺便把登记过的从文件表里划掉，剩下的就是没登记的文件。
