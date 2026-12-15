@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -257,66 +259,120 @@ func signed(t *testing.T, method, url, body, ak, sk string, headers map[string]s
 }
 
 func TestNewStartupInfo(t *testing.T) {
+	const lan = "192.168.1.5"
 	cases := []struct {
-		name        string
-		cfg         config.Config
-		ready       bool
-		wantAPI     string
-		wantConsole string
-		wantNote    string // 期望的控制台提示的开头；空串表示不该有提示
+		name            string
+		cfg             config.Config
+		nics            []string // 本机的网卡地址
+		container       bool     // 是不是跑在容器里
+		ready           bool
+		wantAPI         string
+		wantAPINICs     []string // 数据口在网卡上的地址；nil 表示不该有
+		wantConsole     string
+		wantConsoleNICs []string // 管理口在网卡上的地址；nil 表示不该有
+		wantNicNote     string   // 期望的网卡说明；空串表示不该有
+		wantNote        string   // 期望的控制台提示的开头；空串表示不该有提示
 	}{
 		{
-			name:        "默认：两个口都只监听本机",
+			name:        "默认：数据口监听所有网卡，管理口只监听本机",
 			cfg:         config.Config{Address: ":9000", ConsoleAddress: "127.0.0.1:9001"},
+			nics:        []string{lan},
 			ready:       true,
 			wantAPI:     "http://127.0.0.1:9000",
+			wantAPINICs: []string{"http://" + lan + ":9000"},
 			wantConsole: "http://127.0.0.1:9001",
+			wantNicNote: "本机网卡",
 			wantNote:    "只监听本机",
 		},
 		{
-			// 容器里的默认写法，每次启动都这样，不单独提示。
-			name:        "容器：管理口监听所有网卡",
-			cfg:         config.Config{Address: ":9000", ConsoleAddress: ":9001"},
-			ready:       true,
-			wantAPI:     "http://127.0.0.1:9000",
-			wantConsole: "http://127.0.0.1:9001",
+			// 容器里的默认写法，每次启动都这样，不单独提示；网卡地址是容器自己的，要点明。
+			name:            "容器：两个口都监听所有网卡",
+			cfg:             config.Config{Address: ":9000", ConsoleAddress: ":9001"},
+			nics:            []string{"172.17.0.2"},
+			container:       true,
+			ready:           true,
+			wantAPI:         "http://127.0.0.1:9000",
+			wantAPINICs:     []string{"http://172.17.0.2:9000"},
+			wantConsole:     "http://127.0.0.1:9001",
+			wantConsoleNICs: []string{"http://172.17.0.2:9001"},
+			wantNicNote:     "容器里的地址",
 		},
 		{
-			name:        "设了对外地址",
-			cfg:         config.Config{Address: ":9000", ConsoleAddress: ":9001", PublicURL: "https://files.example.com"},
-			ready:       true,
-			wantAPI:     "https://files.example.com",
-			wantConsole: "http://127.0.0.1:9001",
+			name:            "设了对外地址：数据口只显示它",
+			cfg:             config.Config{Address: ":9000", ConsoleAddress: ":9001", PublicURL: "https://files.example.com"},
+			nics:            []string{lan},
+			ready:           true,
+			wantAPI:         "https://files.example.com",
+			wantConsole:     "http://127.0.0.1:9001",
+			wantConsoleNICs: []string{"http://" + lan + ":9001"},
+			wantNicNote:     "本机网卡",
 		},
 		{
-			name:        "指定了网卡地址：从哪里能打开交给防火墙",
-			cfg:         config.Config{Address: "10.0.0.5:9000", ConsoleAddress: "10.0.0.5:9001"},
+			name:        "指定了网卡地址：只显示那一个，别的地址连不上",
+			cfg:         config.Config{Address: lan + ":9000", ConsoleAddress: lan + ":9001"},
+			nics:        []string{lan, "10.0.0.3"},
 			ready:       true,
-			wantAPI:     "http://10.0.0.5:9000",
-			wantConsole: "http://10.0.0.5:9001",
+			wantAPI:     "http://" + lan + ":9000",
+			wantConsole: "http://" + lan + ":9001",
 		},
 		{
-			name:        "IPv6：管理口是本机回环地址",
+			name:            "写明 0.0.0.0 也是监听所有网卡",
+			cfg:             config.Config{Address: "0.0.0.0:9000", ConsoleAddress: "0.0.0.0:9001"},
+			nics:            []string{lan, "10.0.0.3"},
+			ready:           true,
+			wantAPI:         "http://127.0.0.1:9000",
+			wantAPINICs:     []string{"http://" + lan + ":9000", "http://10.0.0.3:9000"},
+			wantConsole:     "http://127.0.0.1:9001",
+			wantConsoleNICs: []string{"http://" + lan + ":9001", "http://10.0.0.3:9001"},
+			wantNicNote:     "本机网卡",
+		},
+		{
+			name:        "IPv6：数据口监听所有网卡，管理口是本机回环地址",
 			cfg:         config.Config{Address: "[::]:9000", ConsoleAddress: "[::1]:9001"},
+			nics:        []string{lan},
 			ready:       true,
 			wantAPI:     "http://127.0.0.1:9000",
+			wantAPINICs: []string{"http://" + lan + ":9000"},
 			wantConsole: "http://[::1]:9001",
+			wantNicNote: "本机网卡",
 			wantNote:    "只监听本机",
 		},
 		{
-			name:        "控制台页面没有构建进来",
+			// 没有网卡（或者都探不到）时照常打印，不留空的说明。
+			name:        "一块能用的网卡都没有",
 			cfg:         config.Config{Address: ":9000", ConsoleAddress: ":9001"},
+			ready:       true,
 			wantAPI:     "http://127.0.0.1:9000",
 			wantConsole: "http://127.0.0.1:9001",
-			wantNote:    "控制台页面没有构建进来",
+		},
+		{
+			name:            "控制台页面没有构建进来",
+			cfg:             config.Config{Address: ":9000", ConsoleAddress: ":9001"},
+			nics:            []string{lan},
+			wantAPI:         "http://127.0.0.1:9000",
+			wantAPINICs:     []string{"http://" + lan + ":9000"},
+			wantConsole:     "http://127.0.0.1:9001",
+			wantConsoleNICs: []string{"http://" + lan + ":9001"},
+			wantNicNote:     "本机网卡",
+			wantNote:        "控制台页面没有构建进来",
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			info := newStartupInfo(&tc.cfg, "0.1.0", tc.ready)
+			info := buildStartupInfo(&tc.cfg, "0.1.0", tc.ready, tc.nics, tc.container)
 			if info.apiURL != tc.wantAPI || info.consoleURL != tc.wantConsole {
 				t.Errorf("地址不对：api=%q console=%q，应为 %q 和 %q",
 					info.apiURL, info.consoleURL, tc.wantAPI, tc.wantConsole)
+			}
+			if !slices.Equal(info.apiNICs, tc.wantAPINICs) || !slices.Equal(info.consoleNICs, tc.wantConsoleNICs) {
+				t.Errorf("网卡地址不对：数据口 %q 管理口 %q，应为 %q 和 %q",
+					info.apiNICs, info.consoleNICs, tc.wantAPINICs, tc.wantConsoleNICs)
+			}
+			switch {
+			case tc.wantNicNote == "" && info.nicNote != "":
+				t.Errorf("不该有网卡说明，实际是 %q", info.nicNote)
+			case !strings.HasPrefix(info.nicNote, tc.wantNicNote):
+				t.Errorf("网卡说明是 %q，应以 %q 开头", info.nicNote, tc.wantNicNote)
 			}
 			switch {
 			case tc.wantNote == "" && info.consoleNote != "":
@@ -328,25 +384,59 @@ func TestNewStartupInfo(t *testing.T) {
 	}
 }
 
+// TestNICIPv4 在跑测试的这台机器上真探一遍：每台机器的地址都不一样，只检查性质，不写死是哪几个。
+func TestNICIPv4(t *testing.T) {
+	addrs := nicIPv4()
+	if len(addrs) > maxNICAddrs {
+		t.Errorf("最多列 %d 个，实际列了 %d 个：%v", maxNICAddrs, len(addrs), addrs)
+	}
+	seen := map[string]bool{}
+	for _, a := range addrs {
+		ip := net.ParseIP(a)
+		if ip == nil || ip.To4() == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+			t.Errorf("%q 不是能用的网卡地址", a)
+		}
+		if seen[a] {
+			t.Errorf("%q 列了两次", a)
+		}
+		seen[a] = true
+	}
+	// 没有参数的 newStartupInfo 走的是同一条路，在真实的机器上也得能跑出结果来。
+	if info := newStartupInfo(&config.Config{Address: ":9000", ConsoleAddress: "127.0.0.1:9001"}, "0.1.0", true); len(info.apiNICs) != len(addrs) {
+		t.Errorf("数据口列出了 %d 个地址，探到的是 %d 个：%v", len(info.apiNICs), len(addrs), info.apiNICs)
+	}
+}
+
 // displayCol 算字符串在终端里占到第几列：中文算两格，别的算一格。只用于全是中文和 ASCII 的标签。
 func displayCol(s string) int {
 	r := utf8.RuneCountInString(s)
 	return r + (len(s)-r)/2
 }
 
-// TestPrintStartupText 检查 text 格式：第一行是版本，后面每行「标签: 值」，几行的冒号要对齐。
+// TestPrintStartupText 检查 text 格式：第一行是版本，后面每行「标签: 值」，几行的冒号要对齐；
+// 监听在所有网卡上的口，网卡地址接着那一行往下排，对齐到值那一列。
 func TestPrintStartupText(t *testing.T) {
 	cfg := &config.Config{Address: ":9000", ConsoleAddress: ":9001", DataDir: "/data", Region: "us-east-1"}
 	var out strings.Builder
-	printStartup(slog.New(slog.NewTextHandler(io.Discard, nil)), &out, false, newStartupInfo(cfg, "0.1.0", true))
+	printStartup(slog.New(slog.NewTextHandler(io.Discard, nil)), &out, false,
+		buildStartupInfo(cfg, "0.1.0", true, []string{"192.168.1.5"}, false))
 
 	lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
-	if len(lines) != 7 || lines[1] != "" || !strings.HasPrefix(lines[0], "arkos 0.1.0 (go") {
+	// 版本、空行、五行内容；「S3 接口」和「控制台」各带一行网卡地址。
+	if len(lines) != 9 || lines[1] != "" || !strings.HasPrefix(lines[0], "arkos 0.1.0 (go") {
 		t.Fatalf("行数或首行不对：\n%s", out.String())
 	}
-	var labels []string
+	var labels, nics []string
 	col := -1
 	for _, line := range lines[2:] {
+		trim := strings.TrimLeft(line, " ")
+		if line != trim { // 网卡地址：没有标签，从值那一列开始
+			if c := displayCol(line[:len(line)-len(trim)]); c != col {
+				t.Errorf("网卡地址 %q 从第 %d 列开始，值从第 %d 列开始：\n%s", trim, c, col, out.String())
+			}
+			nics = append(nics, trim)
+			continue
+		}
 		i := strings.Index(line, ":")
 		if i < 0 {
 			t.Errorf("这一行没有冒号：%q", line)
@@ -365,8 +455,11 @@ func TestPrintStartupText(t *testing.T) {
 	if want := []string{"S3 接口", "控制台", "文档", "数据目录", "区域"}; strings.Join(labels, ",") != strings.Join(want, ",") {
 		t.Errorf("标签顺序不对：%v", labels)
 	}
+	if want := []string{"http://192.168.1.5:9000  （本机网卡）", "http://192.168.1.5:9001  （本机网卡）"}; !slices.Equal(nics, want) {
+		t.Errorf("网卡地址不对：%q，应为 %q：\n%s", nics, want, out.String())
+	}
 	for _, want := range []string{
-		"http://127.0.0.1:9000", "http://127.0.0.1:9001\n", docsURL, "/data", "us-east-1",
+		"http://127.0.0.1:9000\n", "http://127.0.0.1:9001\n", docsURL, "/data", "us-east-1",
 	} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("输出里缺少 %q：\n%s", want, out.String())
@@ -377,8 +470,10 @@ func TestPrintStartupText(t *testing.T) {
 // TestPrintStartupJSON 检查 json 格式：只输出一行，而且是个能解析的 JSON 对象。
 func TestPrintStartupJSON(t *testing.T) {
 	var buf bytes.Buffer
+	// 数据口监听在所有网卡上，管理口只监听本机：只有数据口带网卡地址。
 	cfg := &config.Config{Address: ":9000", ConsoleAddress: "127.0.0.1:9001"}
-	printStartup(slog.New(slog.NewJSONHandler(&buf, nil)), io.Discard, true, newStartupInfo(cfg, "0.1.0", true))
+	printStartup(slog.New(slog.NewJSONHandler(&buf, nil)), io.Discard, true,
+		buildStartupInfo(cfg, "0.1.0", true, []string{"192.168.1.5"}, false))
 
 	if n := strings.Count(strings.TrimRight(buf.String(), "\n"), "\n"); n != 0 {
 		t.Errorf("应该只有一行，实际有 %d 行：%s", n+1, buf.String())
@@ -387,9 +482,16 @@ func TestPrintStartupJSON(t *testing.T) {
 	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
 		t.Fatalf("不是合法的 JSON：%v\n%s", err, buf.String())
 	}
-	for _, key := range []string{"version", "go", "api", "console", "consoleNote", "data", "region", "docs"} {
+	for _, key := range []string{"version", "go", "api", "console", "consoleNote", "data", "region", "docs", "apiNics", "nicNote"} {
 		if _, ok := got[key]; !ok {
 			t.Errorf("缺少字段 %q：%s", key, buf.String())
 		}
+	}
+	gotNICs, _ := got["apiNics"].([]any)
+	if want := []any{"http://192.168.1.5:9000"}; !slices.Equal(gotNICs, want) {
+		t.Errorf("apiNics 是 %v，应为 %v：%s", got["apiNics"], want, buf.String())
+	}
+	if _, ok := got["consoleNics"]; ok {
+		t.Errorf("管理口只监听本机，不该有 consoleNics：%s", buf.String())
 	}
 }

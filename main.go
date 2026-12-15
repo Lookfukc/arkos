@@ -1,4 +1,4 @@
-// arkos 是单机 S3 兼容对象存储：一个进程、一个数据目录、两个监听。
+// arkos 是 S3 兼容对象存储：一个进程、一个数据目录、两个监听；单个节点能用，几个节点也能组成集群。
 // 数据口只讲 S3 协议，管理口提供控制台页面与管理接口，两个口互不暴露。
 package main
 
@@ -176,9 +176,12 @@ const docsURL = "https://gitee.com/xie-fanlei/arkos"
 type startupInfo struct {
 	version     string
 	goVersion   string
-	apiURL      string // S3 数据口的对外地址
-	consoleURL  string // 管理口的地址
-	consoleNote string // 管理口的可达性说明，可以为空
+	apiURL      string   // S3 数据口的对外地址
+	apiNICs     []string // 数据口在本机网卡上的地址，别的机器用它们连进来；没有就是空
+	consoleURL  string   // 管理口的地址
+	consoleNICs []string // 管理口在本机网卡上的地址，没有就是空
+	nicNote     string   // 网卡地址后面的说明，没有网卡地址时为空
+	consoleNote string   // 管理口的可达性说明，可以为空
 	dataDir     string
 	region      string
 }
@@ -187,6 +190,12 @@ type startupInfo struct {
 // 地址是按监听地址推出来的：宿主机把端口映射成多少，程序自己不知道，以 docker run / compose 里的为准。
 // 设了 ARKOS_PUBLIC_URL 就显示它，那也是预签名链接开头的地址。
 func newStartupInfo(cfg *config.Config, version string, consoleReady bool) startupInfo {
+	return buildStartupInfo(cfg, version, consoleReady, nicIPv4(), inContainer())
+}
+
+// buildStartupInfo 是 newStartupInfo 的主体。本机的网卡地址和「是不是跑在容器里」由调用方给，
+// 这样测试不用依赖跑测试的那台机器。
+func buildStartupInfo(cfg *config.Config, version string, consoleReady bool, nics []string, container bool) startupInfo {
 	info := startupInfo{
 		version:    version,
 		goVersion:  runtime.Version() + " " + runtime.GOOS + "/" + runtime.GOARCH,
@@ -197,6 +206,15 @@ func newStartupInfo(cfg *config.Config, version string, consoleReady bool) start
 	}
 	if info.apiURL == "" {
 		info.apiURL = "http://" + displayAddr(cfg.Address)
+		// 设了对外地址就只显示它；没设才把本机网卡上的地址一并列出来。
+		info.apiNICs = nicURLs(cfg.Address, nics)
+	}
+	info.consoleNICs = nicURLs(cfg.ConsoleAddress, nics)
+	if len(info.apiNICs) > 0 || len(info.consoleNICs) > 0 {
+		info.nicNote = "本机网卡"
+		if container {
+			info.nicNote = "容器里的地址，别的机器要用宿主机的 IP 加上映射的端口"
+		}
 	}
 	switch {
 	case !consoleReady:
@@ -217,6 +235,75 @@ func displayAddr(addr string) string {
 		host = "127.0.0.1"
 	}
 	return net.JoinHostPort(host, port) // IPv6 字面量会自动带上方括号
+}
+
+// nicURLs 给出监听地址在本机各块网卡上的地址：监听在所有网卡上时，这些地址才都连得上。
+// 只监听本机、或者只监听某一个具体的 IP 时返回空——那种情况下别的地址连不上，列出来会误导人。
+func nicURLs(addr string, nics []string) []string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || len(nics) == 0 || !isWildcard(host) {
+		return nil
+	}
+	urls := make([]string, 0, len(nics))
+	for _, ip := range nics {
+		urls = append(urls, "http://"+net.JoinHostPort(ip, port))
+	}
+	return urls
+}
+
+// maxNICAddrs 是启动信息里最多列出的网卡地址数。
+// 装了虚拟机、VPN 的机器网卡很多，列全了反而找不到要用的那一个。
+const maxNICAddrs = 3
+
+// nicIPv4 列出本机网卡上的 IPv4 地址，最多 maxNICAddrs 个，系统默认路由走的那块网卡排在最前面——
+// 别的机器通常就是从那里连进来的。回环地址和链路本地地址（169.254.x.x，没分到地址时系统自己配的）不要。
+func nicIPv4() []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(ip net.IP) {
+		ip = ip.To4()
+		if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || seen[ip.String()] {
+			return
+		}
+		seen[ip.String()] = true
+		out = append(out, ip.String())
+	}
+	// 往一个外部地址「连」一下 UDP：不会真的发包，只是让系统按默认路由选一次网卡，选中的本机地址就是最常用的那个。
+	if c, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.IPv4(8, 8, 8, 8), Port: 80}); err == nil {
+		if a, ok := c.LocalAddr().(*net.UDPAddr); ok {
+			add(a.IP)
+		}
+		_ = c.Close()
+	}
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return out
+	}
+	for _, ifi := range ifs {
+		// 已经停用的网卡上可能还留着以前配的地址，连不上，不算。
+		if ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := ifi.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			if ipn, ok := a.(*net.IPNet); ok {
+				add(ipn.IP)
+			}
+		}
+	}
+	if len(out) > maxNICAddrs {
+		out = out[:maxNICAddrs]
+	}
+	return out
+}
+
+// inContainer 判断自己是不是跑在容器里。容器里的「本机网卡」是容器自己的地址，不是宿主机的。
+func inContainer() bool {
+	_, err := os.Stat("/.dockerenv")
+	return err == nil
 }
 
 // listenHost 取出监听地址里的主机部分；不是「主机:端口」的写法返回空串。
@@ -245,6 +332,15 @@ func printStartup(log *slog.Logger, w io.Writer, jsonFormat bool, info startupIn
 		"data", info.dataDir, "region", info.region, "docs", docsURL,
 	}
 	if jsonFormat {
+		if len(info.apiNICs) > 0 {
+			attrs = append(attrs, "apiNics", info.apiNICs)
+		}
+		if len(info.consoleNICs) > 0 {
+			attrs = append(attrs, "consoleNics", info.consoleNICs)
+		}
+		if info.nicNote != "" {
+			attrs = append(attrs, "nicNote", info.nicNote)
+		}
 		if info.consoleNote != "" {
 			attrs = append(attrs, "consoleNote", info.consoleNote)
 		}
@@ -256,9 +352,19 @@ func printStartup(log *slog.Logger, w io.Writer, jsonFormat bool, info startupIn
 		console += "（" + info.consoleNote + "）"
 	}
 	fmt.Fprintf(w, "arkos %s (%s)\n\n", info.version, info.goVersion)
+	printRow := func(label, value string, nics []string) {
+		fmt.Fprintf(w, "%s%s\n", padLabel(label), value)
+		// 网卡地址接着这一行往下排，值对齐到同一列；说明跟在最后一个地址后面。
+		for i, u := range nics {
+			if i == len(nics)-1 && info.nicNote != "" {
+				u += "  （" + info.nicNote + "）"
+			}
+			fmt.Fprintln(w, strings.Repeat(" ", labelWidth+1)+u)
+		}
+	}
+	printRow("S3 接口", info.apiURL, info.apiNICs)
+	printRow("控制台", console, info.consoleNICs)
 	for _, row := range [][2]string{
-		{"S3 接口", info.apiURL},
-		{"控制台", console},
 		{"文档", docsURL + "  （图文指南在 docs/guide.md）"},
 		{"数据目录", info.dataDir},
 		{"区域", info.region},
@@ -268,10 +374,12 @@ func printStartup(log *slog.Logger, w io.Writer, jsonFormat bool, info startupIn
 	fmt.Fprintln(w)
 }
 
-// padLabel 把标签补到固定的显示宽度，让后面几行的值对齐。
+// labelWidth 是启动信息里标签一栏的显示宽度，各行的值都从这一栏后面开始。
+const labelWidth = 10
+
+// padLabel 把标签补到 labelWidth 的显示宽度，让后面几行的值对齐。
 // 中文在终端里占两格，按字符数补空格会对不齐，所以按显示宽度算。
 func padLabel(label string) string {
-	const width = 10
 	n := 0
 	for _, r := range label {
 		if r > 0x2e7f { // 中文、日文、韩文的文字都从这个码位往上
@@ -280,7 +388,7 @@ func padLabel(label string) string {
 			n++
 		}
 	}
-	return label + ":" + strings.Repeat(" ", width-n)
+	return label + ":" + strings.Repeat(" ", labelWidth-n)
 }
 
 type listener struct {
