@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 )
@@ -11,7 +12,8 @@ import (
 // 调用之前要把只读连接关掉，换完文件再重开——旧连接指着的是被换掉的那个文件。
 func restoreFrom(snapPath, metaPath string) error {
 	// 先单独打开这份库看一眼：能打开、结构版本对、带着日志位置。
-	db, err := sql.Open("sqlite", "file:"+sqlQuote(snapPath)+"?mode=ro&_pragma=query_only(true)")
+	// 连接串和 openMeta 的只读连接保持同一种写法（不加 file: 前缀、不加引号），按别的写法拼 SQLite 会直接报打不开文件。
+	db, err := sql.Open("sqlite", snapPath+"?_pragma=query_only(true)")
 	if err != nil {
 		return err
 	}
@@ -19,10 +21,14 @@ func restoreFrom(snapPath, metaPath string) error {
 	if err = db.QueryRow(`PRAGMA user_version`).Scan(&v); err == nil && v != schemaVersion {
 		err = fmt.Errorf("结构版本是 %d，本程序只认 %d", v, schemaVersion)
 	}
+	var at string
 	if err == nil {
-		err = db.QueryRow(`SELECT value FROM raft_state WHERE key = 'applied'`).Scan(new(string))
+		err = db.QueryRow(`SELECT value FROM raft_state WHERE key = 'applied'`).Scan(&at)
 	}
 	db.Close()
+	if err == nil && at == "" {
+		err = errors.New("没有记「应用到了哪」")
+	}
 	if err != nil {
 		return fmt.Errorf("检查快照库失败: %w", err)
 	}

@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"fmt"
 	"go/ast"
+	"go/format"
 	"go/parser"
 	"go/token"
 	"go/types"
@@ -22,7 +23,7 @@ var writes = map[string]bool{
 	// 桶
 	"InsertBucket": true, "DeleteBucket": true, "SetBucketPublic": true, "SetBucketQuota": true,
 	// 对象与内容
-	"PutObject": true, "DeleteObject": true,
+	"PutObject": true, "DeleteObject": true, "DeleteObjects": true,
 	// 分片上传
 	"InsertUpload": true, "PutPart": true, "CommitUpload": true, "AbortUpload": true,
 	// 管理员与会话
@@ -227,7 +228,12 @@ func main() {
 	w("	return a, r, nil")
 	w("}")
 
-	if err := os.WriteFile(dst, b.Bytes(), 0o644); err != nil {
+	// 输出之前按 gofmt 整理一遍，生成文件永远不用再手工格式化。
+	formatted, ferr := format.Source(b.Bytes())
+	if ferr != nil {
+		fatal(ferr)
+	}
+	if err := os.WriteFile(dst, formatted, 0o644); err != nil {
 		fatal(err)
 	}
 	fmt.Printf("genmeta: %d methods (%d writes) -> %s\n", len(methods), countWrites(methods), dst)

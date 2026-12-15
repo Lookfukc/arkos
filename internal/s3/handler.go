@@ -120,8 +120,18 @@ func badArg(name, msg string) *op {
 	return fixed(name, invalidArgument(msg))
 }
 
+// slowRequest 是「这个请求慢得不正常」的门槛。下大文件的时间取决于对方收得多快，不在这个门槛的管辖内。
+const slowRequest = time.Second
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	id := newRequestID()
+	t0 := time.Now()
+	// 门槛按请求体的大小放宽：收得慢是对方的事，每 32 MiB 多给一秒。
+	limit := slowRequest
+	if n := r.ContentLength; n > 32<<20 {
+		limit += time.Duration(n>>25) * time.Second
+	}
+	var barrierMs, handlerMs int64 // 这两段各自用了多久，只在请求很慢时才会用到
 	rw := &respWriter{ResponseWriter: w}
 	rw.Header().Set("x-amz-request-id", id)
 	rw.Header().Set("x-amz-id-2", id)
@@ -142,6 +152,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				h.writeError(rw, r, c, errors.New("panic"))
 			}
 		}
+		// 平时一个请求几毫秒到几十毫秒。超过 limit 的一定要留下记录，带上「对齐元数据」和「处理」两段各用了多久——
+		// 排查卡顿先看它落在哪一段。下载大文件花多久取决于对方收得多快，不在这里管。
+		if d := time.Since(t0); d > limit && !(r.Method == http.MethodGet && c.op == "GetObject") {
+			h.log.Warn("S3 请求很慢", "op", c.op, "method", r.Method, "bucket", c.bucket, "key", c.key,
+				"ms", d.Milliseconds(), "barrierMs", barrierMs, "handlerMs", handlerMs)
+		}
 	}()
 
 	// 查询串解析失败只丢掉坏掉的键，不影响请求。
@@ -155,16 +171,26 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.op = o.name
+	if o.name == "DeleteObjects" {
+		limit += 5 * time.Second // 一个请求最多删一千个对象，合成几次提交，排一会儿队是正常的
+	}
 	// 集群里哪个节点都能接请求。本机不是主节点时，先把元数据对齐到主节点当前的进度，
 	// 「刚在别的节点写完、马上到这里读」才读得到；单节点或者自己就是主节点时这一步什么都不做。
+	tBarrier := time.Now()
 	h.e.Barrier(r.Context())
+	barrierMs = time.Since(tBarrier).Milliseconds()
+	// 对齐过一次就够了：这次请求里后面的读不再各对齐一遍，否则一次请求要多等好几轮
+	r = r.WithContext(store.WithBarrier(r.Context()))
 	ak, err := h.authenticate(r, o, c)
 	if err != nil {
 		h.writeError(rw, r, c, err)
 		return
 	}
 	c.ak = ak
-	if err := o.fn(h, rw, r, c); err != nil {
+	tFn := time.Now()
+	err = o.fn(h, rw, r, c)
+	handlerMs = time.Since(tFn).Milliseconds()
+	if err != nil {
 		h.writeError(rw, r, c, err)
 		h.recordTraffic(r, rw.bytes)
 		return
@@ -427,7 +453,13 @@ func checkKey(key string) error {
 func (h *Handler) writeError(w *respWriter, r *http.Request, c *s3Req, err error) error {
 	e := asS3Error(err)
 	if e.Status >= http.StatusInternalServerError {
-		h.log.Error("S3 请求失败", "op", c.op, "bucket", c.bucket, "key", c.key, "err", err)
+		if r.Context().Err() != nil {
+			// 客户端自己断开的（超时、取消、关了连接）：不是服务端出错，只留一条调试日志。
+			// 压测收工那一刻客户端会掐断所有在途请求，按错误记的话每次都有几百条。
+			h.log.Debug("S3 请求没做完，客户端已断开", "op", c.op, "bucket", c.bucket, "key", c.key, "err", err)
+		} else {
+			h.log.Error("S3 请求失败", "op", c.op, "bucket", c.bucket, "key", c.key, "err", err)
+		}
 	}
 	if w.sent {
 		panic(http.ErrAbortHandler)

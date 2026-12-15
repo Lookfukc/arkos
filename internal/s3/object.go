@@ -162,6 +162,13 @@ func getObject(h *Handler, w http.ResponseWriter, r *http.Request, c *s3Req) err
 		return fromStore(err)
 	}
 	defer f.Close()
+	// 响应头发出去之后读失败，ServeContent 只能掐断连接，自己不记日志。这里把原因记下来，
+	// 不然排查时只看得到客户端报「数据不完整」。
+	defer func() {
+		if err := f.ReadErr(); err != nil {
+			h.log.Warn("下载中途读数据失败，连接已掐断", "bucket", c.bucket, "key", c.key, "err", err)
+		}
+	}()
 	setObjectHeaders(w, &o)
 	applyResponseOverrides(w.Header(), c.q)
 	// Range、条件请求（If-None-Match 等）、HEAD 不带响应体，这些交给标准库处理。
@@ -315,6 +322,9 @@ func deleteObjects(h *Handler, w http.ResponseWriter, r *http.Request, c *s3Req)
 		return errMalformedXML
 	}
 	out := &DeleteResult{Xmlns: s3Namespace}
+	// 有权限删的那些合成一次提交（引擎内部再按 200 个一组拆成命令）。逐个删的话每个对象都要等一轮
+	// 「提交、多数派落盘、应用」，两百个对象就是两百轮。
+	var allowed []string
 	for _, o := range doc.Objects {
 		// 进门时只查到「这个桶上有写权限」为止，这里要对每个对象名再查一次授权前缀：
 		// 批量删除是整批一个请求，不逐个查的话，只被授权 imgs/ 的密钥能把整桶删光。
@@ -322,11 +332,26 @@ func deleteObjects(h *Handler, w http.ResponseWriter, r *http.Request, c *s3Req)
 			out.Error = append(out.Error, deleteErrorXML{Key: o.Key, Code: errAccessDenied.Code, Message: errAccessDenied.Message})
 			continue
 		}
-		err := h.e.DeleteObject(r.Context(), c.bucket, o.Key)
-		if err != nil {
-			out.Error = append(out.Error, deleteErrorXML{Key: o.Key, Code: asS3Error(err).Code, Message: asS3Error(err).Message})
-		} else if !doc.Quiet {
-			out.Deleted = append(out.Deleted, deleteXMLObject{Key: o.Key})
+		allowed = append(allowed, o.Key)
+	}
+	failed := map[string]bool{}
+	n, err := h.e.DeleteObjects(r.Context(), c.bucket, allowed)
+	if err != nil {
+		// 批量提交中途出错：前面 n 个已经删掉；剩下的逐个再删一遍，各自记下各自的错误。
+		// 逐个删比整批慢得多（每个对象都要等一轮提交），所以记一笔，方便查明是什么错让整批没做完。
+		h.log.Warn("批量删除没有一次做完，剩下的改为逐个删", "bucket", c.bucket, "已删", n, "剩余", len(allowed)-n, "err", err)
+		for _, key := range allowed[n:] {
+			if e := h.e.DeleteObject(r.Context(), c.bucket, key); e != nil {
+				failed[key] = true
+				out.Error = append(out.Error, deleteErrorXML{Key: key, Code: asS3Error(e).Code, Message: asS3Error(e).Message})
+			}
+		}
+	}
+	if !doc.Quiet {
+		for _, key := range allowed {
+			if !failed[key] {
+				out.Deleted = append(out.Deleted, deleteXMLObject{Key: key})
+			}
 		}
 	}
 	return writeXML(w, http.StatusOK, out)

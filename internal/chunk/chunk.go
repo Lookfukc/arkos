@@ -15,7 +15,9 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -25,6 +27,9 @@ const MaxSize = 16 << 20
 // Grace 是保护期：刚写过（或刚被复用）的块文件不马上删。
 // 一份数据正在重写时，旧内容的释放可能同时发生；只删保护期之外的文件，就不会把正在写的块删掉。
 const Grace = 10 * time.Minute
+
+// pushParallel 是一次上传里同时推给同一个节点的块数上限。
+const pushParallel = 4
 
 var (
 	// ErrCorrupt 表示读到的块和登记的编号对不上（内容被改过、长度不对）。带它的错误说明那一份副本确实坏了。
@@ -55,9 +60,19 @@ type Store struct {
 	client *Client
 	log    *slog.Logger
 
-	// mu 让「放一块进来」和「删一块」互斥。放置是先确认本机那份是好的再沿用，
+	// locks 按块编号分 64 组，让「放一块进来」和「删同一块」互斥。放置是先确认本机那份是好的再沿用，
 	// 这中间不能有别的线程把它删掉，否则会出现「登记说放在这里了、文件却不在」。
-	mu sync.Mutex
+	// 按块分开加锁是因为确认要把整个文件读一遍算编号，块大的时候很慢，不同的块不该在后面排队。
+	locks [64]sync.Mutex
+}
+
+// lockFor 给出管着这一块的锁。只看编号的前几位就够了：编号是内容的摘要，各位是均匀的。
+func (s *Store) lockFor(id string) *sync.Mutex {
+	var h uint32 = 2166136261
+	for i := 0; i < len(id) && i < 8; i++ {
+		h = (h ^ uint32(id[i])) * 16777619
+	}
+	return &s.locks[h%uint32(len(s.locks))]
 }
 
 // Open 打开（必要时创建）块目录。self 是本机节点名，secret 是节点间通信的密钥。
@@ -81,6 +96,12 @@ func (s *Store) Client() *Client { return s.client }
 
 // Path 返回一块在本机的文件路径。id 必须是合法的块编号。
 func (s *Store) Path(id string) string { return filepath.Join(s.root, id[:2], id) }
+
+// Exists 判断一块的文件此刻在不在本机。只看文件在不在，不读内容。
+func (s *Store) Exists(id string) bool {
+	_, err := os.Stat(s.Path(id))
+	return err == nil
+}
 
 // ValidID 判断 s 是不是合法的块编号（64 位小写十六进制）。编号会拼进文件路径，外部传来的值先过它。
 func ValidID(s string) bool {
@@ -191,8 +212,9 @@ func (s *Store) Remove(id string) error {
 	if !ValidID(id) {
 		return errors.New("非法的块编号")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	mu := s.lockFor(id)
+	mu.Lock()
+	defer mu.Unlock()
 	return s.remove(id)
 }
 
@@ -202,8 +224,9 @@ func (s *Store) RemoveStale(id string, grace time.Duration) bool {
 	if !ValidID(id) {
 		return false
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	mu := s.lockFor(id)
+	mu.Lock()
+	defer mu.Unlock()
 	path := s.Path(id)
 	st, err := os.Stat(path)
 	if err != nil || time.Since(st.ModTime()) < grace {
@@ -224,26 +247,54 @@ func (s *Store) touch(id string) {
 
 // Replace 把 path 处刚写好的文件放进块目录成为 spec 这一块。
 // 本机已经有一份完好的就沿用旧文件（只更新修改时间），新文件直接丢掉——同一份数据重写时不会动到正在被读的文件。
-func (s *Store) Replace(tmp string, spec Spec) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// 返回 true 表示这一次真的改了名。改名失败时不动 path 处的文件：这份文件可能还要推给别的节点。
+func (s *Store) Replace(tmp string, spec Spec) (bool, error) {
+	mu := s.lockFor(spec.ID)
+	mu.Lock()
+	defer mu.Unlock()
 	dst := s.Path(spec.ID)
 	if err := s.verify(dst, spec); err == nil {
 		_ = os.Remove(tmp)
 		s.touch(spec.ID)
-		return nil
+		return false, nil
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		_ = os.Remove(tmp)
-		return err
+		return false, err
 	}
 	// Windows 上目标已存在时改名会失败，先删掉旧的（上面已经确认它是坏的）。
 	_ = os.Remove(dst)
 	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
+		return false, err
+	}
+	return true, nil
+}
+
+// syncFile 把一个文件的内容刷到盘上。Windows 上只读打开的句柄不让刷盘（报拒绝访问），所以用读写方式打开。
+func syncFile(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
 		return err
 	}
-	return nil
+	err = f.Sync()
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// syncDir 把目录的改动刷到盘上。文件落盘了，不等于它的文件名也落盘了：新文件改了名要把所在目录刷一次才算数，
+// 不然断电之后可能元数据里记着这一块、文件却没了。
+// Windows 上不做：对目录句柄刷盘等于把整个卷都刷一遍，一次要几百毫秒，而 NTFS 的改名本身是记日志的。
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
 }
 
 // Keep 接收另一个节点推来的一块：边收边算编号，收完对得上才算数。本机已有完好的一份就不重写。
@@ -251,39 +302,101 @@ func (s *Store) Keep(ctx context.Context, spec Spec, r io.Reader) error {
 	if !ValidID(spec.ID) || spec.Size < 0 || spec.Size > MaxSize {
 		return errors.New("非法的数据块")
 	}
-	s.mu.Lock()
+	mu := s.lockFor(spec.ID)
+	mu.Lock()
 	ok := s.verify(s.Path(spec.ID), spec) == nil
 	if ok {
 		s.touch(spec.ID)
 	}
-	s.mu.Unlock()
+	mu.Unlock()
 	if ok {
 		return nil
 	}
-	tmp, err := s.stash(ctx, r, spec.Size, spec.ID)
+	tmp, _, err := s.stash(ctx, r, spec.Size, spec.ID)
 	if err != nil {
 		return err
 	}
-	return s.Replace(tmp, spec)
+	return s.adopt(tmp, spec)
 }
 
-// stash 把 r 写进一个临时文件，同时校验长度与内容编号。对不上就删掉临时文件，返回带 ErrCorrupt 的错误。
-func (s *Store) stash(ctx context.Context, r io.Reader, size int64, id string) (string, error) {
+// adopt 把一个已经校验过的临时文件变成本机的一块：本机已有完好的一份就丢掉临时文件；
+// 否则改名进块目录，再把目录刷到盘上（不刷的话，断电后可能文件在、名字没了）。
+func (s *Store) adopt(tmp string, spec Spec) error {
+	mu := s.lockFor(spec.ID)
+	mu.Lock()
+	ok := s.verify(s.Path(spec.ID), spec) == nil
+	if ok {
+		s.touch(spec.ID)
+	}
+	mu.Unlock()
+	if ok {
+		_ = os.Remove(tmp)
+		return nil
+	}
+	renamed, err := s.Replace(tmp, spec)
+	if err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if !renamed {
+		return nil
+	}
+	return syncDir(filepath.Dir(s.Path(spec.ID)))
+}
+
+// flushEvery 是接收别的节点推来的块时，每收多少字节就在后台先刷一次盘。
+const flushEvery = 4 << 20
+
+// stash 把 r 写进一个临时文件，同时算出内容编号，交回来的是这个临时文件的路径和算出来的块。
+// size >= 0 时必须不多不少正好 size 个字节；size < 0 表示长度还不知道（边收边推就是这种情况），收到头为止，
+// 但不能超过一块的上限。id 不为空时还要和算出来的编号对得上。
+// 有任何不对就删掉临时文件，返回带 ErrCorrupt 的错误。
+func (s *Store) stash(ctx context.Context, r io.Reader, size int64, id string) (string, Spec, error) {
 	path := filepath.Join(s.tmp, "recv-"+newName())
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
-		return "", err
+		return "", Spec{}, err
 	}
 	h := sha256.New()
-	_, err = io.CopyN(io.MultiWriter(f, h), r, size)
-	if err == io.EOF {
-		err = &corruptError{id, "收到的比登记的短"}
+	dst := io.MultiWriter(f, h)
+	known := size >= 0
+	if !known {
+		// 比一块的上限多收一个字节：多出来的那一个就是「超了」的证据
+		size = int64(MaxSize) + 1
 	}
-	if err == nil {
+	left := size
+	// 相当于 io.CopyN，只是一次只收 flushEvery 那么多：块大的时候，每收完一段就在后台先把这一段刷到盘上
+	// （同时最多刷一次）。内核不会主动把刚写的数据往盘上送，不先刷的话，最后那一次 f.Sync() 要等整块都写完才返回，
+	// 推数据的那个节点就得干等着。
+	var flushing atomic.Bool
+	for left > 0 && err == nil {
+		n := min(left, int64(flushEvery))
+		var k int64
+		k, err = io.CopyN(dst, r, n)
+		left -= k
+		if left > 0 && err == nil && flushing.CompareAndSwap(false, true) {
+			go func() {
+				_ = f.Sync()
+				flushing.Store(false)
+			}()
+		}
+	}
+	spec := Spec{Size: size - left}
+	if err == io.EOF {
+		if known {
+			err = &corruptError{id, "收到的比登记的短"}
+		} else {
+			err = nil // 长度不知道，读到头就是收完了
+		}
+	}
+	if err == nil && known {
 		var probe [1]byte
 		if m, _ := r.Read(probe[:]); m > 0 {
 			err = &corruptError{id, "收到的比登记的长"}
 		}
+	}
+	if err == nil && !known && spec.Size > MaxSize {
+		err = &corruptError{id, "收到的比一块的上限长"}
 	}
 	if err == nil {
 		err = f.Sync()
@@ -291,14 +404,17 @@ func (s *Store) stash(ctx context.Context, r io.Reader, size int64, id string) (
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
-	if err == nil && hex.EncodeToString(h.Sum(nil)) != id {
-		err = &corruptError{id, "内容编号对不上"}
+	if err == nil {
+		spec.ID = hex.EncodeToString(h.Sum(nil))
+		if id != "" && id != spec.ID {
+			err = &corruptError{id, "内容编号对不上"}
+		}
 	}
 	if err != nil {
 		_ = os.Remove(path)
-		return "", err
+		return "", Spec{}, err
 	}
-	return path, nil
+	return path, spec, nil
 }
 
 // Disk 返回块目录所在磁盘的总容量与剩余空间。

@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -33,25 +35,33 @@ func (e *StatusError) Error() string { return fmt.Sprintf("节点返回 %d：%s"
 // Client 访问其它节点的内部端口：取块、推块、删块，以及集群内部的普通请求。
 type Client struct {
 	secret string
-	hc     *http.Client
+	hc     *http.Client // 普通请求：回应要在一分钟内开始
+	hs     *http.Client // 推流（见 OpenStream）：整块送完、对端落盘之后才有回应，所以不设「等回应头」的超时
 }
 
 // NewClient 建一个客户端。secret 是集群密钥，每个请求都会带上。
 func NewClient(secret string) *Client {
-	return &Client{secret: secret, hc: &http.Client{
+	return &Client{
+		secret: secret,
+		hc:     &http.Client{Transport: newTransport(60 * time.Second)},
+		hs:     &http.Client{Transport: newTransport(0)},
+	}
+}
+
+func newTransport(headerTimeout time.Duration) *http.Transport {
+	return &http.Transport{
 		// 不设整体超时：传一块数据可能要很久，超时由每次请求自己的 ctx 管
-		Transport: &http.Transport{
-			Proxy: nil, // 不走环境变量里的代理，节点之间是内网直连
-			DialContext: (&net.Dialer{
-				Timeout:   5 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
-			MaxIdleConns:          64,
-			MaxIdleConnsPerHost:   32,
-			IdleConnTimeout:       90 * time.Second,
-			ResponseHeaderTimeout: 60 * time.Second,
-		},
-	}}
+		Proxy: nil, // 不走环境变量里的代理，节点之间是内网直连
+		DialContext: (&net.Dialer{
+			Timeout:   5 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   32,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: headerTimeout,
+		WriteBufferSize:       64 << 10,
+	}
 }
 
 // CheckSecret 判断请求带的密钥对不对。比较的是两边的摘要，耗时不随密钥内容变化。
@@ -111,6 +121,109 @@ func (c *Client) send(ctx context.Context, method, addr, path string, f *os.File
 	}
 	return resp, nil
 }
+
+// Stream 是一条「边收边推」的数据流：数据还没收完、块编号还不知道的时候就开始往对端送。
+// 写完之后用 Finish 报出这一块的编号和长度；对端拿它核对自己算的结果、落了盘，Finish 才返回。
+// 中途不要了就 Abort，对端会把收了一半的临时文件删掉。
+type Stream struct {
+	buf    *streamBuf
+	tr     http.Header
+	done   chan error
+	cancel context.CancelFunc // 作废这次请求用的：看门狗发现对端太久没动静就调它
+	fin    sync.Once
+	err    error
+	last   atomic.Int64 // 最近一次有进展的时间（写进去一段数据，或者报出了编号开始等确认）
+}
+
+// 推流的尾部要报的两项：这一块的编号和长度。
+const (
+	ChunkIDHeader   = "X-Arkos-Chunk-Id"
+	ChunkSizeHeader = "X-Arkos-Chunk-Size"
+)
+
+var errAborted = errors.New("这次推送已经放弃")
+
+// OpenStream 开始向 addr 推一块还不知道编号的数据。
+func (c *Client) OpenStream(ctx context.Context, addr string) *Stream {
+	sctx, cancel := context.WithCancel(ctx)
+	buf := newStreamBuf(sctx)
+	st := &Stream{buf: buf, tr: http.Header{}, done: make(chan error, 1)}
+	st.last.Store(time.Now().UnixNano())
+	// 每条流自己带一个可以单独作废的 ctx：看门狗发现对端卡住了，只掐掉这一条，不动整次上传
+	st.cancel = cancel
+	req, err := c.newRequest(sctx, http.MethodPut, addr, "/v1/chunk/stream", buf)
+	if err != nil {
+		cancel()
+		_ = buf.CloseWithError(err)
+		st.done <- err
+		return st
+	}
+	// 尾部要报的两项得先登记，对端才认；值等数据写完再填。
+	req.Trailer = st.tr
+	req.Trailer[ChunkIDHeader] = nil
+	req.Trailer[ChunkSizeHeader] = nil
+	req.Header.Set("Content-Type", "application/octet-stream")
+	go func() {
+		defer cancel()
+		resp, err := c.hs.Do(req)
+		if err == nil {
+			err = check(resp)
+			_ = resp.Body.Close()
+		} else if cerr := sctx.Err(); cerr != nil && ctx.Err() == nil {
+			// 这条流被单独作废（看门狗掐的），回一个看得出来的错误
+			err = fmt.Errorf("%w：对端太久没有动静", errStalled)
+		} else if cerr := ctx.Err(); cerr != nil {
+			// 整次上传被取消或超时，回 ctx 的错误，调用方靠它区分「对端不行」和「调用方不要了」
+			err = cerr
+		}
+		st.done <- err
+	}()
+	return st
+}
+
+// errStalled 表示对端太久没有动静，这次推送不再等它了。
+var errStalled = errors.New("推送卡住了")
+
+func (st *Stream) Write(p []byte) (int, error) {
+	n, err := st.buf.Write(p)
+	if err == nil {
+		st.last.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+// Finish 报出这一块的编号和长度，等对端确认。只管调一次，之后的调用返回同一个结果。
+func (st *Stream) Finish(id string, size int64) error {
+	st.fin.Do(func() {
+		st.last.Store(time.Now().UnixNano()) // 从现在开始等的是对端的确认
+		// 尾部头的值要等送数据的协程开始读正文了再填：它出发前会先把尾部头那张表从头核一遍，
+		// 那之前就改表，就是两个协程同时动一张表。请求连正文都没开始读就失败了的话，直接用那个结果。
+		select {
+		case <-st.buf.started:
+		case err := <-st.done:
+			_ = st.buf.CloseWithError(err)
+			st.err = err
+			return
+		}
+		st.tr.Set(ChunkIDHeader, id)
+		st.tr.Set(ChunkSizeHeader, strconv.FormatInt(size, 10))
+		_ = st.buf.Close()
+		st.err = <-st.done
+	})
+	return st.err
+}
+
+// Abort 放弃这条流，之后 Write 回错误。还在等确认的话照样等对端的回应——要连等都不等用 Cancel。
+func (st *Stream) Abort() { _ = st.buf.CloseWithError(errAborted) }
+
+// Cancel 作废这次推送：不再往对端送，也不再等它的回应。之后 Write、Finish 都回错误。
+func (st *Stream) Cancel() {
+	st.cancel()
+	st.Abort()
+}
+
+// idle 返回对端有多久没有继续收数据了。
+func (st *Stream) idle() time.Duration { return time.Since(time.Unix(0, st.last.Load())) }
 
 // PutChunk 把 path 处的文件作为 spec 这一块推给 addr 那个节点。对端会校验编号，对不上回带 ErrCorrupt 的错误。
 func (c *Client) PutChunk(ctx context.Context, addr string, spec Spec, path string) error {

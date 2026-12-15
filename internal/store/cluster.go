@@ -29,31 +29,114 @@ func (e *Engine) mount(g *raftGroup) {
 
 // ---- 放块时挑节点 ----
 
-// pickNodes 给出此刻可以放块的节点：在线、地址非空。本机排第一（写本机不用走网络），
-// 其余按剩余空间从大到小排——新数据多的往空闲的盘上放。
+// freeReserve 是给副本节点留的余量：剩余空间低于它的节点不再放新的副本。
+// 本机那份没法挑（客户端传到哪儿就先写哪儿），照常写，写不下就直接报错。
+const freeReserve = 256 << 20
+
+// placedMark 记着一次心跳之后本机又往某个节点上放了多少数据。
+type placedMark struct {
+	at    time.Time
+	bytes int64
+}
+
+// pickNodes 给出此刻可以放块的节点，按优先级排好。本机排第一（写本机不用走网络）；其余按
+// 「背了多少数据」从少到多排——各节点按自己盘的大小分摊，新数据多的往空闲的盘上放。
+// 快满的节点（剩余空间不到 freeReserve）不接新的副本。
 func (e *Engine) pickNodes(ctx context.Context) ([]chunk.Node, error) {
 	nodes, err := e.Meta.ListNodes(ctx)
 	if err != nil {
 		return nil, err
 	}
+	e.prunePlaced(nodes)
 	type cand struct {
 		chunk.Node
-		free int64
+		load int64
 	}
 	var rest []cand
 	for _, n := range nodes {
-		if n.ID == e.id || n.Addr == "" || !nodeIsLive(n) {
+		if n.ID == e.id || n.Addr == "" || !nodeIsLive(n) || nodeFull(n) {
 			continue
 		}
-		rest = append(rest, cand{chunk.Node{ID: n.ID, Addr: n.Addr}, n.DiskFree})
+		rest = append(rest, cand{chunk.Node{ID: n.ID, Addr: n.Addr}, e.nodeLoad(n)})
 	}
-	sort.SliceStable(rest, func(i, j int) bool { return rest[i].free > rest[j].free })
+	sort.SliceStable(rest, func(i, j int) bool {
+		return lessLoaded(rest[i].Node.ID, rest[i].load, rest[j].Node.ID, rest[j].load, nodes)
+	})
 	out := make([]chunk.Node, 0, len(rest)+1)
 	out = append(out, chunk.Node{ID: e.id})
 	for _, c := range rest {
 		out = append(out, c.Node)
 	}
 	return out, nil
+}
+
+// nodeFull 判断一个节点的盘是不是快满了。没报盘的大小的按没满算。
+func nodeFull(n Node) bool {
+	return n.DiskTotal > 0 && n.DiskFree < freeReserve
+}
+
+// nodeLoad 是一个节点此刻背了多少数据：名册里记的块占用，加上它最近一次心跳之后本机又放上去的。
+// 心跳几秒才报一次，一批并发上传要是都按同一份名册挑节点，会全挤到同一台上。
+// 只有本机放上去的那部分算得出来，别的节点放的等下一次心跳。
+func (e *Engine) nodeLoad(n Node) int64 {
+	e.placeMu.Lock()
+	defer e.placeMu.Unlock()
+	load := n.ChunkBytes
+	if m, ok := e.placed[n.ID]; ok {
+		if m.at.After(n.LastSeen) {
+			load += m.bytes
+		} else {
+			delete(e.placed, n.ID)
+		}
+	}
+	return load
+}
+
+// prunePlaced 把已经算进心跳的记录清掉，表里最多留节点个数那么几条。
+func (e *Engine) prunePlaced(nodes []Node) {
+	e.placeMu.Lock()
+	for id, m := range e.placed {
+		if !slices.ContainsFunc(nodes, func(n Node) bool { return n.ID == id && m.at.After(n.LastSeen) }) {
+			delete(e.placed, id)
+		}
+	}
+	e.placeMu.Unlock()
+}
+
+// notePlaced 记下刚往这几个节点上放了一份数据。
+func (e *Engine) notePlaced(ids []string, size int64) {
+	e.placeMu.Lock()
+	if e.placed == nil {
+		e.placed = make(map[string]placedMark)
+	}
+	now := time.Now()
+	for _, id := range ids {
+		m := e.placed[id]
+		m.bytes += size
+		m.at = now
+		e.placed[id] = m
+	}
+	e.placeMu.Unlock()
+}
+
+// lessLoaded 比较两个节点谁更空：按「块占用 ÷ 盘的大小」这个比例，比例小的排前面；比例一样（比如都还没数据）
+// 按名字排，保证每台算出来的顺序一样。盘的大小没报的按 1 GiB 算。
+func lessLoaded(idA string, loadA int64, idB string, loadB int64, nodes []Node) bool {
+	ra := float64(loadA) / float64(diskWeight(idA, nodes))
+	rb := float64(loadB) / float64(diskWeight(idB, nodes))
+	if ra != rb {
+		return ra < rb
+	}
+	return idA < idB
+}
+
+func diskWeight(id string, nodes []Node) int64 {
+	for _, n := range nodes {
+		if n.ID == id && n.DiskTotal > 0 {
+			return n.DiskTotal
+		}
+	}
+	return 1 << 30
 }
 
 // nodeIsLive 按名册判断一个节点此刻算不算在线：状态是在线，并且最近一次心跳还在时限内。
@@ -182,7 +265,11 @@ func (e *Engine) repairChunk(ctx context.Context, p Placement, want int) {
 		return
 	}
 	if err := e.Meta.PlaceChunk(ctx, p.Chunk, target); err != nil {
-		e.log.Warn("补副本之后登记失败", "chunk", p.Chunk, "node", target, "err", err)
+		if errors.Is(err, ErrNotFound) {
+			e.log.Info("补副本的这会儿这块已经没人引用了，不用登记", "chunk", p.Chunk, "node", target)
+		} else {
+			e.log.Warn("补副本之后登记失败", "chunk", p.Chunk, "node", target, "err", err)
+		}
 	}
 }
 
@@ -259,20 +346,20 @@ func (e *Engine) trimChunk(ctx context.Context, p Placement, want int) {
 	}
 	type placed struct {
 		id   string
-		free int64
+		load int64
 	}
 	var live []placed
 	for _, n := range liveNodes(nodes) {
 		if slices.Contains(p.Nodes, n.ID) {
-			live = append(live, placed{n.ID, n.DiskFree})
+			live = append(live, placed{n.ID, e.nodeLoad(n)})
 		}
 	}
-	// 从剩余空间最少的节点开始去：盘越满的越该先卸下来。本机的留到最后。
+	// 从背得最多的节点开始去：数据多的越该先卸下来。本机的留到最后。
 	sort.SliceStable(live, func(i, j int) bool {
 		if (live[i].id == e.id) != (live[j].id == e.id) {
 			return live[j].id == e.id
 		}
-		return live[i].free < live[j].free
+		return lessLoaded(live[j].id, live[j].load, live[i].id, live[i].load, nodes)
 	})
 	for len(live) > want {
 		victim := live[0]
@@ -306,36 +393,35 @@ func (e *Engine) deleteChunkAt(ctx context.Context, id, node string) error {
 //   - 登记在本机、磁盘上却没有的：把登记摘掉，控制器会从别的节点补回来。
 //   - 磁盘上有、登记里没有的：没人引用的删掉（没提交成功的上传、删漏的）；还有人引用的，
 //     本机这份校验得过就重新登记上——它可能是仅存的一份，绝不能因为「登记里没有」就删。
+//
+// 先读登记、后列目录，顺序不能反。两次读之间总会有新的块放到本机来：登记读在前、目录列在后，
+// 「登记里有、目录里没有」才一定是真缺了。反过来先列目录，这中间刚放上来、登记比目录快照晚的块
+// 会被当成缺的摘掉登记——两个副本节点同时摘，这块就没有任何副本了。摘之前再单独看一眼磁盘，双保险。
 func (e *Engine) audit() {
 	ctx, cancel := context.WithTimeout(e.ctx, 10*time.Minute)
 	defer cancel()
 	_ = e.g.Barrier(ctx)
-	ents, used, err := e.ch.List()
-	if err != nil {
-		e.log.Warn("巡检读块目录失败", "err", err)
-		return
-	}
-	e.chunkBytes.Store(used)
+	var registered []string
 	after := ""
-	var missing []string
 	for {
 		ids, err := e.Meta.ChunksOnNode(ctx, e.id, after, 1000)
 		if err != nil {
 			e.log.Warn("巡检读副本清单失败", "err", err)
 			return
 		}
-		for _, id := range ids {
-			if _, ok := ents[id]; !ok {
-				missing = append(missing, id)
-			} else {
-				delete(ents, id)
-			}
-		}
+		registered = append(registered, ids...)
 		if len(ids) < 1000 {
 			break
 		}
 		after = ids[len(ids)-1]
 	}
+	ents, used, err := e.ch.List()
+	if err != nil {
+		e.log.Warn("巡检读块目录失败", "err", err)
+		return
+	}
+	e.chunkBytes.Store(used)
+	missing := missingChunks(registered, ents, e.ch.Exists)
 	if len(missing) > 0 {
 		if err := e.Meta.UnplaceChunks(ctx, missing, e.id); err != nil {
 			e.log.Warn("巡检摘掉缺失块的登记失败", "err", err)
@@ -358,9 +444,10 @@ func (e *Engine) audit() {
 		case err != nil:
 			e.log.Warn("巡检查块的引用情况失败", "err", err)
 		case e.ch.Verify(id, size):
-			if err := e.Meta.PlaceChunk(ctx, id, e.id); err != nil {
+			// 查引用和登记之间这块正好被删了的话 PlaceChunk 回 ErrNotFound，那本来就不该登
+			if err := e.Meta.PlaceChunk(ctx, id, e.id); err != nil && !errors.Is(err, ErrNotFound) {
 				e.log.Warn("巡检重新登记数据块失败", "err", err)
-			} else {
+			} else if err == nil {
 				healed++
 			}
 		default:
@@ -376,6 +463,22 @@ func (e *Engine) audit() {
 	if healed > 0 {
 		e.log.Info("巡检把本机完好的数据块重新登记上了", "count", healed)
 	}
+}
+
+// missingChunks 算出哪些块「登记在本机、磁盘上却没有」，顺便把登记过的从文件表里划掉，剩下的就是没登记的文件。
+// present 是摘登记之前对单个块的复查：列目录之后才放上来的块，登记比目录快照新，文件其实在，不能算缺。
+func missingChunks(registered []string, ents map[string]chunk.Entry, present func(string) bool) []string {
+	var missing []string
+	for _, id := range registered {
+		if _, ok := ents[id]; ok {
+			delete(ents, id)
+			continue
+		}
+		if !present(id) {
+			missing = append(missing, id)
+		}
+	}
+	return missing
 }
 
 // ---- 成员变更 ----

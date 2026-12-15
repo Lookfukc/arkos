@@ -22,7 +22,7 @@ COPY . .
 COPY --from=web /src/internal/console/dist ./internal/console/dist
 ARG VERSION=0.1.0
 RUN go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/arkos . \
-    && mkdir /out/data
+    && mkdir /out/data /out/tmp
 
 # ---------- 第三段：运行镜像，里面只有 arkos ----------
 # 没有 shell、没有包管理器：除了 arkos 自己，没有任何能被执行的东西。
@@ -30,8 +30,11 @@ FROM scratch
 COPY --from=build /out/arkos /arkos
 # 数据目录预先建好并交给运行账号；挂载卷进来时沿用这个属主
 COPY --from=build --chown=1000:1000 /out/data /data
+# SQLite 排序量大、整理库时会写临时文件。镜像里没有 /tmp，这里建一个给运行账号，并告诉 SQLite 临时文件放这儿
+COPY --from=build --chown=1000:1000 /out/tmp /tmp
 USER 1000:1000
 ENV ARKOS_DATA_DIR=/data
+ENV SQLITE_TMPDIR=/tmp
 # 管理口在二进制里默认只监听回环地址。容器里的回环地址外面映射不到，
 # 所以镜像内改成监听容器的所有网卡，是否对外开放由运行时的端口映射决定
 # （docker-compose.yml 里只映射到宿主机的 127.0.0.1）。

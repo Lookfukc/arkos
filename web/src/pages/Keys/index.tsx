@@ -168,7 +168,6 @@ const Keys: React.FC = () => {
       dataIndex: "grants",
       render: (grants: Grant[]) => <GrantTags grants={grants} />,
     },
-    // 普通用户的列表里只有自己的密钥，「属主」一列就不用显示了
     ...(superUser
       ? [
           {

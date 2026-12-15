@@ -27,6 +27,7 @@ type Checksum struct {
 // 刚写的块没人引用，各节点的巡检会清掉。同一份数据之前有人传过、并且每一块都还有活着的副本时，
 // 不再写盘，直接引用。
 func (e *Engine) PutObject(ctx context.Context, bucket, key string, r io.Reader, size int64, o Object, chk *Checksum) (Object, error) {
+	ctx = e.alignOnce(ctx)
 	b, err := e.Meta.GetBucket(ctx, bucket)
 	if err != nil {
 		return o, err
@@ -80,6 +81,8 @@ func (e *Engine) checkQuota(ctx context.Context, bucket, key string, quota, grow
 // GetObject 取对象元数据和数据。返回的读取器由调用方关闭：它按块清单逐块读，
 // 本机有副本就读本机，没有（或坏了）就从别的节点拉。
 func (e *Engine) GetObject(ctx context.Context, bucket, key string) (Object, *chunk.Reader, error) {
+	// 块清单里每一块的副本位置都是单独查的，只在开头对齐这一次
+	ctx = e.alignOnce(ctx)
 	o, err := e.Meta.GetObject(ctx, bucket, key)
 	if err != nil {
 		return o, nil, err
@@ -148,20 +151,23 @@ func (e *Engine) DeleteObject(ctx context.Context, bucket, key string) error {
 	return err
 }
 
-// DeleteObjects 批量删除，返回实际删掉的个数。
+// deleteBatch 是一次提交里最多带几个对象名。S3 的批量删除一次最多一千个，这里分成几次提交，
+// 日志的大小和事务的时长都有上限；比起一个对象提交一次，一千个也只要五次往返。
+const deleteBatch = 200
+
+// DeleteObjects 批量删除，返回实际删掉的个数。出错时返回出错之前已经删掉的个数。
 func (e *Engine) DeleteObjects(ctx context.Context, bucket string, keys []string) (int, error) {
-	n := 0
-	for _, key := range keys {
-		freed, ok, err := e.Meta.DeleteObject(ctx, bucket, key)
-		e.enqueueFree(freed)
+	total := 0
+	for len(keys) > 0 {
+		n := min(len(keys), deleteBatch)
+		c, err := e.Meta.DeleteObjects(ctx, bucket, keys[:n])
 		if err != nil {
-			return n, err
+			return total, err
 		}
-		if ok {
-			n++
-		}
+		total += c
+		keys = keys[n:]
 	}
-	return n, nil
+	return total, nil
 }
 
 // DeletePrefix 递归删除某个前缀下的全部对象（控制台删「目录」用），返回删掉的个数。
@@ -176,11 +182,14 @@ func (e *Engine) DeletePrefix(ctx context.Context, bucket, prefix string) (int, 
 		if len(batch) == 0 {
 			return total, nil
 		}
-		for _, o := range batch {
-			if err := e.DeleteObject(ctx, bucket, o.Key); err != nil {
-				return total, err
-			}
-			total++
+		names := make([]string, len(batch))
+		for i, o := range batch {
+			names[i] = o.Key
+		}
+		n, err := e.DeleteObjects(ctx, bucket, names)
+		total += n
+		if err != nil {
+			return total, err
 		}
 	}
 }
@@ -188,6 +197,7 @@ func (e *Engine) DeletePrefix(ctx context.Context, bucket, prefix string) (int, 
 // CopyObject 复制对象：只让目标对象引用同一份内容，不搬数据。
 // replace 非 nil 时用它的 ContentType 与 Meta 替换原值，否则沿用源对象。
 func (e *Engine) CopyObject(ctx context.Context, srcBucket, srcKey, dstBucket, dstKey string, replace *Object) (Object, error) {
+	ctx = e.alignOnce(ctx)
 	src, err := e.Meta.GetObject(ctx, srcBucket, srcKey)
 	if err != nil {
 		return Object{}, err
@@ -212,6 +222,8 @@ func (e *Engine) CopyObject(ctx context.Context, srcBucket, srcKey, dstBucket, d
 // receive 把 r 收成切好块的一份数据，顺带核对声明的长度与校验值。任何一项核对不过都删掉临时文件。
 func (e *Engine) receive(ctx context.Context, r io.Reader, size int64, chk *Checksum) (chunk.Result, error) {
 	w := e.ch.NewWriter(chk != nil && chk.SHA256 != "")
+	// 边收边推：收数据的同时把每一块推给副本节点，本机收完时副本也差不多到了，不用先落本机再整份推一遍
+	w.ReplicateTo(e.pushTargets(ctx))
 	if err := w.Stream(ctx, r, size); err != nil {
 		if errors.Is(err, chunk.ErrIncompleteBody) {
 			return chunk.Result{}, ErrIncompleteBody
@@ -227,6 +239,23 @@ func (e *Engine) receive(ctx context.Context, r io.Reader, size int64, chk *Chec
 		return chunk.Result{}, err
 	}
 	return res, nil
+}
+
+// pushTargets 挑出这次上传边收边推的目标：和 placeContent 选节点是同一套规则（按剩余空间排，取够副本数），
+// 去掉本机。选不出来（比如元数据集群暂时读不了）就返回空，收完以后由 Place 照常把份数补够。
+func (e *Engine) pushTargets(ctx context.Context) []chunk.Node {
+	nodes, err := e.pickNodes(ctx)
+	if err != nil {
+		return nil
+	}
+	want := min(e.Replicas(), len(nodes))
+	out := make([]chunk.Node, 0, want)
+	for _, n := range nodes[:want] {
+		if n.ID != e.id && n.Addr != "" {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 // verify 核对一份刚收好的数据：声明了长度就要相等，声明了校验值就要对得上。
@@ -292,6 +321,7 @@ func (e *Engine) placeContent(ctx context.Context, res chunk.Result, force bool)
 	if err != nil {
 		return c, err
 	}
+	e.notePlaced(c.Nodes, res.Size)
 	c.Nodes = slices.Clone(c.Nodes)
 	return c, nil
 }

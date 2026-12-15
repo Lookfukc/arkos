@@ -125,10 +125,25 @@ func updateNode(ctx context.Context, tx *sql.Tx, q string, args ...any) error {
 // ---- 块的副本清单 ----
 
 // PlaceChunk 登记一块数据的一个副本。已经有了就不重复。
+// 这一块已经没有任何内容引用时不登记，回 ErrNotFound：控制器补副本的那一会儿对象正好被删了，
+// 再登上去就是一条永远没人清的登记。
 func (m *sqliteMeta) PlaceChunk(ctx context.Context, id, node string) error {
 	return m.write(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO chunk_nodes (chunk, node) VALUES (?, ?)`, id, node)
-		return err
+		res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO chunk_nodes (chunk, node)
+			SELECT ?, ? WHERE EXISTS (SELECT 1 FROM chunks WHERE id = ?)`, id, node, id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			var have int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM chunk_nodes WHERE chunk = ? AND node = ?`, id, node).Scan(&have); err != nil {
+				return err
+			}
+			if have == 0 {
+				return ErrNotFound
+			}
+		}
+		return nil
 	})
 }
 
@@ -187,9 +202,12 @@ func (m *sqliteMeta) OverReplicated(ctx context.Context, want int, after string,
 
 // placementsWhere 找出在线副本数和 want 比较起来不合适的块，连同它们登记的全部副本（含离线节点上的）。
 // 控制器一轮处理一批，把最后一个编号当游标带回来接着找，补不了的块不会挡住排在后面的。
+//
+// 以「还有人引用的块」为准来数，不以副本清单为准：一份副本登记都没剩的块在清单里根本不出现，
+// 只看清单的话，这种最该补的块反而永远轮不到。
 func (m *sqliteMeta) placementsWhere(ctx context.Context, cmp string, want int, after string, limit int) ([]Placement, error) {
 	rows, err := m.q.QueryContext(ctx, `SELECT c.chunk, COALESCE((SELECT group_concat(node, ',') FROM chunk_nodes WHERE chunk = c.chunk), '')
-		FROM (SELECT DISTINCT chunk FROM chunk_nodes) c
+		FROM (SELECT DISTINCT id AS chunk FROM chunks) c
 		WHERE c.chunk > ? AND `+liveCopies+` `+cmp+` ? ORDER BY c.chunk LIMIT ?`, after, want, limit)
 	if err != nil {
 		return nil, err

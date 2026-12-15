@@ -371,6 +371,27 @@ func TestDeletePrefixAndBatch(t *testing.T) {
 	}
 }
 
+// 一批超过单次提交的上限（deleteBatch）时分成几次提交，个数要累加对；重复的名字只算一次。
+func TestDeleteObjectsLargeBatch(t *testing.T) {
+	e := testEngine(t)
+	ctx := context.Background()
+	mustBucket(t, e, "data")
+	names := make([]string, 0, 450)
+	for i := range 450 {
+		name := fmt.Sprintf("k/%04d", i)
+		names = append(names, name)
+		put(t, e, "data", name, "x")
+	}
+	names = append(names, names[0], names[1], "not-there")
+	n, err := e.DeleteObjects(ctx, "data", names)
+	if err != nil || n != 450 {
+		t.Fatalf("DeleteObjects = %d, %v", n, err)
+	}
+	if n, _ := e.Meta.CountObjects(ctx, "data", ""); n != 0 {
+		t.Errorf("应为空: %d", n)
+	}
+}
+
 func TestChecksums(t *testing.T) {
 	e := testEngine(t)
 	ctx := context.Background()

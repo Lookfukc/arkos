@@ -247,6 +247,10 @@ type Meta interface {
 	PutObject(ctx context.Context, o Object, c NewContent) (freed []FreedChunk, err error)
 	GetObject(ctx context.Context, bucket, key string) (Object, error)
 	DeleteObject(ctx context.Context, bucket, key string) (freed []FreedChunk, ok bool, err error)
+
+	// DeleteObjects 一次删掉一批对象，返回实际删掉的个数；不存在的跳过。整批一个事务、一条日志，
+	// 一千个对象名不必一千次提交。调用方一次给的对象名不要太多（两百个左右），日志的大小和事务的时长都要有上限。
+	DeleteObjects(ctx context.Context, bucket string, keys []string) (n int, err error)
 	// ListObjects 按对象名升序列出 (lo, hi) 或 [lo, hi) 内的对象，最多 limit 条。
 	ListObjects(ctx context.Context, bucket, lo string, loIncl bool, hi string, limit int) ([]Object, error)
 	// ContentRef 给出读一个内容要用的块清单，self 是本机节点名（它的副本排在最前）。

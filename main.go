@@ -19,6 +19,9 @@ import (
 	// 把时区数据库编进二进制：运行镜像里没有 /usr/share/zoneinfo，设了 TZ 也要能按本地时区记日志。
 	_ "time/tzdata"
 
+	// 性能分析接口的处理器注册在 http.DefaultServeMux 上，设了 ARKOS_PPROF_ADDR 才会对外监听。
+	_ "net/http/pprof"
+
 	"github.com/gin-gonic/gin"
 
 	"arkos/internal/admin"
@@ -155,10 +158,15 @@ func run() error {
 	if !a.consoleReady {
 		log.Warn("控制台页面没有构建进来：在 web/ 目录里执行 npm install 和 npm run build 后重新编译。管理接口不受影响。")
 	}
-	return serve(log,
-		listener{name: "S3 数据口", addr: cfg.Address, handler: a.data},
-		listener{name: "管理口", addr: cfg.ConsoleAddress, handler: a.console},
-	)
+	ls := []listener{
+		{name: "S3 数据口", addr: cfg.Address, handler: a.data},
+		{name: "管理口", addr: cfg.ConsoleAddress, handler: a.console},
+	}
+	// 性能分析接口默认不开：它能看到进程内部，只在排查性能问题时临时打开，而且不要对外暴露。
+	if cfg.PprofAddr != "" {
+		ls = append(ls, listener{name: "性能分析口", addr: cfg.PprofAddr, handler: http.DefaultServeMux})
+	}
+	return serve(log, ls...)
 }
 
 // docsURL 是仓库地址，启动时打出来给运维看。
@@ -195,8 +203,6 @@ func newStartupInfo(cfg *config.Config, version string, consoleReady bool) start
 		info.consoleNote = "控制台页面没有构建进来，只有管理接口"
 	case isLoopback(listenHost(cfg.ConsoleAddress)):
 		info.consoleNote = "只监听本机，别的机器连不上：走 SSH 隧道或反向代理，在容器里要改成监听 :9001"
-	case isWildcard(listenHost(cfg.ConsoleAddress)):
-		info.consoleNote = "监听所有网卡，谁能打开取决于端口映射和防火墙"
 	}
 	return info
 }

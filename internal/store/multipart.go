@@ -28,6 +28,7 @@ func (e *Engine) NewMultipartUpload(ctx context.Context, bucket, key, contentTyp
 
 // PutPart 写入一片。同一片号重复上传以最后一次为准；被换下来的那一片没人引用了，稍后清掉。
 func (e *Engine) PutPart(ctx context.Context, uploadID string, n int, r io.Reader, size int64, chk *Checksum) (Part, error) {
+	ctx = e.alignOnce(ctx)
 	if n < 1 || n > MaxParts {
 		return Part{}, ErrInvalidArgument
 	}

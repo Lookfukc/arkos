@@ -458,6 +458,12 @@ func (s *Server) download(c *gin.Context) {
 		h.Set("Content-Security-Policy", "sandbox")
 	}
 	h.Set("Content-Disposition", mime.FormatMediaType(typ, map[string]string{"filename": filename}))
+	// 响应头发出去之后读失败，ServeContent 只能掐断连接，自己不记日志。这里把原因记下来。
+	defer func() {
+		if err := f.ReadErr(); err != nil {
+			s.log.Warn("下载中途读数据失败，连接已掐断", "bucket", name, "key", key, "err", err)
+		}
+	}()
 	http.ServeContent(c.Writer, c.Request, "", o.LastModified, f)
 }
 

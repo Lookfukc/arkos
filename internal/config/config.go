@@ -35,6 +35,8 @@ type Config struct {
 	Join          string // 加入已有集群：填现有任意一个节点的内部地址
 	ClusterSecret string // 节点间口令；多节点必须设成同一个值
 	Replicas      int    // 每个数据块存几份，1–3；不填则多节点 2、单机 1。之后在控制台改
+
+	PprofAddr string // 性能分析接口（Go pprof）的监听地址，排查性能问题时临时打开；空则不开
 }
 
 // Peer 是初始成员里的一个节点：名字和它的内部地址。
@@ -69,6 +71,7 @@ func Load() (*Config, error) {
 		Join:          os.Getenv("ARKOS_JOIN"),
 		ClusterSecret: os.Getenv("ARKOS_CLUSTER_SECRET"),
 		Replicas:      0,
+		PprofAddr:     env("ARKOS_PPROF_ADDR", ""),
 	}
 
 	var err error

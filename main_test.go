@@ -274,12 +274,12 @@ func TestNewStartupInfo(t *testing.T) {
 			wantNote:    "只监听本机",
 		},
 		{
+			// 容器里的默认写法，每次启动都这样，不单独提示。
 			name:        "容器：管理口监听所有网卡",
 			cfg:         config.Config{Address: ":9000", ConsoleAddress: ":9001"},
 			ready:       true,
 			wantAPI:     "http://127.0.0.1:9000",
 			wantConsole: "http://127.0.0.1:9001",
-			wantNote:    "监听所有网卡",
 		},
 		{
 			name:        "设了对外地址",
@@ -287,7 +287,6 @@ func TestNewStartupInfo(t *testing.T) {
 			ready:       true,
 			wantAPI:     "https://files.example.com",
 			wantConsole: "http://127.0.0.1:9001",
-			wantNote:    "监听所有网卡",
 		},
 		{
 			name:        "指定了网卡地址：从哪里能打开交给防火墙",
@@ -367,7 +366,7 @@ func TestPrintStartupText(t *testing.T) {
 		t.Errorf("标签顺序不对：%v", labels)
 	}
 	for _, want := range []string{
-		"http://127.0.0.1:9000", "http://127.0.0.1:9001（监听所有网卡", docsURL, "/data", "us-east-1",
+		"http://127.0.0.1:9000", "http://127.0.0.1:9001\n", docsURL, "/data", "us-east-1",
 	} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("输出里缺少 %q：\n%s", want, out.String())

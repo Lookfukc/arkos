@@ -68,6 +68,13 @@ type deleteObjectResult struct {
 	R0 []FreedChunk `json:"r0"`
 	R1 bool         `json:"r1"`
 }
+type deleteObjectsArgs struct {
+	Bucket string   `json:"bucket"`
+	Keys   []string `json:"keys"`
+}
+type deleteObjectsResult struct {
+	R0 int `json:"r0"`
+}
 type insertUploadArgs struct {
 	U Upload `json:"u"`
 }
@@ -271,6 +278,14 @@ func (cm *clusterMeta) DeleteObject(ctx context.Context, bucket string, key stri
 		return *new([]FreedChunk), *new(bool), err
 	}
 	return r.R0, r.R1, nil
+}
+
+func (cm *clusterMeta) DeleteObjects(ctx context.Context, bucket string, keys []string) (int, error) {
+	var r deleteObjectsResult
+	if err := cm.call(ctx, "DeleteObjects", deleteObjectsArgs{Bucket: bucket, Keys: keys}, &r, nil); err != nil {
+		return *new(int), err
+	}
+	return r.R0, nil
 }
 
 func (cm *clusterMeta) ListObjects(ctx context.Context, bucket string, lo string, loIncl bool, hi string, limit int) ([]Object, error) {
@@ -688,6 +703,11 @@ func applyMeta(ctx context.Context, m *sqliteMeta, op string, raw []byte) (any, 
 		return applyOne(ctx, m, raw, func(mm *sqliteMeta, a *deleteObjectArgs) (deleteObjectResult, error) {
 			r0, r1, err := mm.DeleteObject(ctx, a.Bucket, a.Key)
 			return deleteObjectResult{R0: r0, R1: r1}, err
+		})
+	case "DeleteObjects":
+		return applyOne(ctx, m, raw, func(mm *sqliteMeta, a *deleteObjectsArgs) (deleteObjectsResult, error) {
+			r0, err := mm.DeleteObjects(ctx, a.Bucket, a.Keys)
+			return deleteObjectsResult{R0: r0}, err
 		})
 	case "InsertUpload":
 		return applyOne(ctx, m, raw, func(mm *sqliteMeta, a *insertUploadArgs) (struct{}, error) {

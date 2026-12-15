@@ -333,8 +333,24 @@ func TestReaderRemoteUnreachableIsNotBadCopy(t *testing.T) {
 	if _, err := r.Read(make([]byte, 10)); !errors.Is(err, ErrGone) {
 		t.Fatalf("应该回 ErrGone，得到 %v", err)
 	}
+	if len(p.bad) != 0 {
+		t.Fatalf("连不上不算坏副本，名册上没有本机时本机没这个文件也不该通报: %v", p.bad)
+	}
+
+	// 名册上记着本机有这份、文件却没了：这时才通报本机
+	if _, err := p.a.Place(context.Background(), res, []Node{{ID: "a"}}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.a.Remove(res.Specs[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	lookup = func(Spec) []Node { return []Node{{ID: "a"}} }
+	r = p.a.NewReader(context.Background(), res.Specs, lookup, p.onBad)
+	if _, err := r.Read(make([]byte, 10)); !errors.Is(err, ErrGone) {
+		t.Fatalf("唯一的一份没了应该回 ErrGone，得到 %v", err)
+	}
 	if len(p.bad) != 1 || p.bad[0] != res.Specs[0].ID+"/a" {
-		t.Fatalf("连不上不算坏副本，只应该通报本机: %v", p.bad)
+		t.Fatalf("名册上有本机而文件没了要通报本机: %v", p.bad)
 	}
 }
 

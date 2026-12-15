@@ -78,6 +78,10 @@ type Engine struct {
 	gc       chan []FreedChunk // 等着从本机删掉的块
 	bad      sync.Map          // 读的时候发现坏掉的副本「块/节点」→ 上次通报的时间
 
+	// placed 是「节点 → 最近一次心跳之后本机又放上去的数据量」，挑副本节点时算负载用（见 nodeLoad）。
+	placeMu sync.Mutex
+	placed  map[string]placedMark
+
 	diskTotal  atomic.Int64
 	diskFree   atomic.Int64
 	chunkBytes atomic.Int64
@@ -268,7 +272,20 @@ func (e *Engine) SetReplicas(ctx context.Context, n int) error {
 
 // Barrier 等本机追上主节点已经提交的日志。S3 层和管理接口在每个请求的入口调一次，
 // 这次请求里之后的读都能看到集群最新的数据；联系不上主节点时照样放行（读本机已有的）。
-func (e *Engine) Barrier(ctx context.Context) { _ = e.g.Barrier(ctx) }
+func (e *Engine) Barrier(ctx context.Context) {
+	_ = e.g.Barrier(ctx)
+}
+
+// alignOnce 给直接调用 Engine 方法的调用方用（S3 层和管理接口在请求入口已经做过这一步）：
+// 这次调用开头的读要看到集群最新的数据，所以先对齐一次；之后的读不再各对齐一遍。
+// 中间要是有写入，写入本身就是提交到主节点、等它生效之后才返回的，所以写完再读也读得到。
+func (e *Engine) alignOnce(ctx context.Context) context.Context {
+	if ctx.Value(barrierKey{}) == bool(true) {
+		return ctx
+	}
+	e.Barrier(ctx)
+	return WithBarrier(ctx)
+}
 
 // ---- 启动时的几步 ----
 

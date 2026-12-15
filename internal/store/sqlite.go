@@ -5,7 +5,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"math/rand/v2"
 	"os"
+	"strconv"
 	"time"
 
 	// 纯 Go 的 SQLite 驱动，编进二进制，部署方不用装任何东西。
@@ -25,14 +28,20 @@ type dbtx interface {
 
 // sqliteMeta 是 Meta 的 SQLite 实现（也就是状态机）。
 type sqliteMeta struct {
-	db *sql.DB
-	q  dbtx
-	ro bool // 只读连接：只用来查询，写进去会得到 SQLITE_READONLY
+	// path 是库文件的位置，后台检查点要按它另开一条连接。
+	path string
+	db   *sql.DB
+	q    dbtx
+	ro   bool // 只读连接：只用来查询，写进去会得到 SQLITE_READONLY
 
 	// 下面三项只在应用一条日志期间有值
 	tx    *sql.Tx
 	at    time.Time
 	freed []FreedChunk
+
+	// 后台检查点，只有调过 startCheckpoints 的可写实例才有。ckDB 是它专用的那一条连接。
+	ck   *checkpointer
+	ckDB *sql.DB
 }
 
 // openMeta 打开元数据库。readonly 为 true 时用只读方式打开（query_only：能正常读 WAL，
@@ -42,13 +51,24 @@ func openMeta(path string, readonly bool) (*sqliteMeta, error) {
 	if readonly {
 		dsn += "&_pragma=query_only(true)"
 	} else {
-		dsn += "&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"
+		// synchronous(NORMAL)：提交时不刷盘（WAL 模式下只有检查点时才刷）。进程崩溃不丢数据，断电可能丢掉
+		// 最后几条提交——但这里的数据都是从 Raft 日志回放出来的，日志库（raft.db）是 synchronous(FULL)，
+		// 重启后从本库记的「应用到了哪」接着重放就补回来了（见 raft_group.go 的 applyCommand）。
+		// 这样每次提交少一次 fsync：压测时它是写路径上最贵的一笔。
+		dsn += "&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
+		// 自动检查点关掉，改由后台定时做（见 startCheckpoints）。
+		dsn += "&_pragma=wal_autocheckpoint(0)"
+		// temp_store(MEMORY)：SQLite 的临时对象（语句日志、排序用的中间结果）一律放内存，不落临时文件。
+		// 应用合并日志时事务里带着保存点，SQLite 会给里面的语句开「语句日志」；攒过 64 KiB 就要落成临时文件，
+		// 临时目录找不到就报 disk I/O error (6410)，整个事务被回滚。运行镜像里没有 shell 也没有 /tmp，
+		// 状态机也不该依赖机器上的临时目录——各节点必须算出一样的结果。
+		dsn += "&_pragma=temp_store(MEMORY)"
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
-	m := &sqliteMeta{db: db, q: db, ro: readonly}
+	m := &sqliteMeta{path: path, db: db, q: db, ro: readonly}
 	if !readonly {
 		db.SetMaxOpenConns(4)
 		db.SetMaxIdleConns(4)
@@ -58,12 +78,187 @@ func openMeta(path string, readonly bool) (*sqliteMeta, error) {
 		}
 		_ = os.Chmod(path, 0o600) // 库里存着密钥明文，文件只给运行账号读；Windows 上忽略结果
 	} else {
-		db.SetMaxOpenConns(8)
+		// 只读连接池：空闲数要和上限一样。database/sql 默认只留 2 个空闲连接，读请求一多，
+		// 排在后头的用完就被关掉、下个请求再重开——每开一个连接都要重新打开文件、读一遍表结构，
+		// 压测时这是主节点上最贵的一笔开销。连接一直留着就没有这笔钱。
+		db.SetMaxOpenConns(16)
+		db.SetMaxIdleConns(16)
+		db.SetConnMaxLifetime(0)
+		db.SetConnMaxIdleTime(0)
 	}
 	return m, nil
 }
 
-func (m *sqliteMeta) Close() error { return m.db.Close() }
+// Close 先停掉后台检查点（等它这一次做完），关掉它专用的连接，再关连接池。
+func (m *sqliteMeta) Close() error {
+	if m.ck != nil {
+		c := m.ck
+		m.ck = nil
+		c.Close()
+	}
+	if m.ckDB != nil {
+		db := m.ckDB
+		m.ckDB = nil
+		_ = db.Close()
+	}
+	return m.db.Close()
+}
+
+// openCheckpointConn 打开后台检查点专用的连接。不跟写入、读取的连接池共用，原因有两个：
+//   - 等锁的上限要短（下面 busyWait）：重头开始用 WAL 要等正在用 WAL 的读事务结束，等不到就下次再试，
+//     不能占着写锁等上十秒；
+//   - 连接池里的一条连接被检查点占着的时候，那边正好有读写要用，就得再开一条新的。
+//
+// synchronous(NORMAL)：WAL 在检查点前、主库文件在检查点后各刷一次盘，足够了。
+func openCheckpointConn(path string) (*sql.DB, error) {
+	dsn := path + "?_pragma=busy_timeout(" + strconv.Itoa(int(busyWait.Milliseconds())) + ")" +
+		"&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(0)&_pragma=temp_store(MEMORY)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(0)
+	return db, nil
+}
+
+// openMetaForCopy 打开一条只用来做 VACUUM INTO（整库复制，拍快照用）的连接。它不带 query_only：
+// 那条设置会把这个命令也拦下来——它读的是原库、写的是新文件，但库把它算成写操作。
+// 这条连接上除了 VACUUM INTO 不跑别的语句，也不做建表。
+func openMetaForCopy(path string) (*sqliteMeta, error) {
+	db, err := sql.Open("sqlite", path+"?_txlock=immediate&_pragma=busy_timeout(10000)")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	return &sqliteMeta{db: db, q: db}, nil
+}
+
+// checkpointer 在后台定期做 WAL 检查点（把 WAL 里写过的页回填进主库文件，再刷盘），用的连接由调用方给。
+//
+// 检查点不放在提交里做（wal_autocheckpoint=0）：放在提交里，就是某一笔写入替所有人等——回填要写盘、刷盘，
+// 一次几十毫秒，碰上磁盘忙就是几百毫秒到几秒；而且各节点应用的是同一串命令，会同时撞上同一个门槛，
+// 几份回填一起压到盘上。挪到后台以后提交只管往 WAL 里追加。第一次等一个随机相位，各节点就不会挤在同一刻；
+// 之后每次只回填一小段，WAL 文件也短，重启后恢复得快。
+//
+// 用被动的（PASSIVE）：能回填多少回填多少，不等读事务结束，也不挡新的写入。回填不完的下一次接着做。
+//
+// 光回填还不够：WAL 文件要「重头开始用」才会变短，而 SQLite 只在 WAL 全部回填完、并且此刻没有读事务在用
+// WAL 的时候，才让下一个写事务从头写。一直有读请求的时候这个条件几乎碰不上，WAL 就一直长——压测时主节点
+// 半分钟长到四十多 MiB。所以 WAL 长到 walRestartFrames 帧时，再做一次 RESTART：它拿一下写锁（新攒的几帧
+// 先回填完）、等已经在用 WAL 的读事务结束（最多等 busyWait，等不到就下次再试），然后把 WAL 从头开始用。
+// 代价是写入被挡几毫秒；碰上有人正在整库复制（读得久），最多被挡 busyWait。
+type checkpointer struct {
+	db *sql.DB
+	// every 是两次检查点之间的间隔。
+	every   time.Duration
+	stop    chan struct{}
+	done    chan struct{}
+	lastErr error // 最近一次检查点的错误。只在没有别的协程碰它的那一个里读写
+}
+
+// walCheckpointEvery 是两次检查点之间的默认间隔，说明见 checkpointer。
+var walCheckpointEvery = time.Second
+
+// walRestartFrames 是 WAL 长到多少帧就让它从头开始用（一帧是一页，4 KiB；4000 帧约 16 MiB）。
+// 重启后要重放的就是 WAL 里还没回填的部分，所以这个数也是恢复时间的上限。
+var walRestartFrames = 4000
+
+// busyWait 是检查点专用连接等锁的上限：重头开始用 WAL 要等读事务结束，等不到就放手，下次再试。
+const busyWait = 200 * time.Millisecond
+
+// slowCheckpoint 是一次检查点超过多久要记一笔告警的门槛（和其它慢日志同一个数）。
+const slowCheckpoint = 200 * time.Millisecond
+
+func startCheckpointer(db *sql.DB, every time.Duration, log *slog.Logger) *checkpointer {
+	if every <= 0 {
+		every = walCheckpointEvery
+	}
+	c := &checkpointer{db: db, every: every, stop: make(chan struct{}), done: make(chan struct{})}
+	go c.loop(log)
+	return c
+}
+
+// Close 停掉它，等正在做的那一次做完。只调一次。
+func (c *checkpointer) Close() {
+	close(c.stop)
+	<-c.done
+}
+
+func (c *checkpointer) loop(log *slog.Logger) {
+	defer close(c.done)
+	t := time.NewTimer(c.every/2 + time.Duration(rand.Int64N(int64(c.every))))
+	defer t.Stop()
+	for {
+		select {
+		case <-c.stop:
+			return
+		case <-t.C:
+		}
+		c.run(log)
+		t.Reset(c.every)
+	}
+}
+
+func (c *checkpointer) run(log *slog.Logger) {
+	start := time.Now()
+	busy, frames, done := c.checkpoint("PASSIVE")
+	if frames < 0 {
+		log.Warn("WAL 检查点失败", "err", c.lastErr)
+		return
+	}
+	log.Debug("WAL 检查点", "ms", time.Since(start).Milliseconds(), "帧", frames, "已回填", done)
+	if d := time.Since(start); d >= slowCheckpoint {
+		log.Warn("WAL 检查点很慢", "ms", d.Milliseconds(), "帧", frames, "已回填", done, "MiB", float64(done)*4096/(1<<20))
+	}
+	// 长到门槛了：全部回填完也没有别的检查点在做，就让它从头开始用。等不到读事务结束（busy）就下次再试。
+	if busy == 0 && frames >= walRestartFrames {
+		start = time.Now()
+		busy, frames, done = c.checkpoint("RESTART")
+		if frames < 0 {
+			log.Warn("WAL 重头开始用失败", "err", c.lastErr)
+			return
+		}
+		d := time.Since(start)
+		if busy != 0 {
+			log.Debug("WAL 想重头开始用，有读事务没结束，下次再试", "ms", d.Milliseconds(), "帧", frames, "已回填", done)
+			return
+		}
+		log.Debug("WAL 重头开始用", "ms", d.Milliseconds(), "帧", frames, "已回填", done)
+		if d >= slowCheckpoint {
+			log.Warn("WAL 重头开始用很慢", "ms", d.Milliseconds(), "帧", frames, "已回填", done)
+		}
+	}
+}
+
+// checkpoint 执行一次检查点，返回三个数：有没有没做完（1 有：别的检查点正在做，或者等读事务结束没等到）、
+// WAL 里的帧数、这次回填了的帧数。出错时返回 (-1, -1, -1)，错误记在 c.lastErr 里。
+func (c *checkpointer) checkpoint(mode string) (busy, frames, done int) {
+	var err error
+	if err = c.db.QueryRowContext(context.Background(), `PRAGMA wal_checkpoint(`+mode+`)`).Scan(&busy, &frames, &done); err != nil {
+		c.lastErr = err
+		return -1, -1, -1
+	}
+	return busy, frames, done
+}
+
+// startCheckpoints 给这个可写实例起后台检查点，用的是它专用的那条连接（见 openCheckpointConn）。
+// 专用连接开不出来（几乎不会）就退回去用连接池，功能照常，只是等锁的上限变长。
+func (m *sqliteMeta) startCheckpoints(log *slog.Logger) {
+	if m.ck != nil {
+		return
+	}
+	db, err := openCheckpointConn(m.path)
+	if err != nil {
+		log.Warn("检查点专用连接打不开，改用连接池", "err", err)
+		db = m.db
+	} else {
+		m.ckDB = db
+	}
+	m.ck = startCheckpointer(db, walCheckpointEvery, log)
+}
 
 // now 是状态机眼里的「现在」。应用日志时是这条日志的提议时间，这样每个节点算出来的结果一模一样；
 // 不在应用日志时（比如本机测试直接调）才用系统时间。

@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/md5"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
@@ -247,22 +249,86 @@ func (c *Client) Delete(ctx context.Context, bucket, key string) error {
 	return checkResp(resp)
 }
 
-// List 列出存储桶下指定前缀的对象。
+// DeleteObjects 批量删除对象（S3 的批量删除接口，一次请求最多 1000 个，多了内部自动分批）。
+// 对象本来就不存在也算成功。
+func (c *Client) DeleteObjects(ctx context.Context, bucket string, keys []string) error {
+	type xmlObject struct {
+		Key string `xml:"Key"`
+	}
+	for start := 0; start < len(keys); start += 1000 {
+		payload := struct {
+			XMLName xml.Name    `xml:"Delete"`
+			Quiet   bool        `xml:"Quiet"`
+			Objects []xmlObject `xml:"Object"`
+		}{Quiet: true}
+		for _, k := range keys[start:min(start+1000, len(keys))] {
+			payload.Objects = append(payload.Objects, xmlObject{Key: k})
+		}
+		body, err := xml.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		q := url.Values{"delete": {""}}
+		// S3 规定批量删除必须带 Content-MD5，服务端照这个核对请求体。
+		sum := md5.Sum(body)
+		headers := http.Header{
+			"Content-Type": {"application/xml"},
+			"Content-MD5":  {base64.StdEncoding.EncodeToString(sum[:])},
+		}
+		resp, err := c.do(ctx, http.MethodPost, "/"+encodePath(bucket), q, headers, bytes.NewReader(body), sha256Hex(body))
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if err := checkResp(resp); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// List 列出存储桶下指定前缀的全部对象，页数多了内部自动翻页。
 func (c *Client) List(ctx context.Context, bucket, prefix string) ([]ObjectInfo, error) {
+	var res []ObjectInfo
+	var token string
+	for {
+		page, next, err := c.ListPage(ctx, bucket, prefix, token, 0)
+		if err != nil {
+			return nil, err
+		}
+		res = append(res, page...)
+		if next == "" {
+			return res, nil
+		}
+		token = next
+	}
+}
+
+// ListPage 列出一页对象。maxKeys 为 0 时用服务端默认的页大小。
+// 第二个返回值是下一页的起始标记，为空表示已经列完。
+func (c *Client) ListPage(ctx context.Context, bucket, prefix, token string, maxKeys int) ([]ObjectInfo, string, error) {
 	q := url.Values{"list-type": {"2"}}
 	if prefix != "" {
 		q.Set("prefix", prefix)
 	}
+	if token != "" {
+		q.Set("continuation-token", token)
+	}
+	if maxKeys > 0 {
+		q.Set("max-keys", strconv.Itoa(maxKeys))
+	}
 	resp, err := c.do(ctx, http.MethodGet, "/"+encodePath(bucket), q, nil, nil, "")
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer resp.Body.Close()
 	if err := checkResp(resp); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var out struct {
-		Contents []struct {
+		IsTruncated           bool   `xml:"IsTruncated"`
+		NextContinuationToken string `xml:"NextContinuationToken"`
+		Contents              []struct {
 			Key          string `xml:"Key"`
 			Size         int64  `xml:"Size"`
 			ETag         string `xml:"ETag"`
@@ -270,7 +336,7 @@ func (c *Client) List(ctx context.Context, bucket, prefix string) ([]ObjectInfo,
 		} `xml:"Contents"`
 	}
 	if err := xml.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	res := make([]ObjectInfo, 0, len(out.Contents))
 	for _, item := range out.Contents {
@@ -282,7 +348,10 @@ func (c *Client) List(ctx context.Context, bucket, prefix string) ([]ObjectInfo,
 			LastModified: t,
 		})
 	}
-	return res, nil
+	if !out.IsTruncated || out.NextContinuationToken == "" {
+		return res, "", nil
+	}
+	return res, out.NextContinuationToken, nil
 }
 
 // ---- 分片上传底层接口 ----
@@ -478,6 +547,9 @@ func (c *Client) presign(method, bucket, key string, expires time.Duration) stri
 // ---- SigV4 请求签名与底层 HTTP ----
 
 func (c *Client) do(ctx context.Context, method, rawPath string, query url.Values, headers http.Header, body io.Reader, payloadHash string) (*http.Response, error) {
+	if c.endpoint == nil {
+		return nil, errors.New("arkos: 没有数据口地址，创建客户端时要给 endpoint")
+	}
 	if payloadHash == "" {
 		payloadHash = sha256Hex(nil)
 	}

@@ -49,8 +49,8 @@ var enMessages = map[string]string{
 	"至少要留一个启用的超级管理员":   "At least one enabled super admin must remain",
 	// 用户组
 	"用户组名称不能为空且不超过 64 个字": "Group name is required and must not exceed 64 characters",
-	"副本数必须在 1 到 3 之间":    "Replica count must be between 1 and 3",
-	"节点不存在":              "Node not found",
+	"副本数必须在 1 到 3 之间":     "Replica count must be between 1 and 3",
+	"节点不存在":               "Node not found",
 	"用户组编号不合法":            "Invalid group id",
 	"成员里有找不到的用户，请刷新后重试":   "A member no longer exists. Refresh and try again",
 	"超级管理员不能加入用户组：%s":     "Super admins can't join groups: %s",

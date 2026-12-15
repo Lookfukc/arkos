@@ -285,6 +285,31 @@ func (m *sqliteMeta) DeleteObject(ctx context.Context, bucket, key string) ([]Fr
 	return m.freed, ok, nil
 }
 
+// DeleteObjects 一次删掉一批对象，返回实际删掉的个数；不存在的跳过。整批一个事务：全部删掉，或者一个都不动。
+func (m *sqliteMeta) DeleteObjects(ctx context.Context, bucket string, keys []string) (int, error) {
+	n := 0
+	err := m.write(ctx, func(tx *sql.Tx) error {
+		for _, key := range keys {
+			id, _, err := prevObjectInfo(ctx, tx, bucket, key)
+			if err != nil || id == "" {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM objects WHERE bucket = ? AND key = ?`, bucket, key); err != nil {
+				return err
+			}
+			n++
+			if err := m.releaseContent(ctx, tx, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
 // ListObjects 按对象名升序列出 (lo, hi) 或 [lo, hi) 内的对象，最多 limit 条。
 func (m *sqliteMeta) ListObjects(ctx context.Context, bucket, lo string, loIncl bool, hi string, limit int) ([]Object, error) {
 	q := `SELECT ` + objectCols + ` FROM objects WHERE bucket = ? AND key `

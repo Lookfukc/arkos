@@ -17,3 +17,6 @@
 /sdk/python/build/
 /sdk/python/*.egg-info/
 __pycache__/
+# 压测（bench/）的本地产物：交叉编译出来的二进制和压测结果
+/bench/out/
+/bench/results/

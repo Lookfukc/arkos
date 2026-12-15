@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 )
 
@@ -20,6 +21,7 @@ type Reader struct {
 	pos    int64
 	idx    int    // 缓冲区对应 specs 的第几块；-1 表示手头没有缓冲区
 	buf    []byte // 已经校验过的当前块
+	err    error  // 最近一次读数据失败的原因，给 ReadErr 用
 	lookup func(Spec) []Node
 	onBad  func(chunkID, nodeID string)
 }
@@ -44,6 +46,7 @@ func (r *Reader) Read(p []byte) (int, error) {
 		r.release()
 		buf, err := r.s.fetch(r.ctx, r.specs[idx], r.lookup(r.specs[idx]), r.onBad)
 		if err != nil {
+			r.err = err
 			return 0, err
 		}
 		r.buf, r.idx = buf, idx
@@ -58,6 +61,10 @@ func (r *Reader) Read(p []byte) (int, error) {
 	}
 	return n, nil
 }
+
+// ReadErr 返回最近一次读数据失败的原因，没失败过返回 nil。
+// 响应头发出去之后读失败，http.ServeContent 只能掐断连接、不记日志；调用方靠它把这个原因记下来。
+func (r *Reader) ReadErr() error { return r.err }
 
 // indexAt 返回位置 pos 落在哪一块里。
 func (r *Reader) indexAt(pos int64) int {
@@ -104,23 +111,29 @@ func (r *Reader) release() {
 
 // fetch 读出 spec 这一块并校验。先读本机，再按 nodes 的顺序试其它节点。
 //
-// 本机的文件读不了（没了、坏了）一律通报；远端只有「对端明确说校验不过」或「收到的内容校验不过」才通报，
+// 本机那份在名册上却读不了（没了、坏了）一律通报；远端只有「对端明确说校验不过」或「收到的内容校验不过」才通报，
 // 网络不通、请求被取消这类不算。所有副本都不行时回带 ErrGone 的错误。
 func (s *Store) fetch(ctx context.Context, spec Spec, nodes []Node, onBad func(chunkID, nodeID string)) ([]byte, error) {
 	if spec.Size < 0 || spec.Size > MaxSize {
 		return nil, &corruptError{spec.ID, "登记的长度不合法"}
 	}
 	var last error
+	tried := 0
+	// 名册上记着本机有这份、却读不出来或校验不过，才通报。名册上没有本机时本机没有这个文件是正常的。
+	holds := slices.ContainsFunc(nodes, func(n Node) bool { return n.ID == s.self })
 	if buf, err := s.readLocal(spec); err == nil {
 		return buf, nil
 	} else {
 		last = err
-		report(onBad, spec.ID, s.self)
+		if holds {
+			report(onBad, spec.ID, s.self)
+		}
 	}
 	for _, n := range nodes {
 		if n.ID == s.self || n.Addr == "" {
 			continue
 		}
+		tried++
 		body, err := s.client.GetChunk(ctx, n.Addr, spec)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -146,7 +159,12 @@ func (s *Store) fetch(ctx context.Context, spec Spec, nodes []Node, onBad func(c
 		}
 		last = err
 	}
-	return nil, fmt.Errorf("%w：%s（%v）", ErrGone, spec.ID, last)
+	// 名册里一个别的副本都没登记，和「登记了、挨个去读都没读出来」是两种毛病，分开说，排查时一眼能看出来。
+	detail := "本机没有，名册里也没有登记别的副本"
+	if tried > 0 {
+		detail = fmt.Sprintf("本机和另外 %d 个节点都读不出来，最后一次：%v", tried, last)
+	}
+	return nil, fmt.Errorf("%w：%s（%s）", ErrGone, spec.ID, detail)
 }
 
 // readVerified 把 body 读完成一块，核对长度和内容编号。成功时返回借来的缓冲区，失败时缓冲区已经还回去。
