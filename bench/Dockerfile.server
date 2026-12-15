@@ -1,0 +1,12 @@
+# 压测用的服务端镜像：不重新编译，直接装进 build.ps1 交叉编译好的 Linux 二进制。
+# 运行布局和仓库根目录的 Dockerfile 保持一致（运行账号、数据目录、临时目录）。
+FROM scratch
+COPY --chmod=0755 arkos /arkos
+COPY --chown=1000:1000 data /data
+COPY --chown=1000:1000 tmp /tmp
+USER 1000:1000
+ENV ARKOS_DATA_DIR=/data
+ENV SQLITE_TMPDIR=/tmp
+VOLUME /data
+EXPOSE 9000 9001
+ENTRYPOINT ["/arkos"]

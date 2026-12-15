@@ -1,0 +1,4 @@
+# 压测客户端镜像（cmd/arkos-bench）：同样装的是交叉编译好的二进制，和三个节点放在同一个 Docker 网络里跑。
+FROM scratch
+COPY --chmod=0755 arkos-bench /arkos-bench
+ENTRYPOINT ["/arkos-bench"]
