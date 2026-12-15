@@ -273,6 +273,10 @@ type Meta interface {
 
 	// 管理员与会话
 	CountAdmins(ctx context.Context) (int64, error)
+	// BootstrapAdmin 建首个管理员；库里已经有管理员时什么都不建。
+	// initial 是随机生成的密码原文（密码来自配置时为空），非空时和建管理员写在同一笔里存进设置表（BootstrapPasswordKey）。
+	// 返回现在存着的初始密码原文（没有则为空），以及这次调用有没有真的建了管理员。
+	BootstrapAdmin(ctx context.Context, name, hash, initial string) (password string, created bool, err error)
 	InsertAdmin(ctx context.Context, a *Admin) error
 	GetAdmin(ctx context.Context, id int64) (Admin, error)
 	GetAdminByName(ctx context.Context, name string) (Admin, error)
@@ -319,6 +323,8 @@ type Meta interface {
 	PruneLogs(ctx context.Context, before time.Time) (int64, error)
 	GetSetting(ctx context.Context, key string) (string, error)
 	SetSetting(ctx context.Context, key, value string) error
+	// DeleteSetting 删掉一个设置；本来就没有也算成功。
+	DeleteSetting(ctx context.Context, key string) error
 
 	// 流量统计（按小时桶聚合）
 	RecordTraffic(ctx context.Context, at time.Time, ingressBytes, egressBytes, requests int64) error

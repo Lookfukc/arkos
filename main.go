@@ -63,7 +63,8 @@ func main() {
 type app struct {
 	data         http.Handler // S3 数据口：/healthz 加 S3 接口
 	console      http.Handler // 管理口：控制台页面加 /api/v1 管理接口
-	password     string       // 首次启动时生成的初始密码，只该在启动日志里打印一次；为空表示没有新生成
+	password     string       // 还没改掉的随机初始密码，要打到启动日志里；为空表示不用打（密码来自配置，或者已经改掉了）
+	created      bool         // 这次启动有没有真的建首个管理员
 	consoleReady bool         // 控制台页面是否构建进了二进制
 	stop         func()       // 停掉后台清理并关库
 }
@@ -98,7 +99,7 @@ func newApp(ctx context.Context, cfg *config.Config, version string, log *slog.L
 	if err != nil {
 		return fail(fmt.Errorf("初始化管理口失败: %w", err))
 	}
-	password, err := adm.Bootstrap(ctx)
+	password, created, err := adm.Bootstrap(ctx)
 	if err != nil {
 		return fail(fmt.Errorf("创建首个管理员失败: %w", err))
 	}
@@ -130,6 +131,7 @@ func newApp(ctx context.Context, cfg *config.Config, version string, log *slog.L
 		data:         s3m,
 		console:      mgmt,
 		password:     password,
+		created:      created,
 		consoleReady: console.Ready(),
 		stop:         func() { stopHousekeeping(); <-done; _ = e.Close() },
 	}, nil
@@ -152,8 +154,12 @@ func run() error {
 
 	printStartup(log, os.Stdout, strings.EqualFold(cfg.LogFormat, "json"), newStartupInfo(cfg, version, a.consoleReady))
 	if a.password != "" {
-		log.Warn("已创建首个管理员，初始密码只在这一次启动日志里显示，请登录后立即修改",
-			"user", cfg.AdminUser, "password", a.password)
+		// 随机生成的初始密码在改掉之前每次启动都会打出来，错过一次也不会登不进去；几个节点打的是同一个。
+		msg := "首个管理员还在用初始密码，改掉之前每次启动都会再显示一次，请登录后修改"
+		if a.created {
+			msg = "已创建首个管理员，初始密码如下，改掉之前每次启动都会再显示一次，请登录后修改"
+		}
+		log.Warn(msg, "user", cfg.AdminUser, "password", a.password)
 	}
 	if !a.consoleReady {
 		log.Warn("控制台页面没有构建进来：在 web/ 目录里执行 npm install 和 npm run build 后重新编译。管理接口不受影响。")

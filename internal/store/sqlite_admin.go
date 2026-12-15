@@ -16,6 +16,38 @@ func (m *sqliteMeta) CountAdmins(ctx context.Context) (int64, error) {
 	return n, err
 }
 
+// BootstrapPasswordKey 是设置表里存「随机生成的首个管理员的初始密码原文」用的键。
+// 管理员一改密码就删掉；还没改的时候，每个节点每次启动都把它再打出来一遍，免得错过第一次就再也登不进去。
+const BootstrapPasswordKey = "bootstrap_password"
+
+// BootstrapAdmin 建首个管理员；库里已经有管理员时什么都不建，只把存下来的初始密码原文交回去。
+// name、hash 是首个管理员的登录名和密码散列。initial 是随机生成的密码原文，密码来自配置时为空：
+// 非空时和建管理员写在同一笔里存进设置表，不会出现管理员建好了、密码却没存下的情况。
+// 返回的 password 是现在存着的初始密码原文（没有则为空），created 说明这次调用有没有真的建了管理员。
+func (m *sqliteMeta) BootstrapAdmin(ctx context.Context, name, hash, initial string) (string, bool, error) {
+	n, err := m.CountAdmins(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	if n > 0 {
+		v, err := m.GetSetting(ctx, BootstrapPasswordKey)
+		if errors.Is(err, ErrSettingNotFound) {
+			return "", false, nil
+		}
+		return v, false, err
+	}
+	a := &Admin{UserName: name, PasswordHash: hash, Status: 1, MustChangePwd: initial != "", CreatedAt: m.now()}
+	if err := m.InsertAdmin(ctx, a); err != nil {
+		return "", false, err
+	}
+	if initial != "" {
+		if err := m.SetSetting(ctx, BootstrapPasswordKey, initial); err != nil {
+			return "", false, err
+		}
+	}
+	return initial, true, nil
+}
+
 func (m *sqliteMeta) InsertAdmin(ctx context.Context, a *Admin) error {
 	if a.CreatedAt.IsZero() {
 		a.CreatedAt = m.now()
@@ -546,5 +578,10 @@ func (m *sqliteMeta) GetSetting(ctx context.Context, key string) (string, error)
 
 func (m *sqliteMeta) SetSetting(ctx context.Context, key, value string) error {
 	_, err := m.q.ExecContext(ctx, `INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value)
+	return err
+}
+
+func (m *sqliteMeta) DeleteSetting(ctx context.Context, key string) error {
+	_, err := m.q.ExecContext(ctx, `DELETE FROM settings WHERE key = ?`, key)
 	return err
 }

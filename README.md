@@ -50,13 +50,13 @@ cd arkos
 docker compose up -d --build
 ```
 
-第一次启动会创建超级管理员，密码是随机生成的，只在这一次的启动日志里显示：
+第一次启动会创建超级管理员（登录名 `admin`）。没有设置 `ARKOS_ADMIN_PASSWORD` 时密码是随机生成的，打在启动日志里；在改掉之前，每次启动都会再显示一次：
 
 ```bash
 docker logs arkos
 ```
 
-也可以在 `docker-compose.yml` 里取消 `ARKOS_ADMIN_PASSWORD` 的注释，自己指定密码（至少 8 位）。
+也可以在 `docker-compose.yml` 里取消 `ARKOS_ADMIN_PASSWORD` 的注释，自己指定密码（至少 8 位）。自己指定的密码不强制修改；随机生成的密码在首次登录后必须改掉。
 
 - S3 地址：`http://<主机>:9000`
 - 控制台：`http://127.0.0.1:9001`。在服务器本机的浏览器里打开；远程管理先用 `ssh -L 9001:127.0.0.1:9001 user@<主机>` 建隧道，再在本地打开这个地址。

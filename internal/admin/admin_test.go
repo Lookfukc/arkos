@@ -70,7 +70,7 @@ func newEnvWith(t *testing.T, adminPassword string) *env {
 		t.Fatal(err)
 	}
 	en := &env{t: t, e: e, srv: srv, rootPass: adminPassword}
-	if generated, err := srv.Bootstrap(context.Background()); err != nil {
+	if generated, _, err := srv.Bootstrap(context.Background()); err != nil {
 		t.Fatal(err)
 	} else if generated != "" {
 		en.rootPass = generated
@@ -311,17 +311,81 @@ func TestFirstRunGeneratesPassword(t *testing.T) {
 	if err != nil || len(admins) != 1 || admins[0].UserName != rootUser || !admins[0].MustChangePwd {
 		t.Fatalf("应当只有 %s 一个管理员，且待改密码：%+v %v", rootUser, admins, err)
 	}
-	// 两次启动生成的密码不能一样，库里也不能存明文。
+	// 两个库各自生成的密码不能一样；散列里也看不出明文。
 	if other := newEnv(t); other.rootPass == en.rootPass || strings.Contains(admins[0].PasswordHash, en.rootPass) {
 		t.Fatal("初始密码应当每次随机生成")
 	}
 
-	// 再启动一次：不重建、不改密码，也不再有密码可打印。
-	if pw, err := en.srv.Bootstrap(ctx); err != nil || pw != "" {
-		t.Fatalf("已有管理员时 Bootstrap 不该再生成密码：%q %v", pw, err)
+	// 再启动一次（同一个库再走一遍启动流程）：不重建、不改密码，初始密码原样再交回来。
+	if pw, created, err := en.srv.Bootstrap(ctx); err != nil || pw != en.rootPass || created {
+		t.Fatalf("已有管理员时应当原样交回初始密码、不重建：%q %v", pw, err)
+	}
+	if n, err := en.e.Meta.CountAdmins(ctx); err != nil || n != 1 {
+		t.Fatalf("重启不该再建管理员：%d %v", n, err)
 	}
 	if vo := en.login(rootUser, en.rootPass); !vo.MustChangePwd {
 		t.Fatal("生成的初始密码必须要求首次登录后修改")
+	}
+}
+
+// TestInitialPasswordShownUntilChanged 随机生成的初始密码在改掉之前每次启动都会再交回来，改掉之后不再交回。
+func TestInitialPasswordShownUntilChanged(t *testing.T) {
+	en := newEnv(t)
+	ctx := context.Background()
+	restart := func() string {
+		t.Helper()
+		// 重启：还是同一个库，换一个新的管理口，配置和第一次一样没给密码。
+		cfg := &config.Config{Region: testRegion, PublicURL: "http://s3.test", AdminUser: rootUser, AccessTTL: time.Hour, RefreshTTL: time.Hour}
+		s, err := New(ctx, cfg, en.e, "test", discardLogger())
+		if err != nil {
+			t.Fatal(err)
+		}
+		pw, created, err := s.Bootstrap(ctx)
+		if err != nil || created {
+			t.Fatalf("重启时不该出错，也不该重建管理员：%q %v", pw, err)
+		}
+		return pw
+	}
+	if pw := restart(); pw != en.rootPass {
+		t.Fatalf("没改密码就重启，应当把同一个初始密码再交回来，得到 %q", pw)
+	}
+
+	en.signIn()
+	if pw := restart(); pw != "" {
+		t.Fatalf("密码改掉之后不该再交回初始密码，得到 %q", pw)
+	}
+	if _, err := en.e.Meta.GetSetting(ctx, store.BootstrapPasswordKey); !errors.Is(err, store.ErrSettingNotFound) {
+		t.Fatalf("密码改掉之后存着的那份原文应当删掉：%v", err)
+	}
+}
+
+// TestInitialPasswordDroppedAfterReset 别的管理员给首个管理员重设了密码：存着的旧初始密码跟着删掉，不再打印。
+func TestInitialPasswordDroppedAfterReset(t *testing.T) {
+	en := newEnv(t)
+	ctx := context.Background()
+	hash, err := en.srv.hashPassword("ops-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := en.e.Meta.InsertAdmin(ctx, &store.Admin{UserName: "ops", PasswordHash: hash, Role: store.RoleSuperAdmin, Status: 1}); err != nil {
+		t.Fatal(err)
+	}
+	root, err := en.e.Meta.GetAdminByName(ctx, rootUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := en.login("ops", "ops-password").AccessToken
+	en.do(http.MethodPut, "/api/v1/users"+id(root.ID)+"/password", tok, map[string]string{"password": "reset-pass-1"}).want(t, http.StatusOK, nil)
+
+	if pw, _, err := en.srv.Bootstrap(ctx); err != nil || pw != "" {
+		t.Fatalf("首个管理员的密码被重设之后不该再交回旧的初始密码：%q %v", pw, err)
+	}
+	if _, err := en.e.Meta.GetSetting(ctx, store.BootstrapPasswordKey); !errors.Is(err, store.ErrSettingNotFound) {
+		t.Fatalf("重设之后存着的那份原文应当删掉：%v", err)
+	}
+	// 被重设的账号不受影响：新密码照常登录，并且要改密码。
+	if vo := en.login(rootUser, "reset-pass-1"); !vo.MustChangePwd {
+		t.Fatal("重设后的密码应当要求首次登录修改")
 	}
 }
 
@@ -356,7 +420,7 @@ func TestBootstrapRejectsBadConfig(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = s.Bootstrap(ctx)
+		_, _, err = s.Bootstrap(ctx)
 		if c.want == "" {
 			a, gerr := e.Meta.GetAdminByName(ctx, "admin")
 			if gerr != nil || a.UserName != "admin" {

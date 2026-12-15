@@ -356,6 +356,7 @@ func (s *Server) resetAdminPassword(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
+	s.dropInitialPassword(ctx, target)
 	s.audit(c, actUserResetPassword, target.UserName, nil)
 	httpx.OK(c, nil)
 }

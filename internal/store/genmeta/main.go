@@ -27,7 +27,8 @@ var writes = map[string]bool{
 	// 分片上传
 	"InsertUpload": true, "PutPart": true, "CommitUpload": true, "AbortUpload": true,
 	// 管理员与会话
-	"InsertAdmin": true, "UpdateAdminRoleGrants": true, "UpdateAdminStatus": true, "UpdateAdminPassword": true,
+	"BootstrapAdmin": true, "InsertAdmin": true,
+	"UpdateAdminRoleGrants": true, "UpdateAdminStatus": true, "UpdateAdminPassword": true,
 	"SetAdminLastLogin": true, "DeleteAdmin": true,
 	"InsertSession": true, "RotateSession": true, "DeleteSession": true, "DeleteAdminSessions": true,
 	"DeleteExpiredSessions": true,
@@ -36,7 +37,7 @@ var writes = map[string]bool{
 	// 用户组
 	"InsertGroup": true, "UpdateGroup": true, "DeleteGroup": true,
 	// 日志与设置
-	"InsertLoginLog": true, "InsertOpLog": true, "PruneLogs": true, "SetSetting": true,
+	"InsertLoginLog": true, "InsertOpLog": true, "PruneLogs": true, "SetSetting": true, "DeleteSetting": true,
 	// 节点名册与副本清单
 	"UpsertNode": true, "Heartbeat": true, "SetNodeStatus": true, "SetNodeVoter": true, "DeleteNode": true,
 	"PlaceChunk": true, "UnplaceChunk": true, "UnplaceChunks": true, "UnplaceNode": true,

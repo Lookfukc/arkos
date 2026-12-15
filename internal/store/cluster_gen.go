@@ -98,6 +98,15 @@ type abortUploadArgs struct {
 type abortUploadResult struct {
 	R0 []FreedChunk `json:"r0"`
 }
+type bootstrapAdminArgs struct {
+	Name    string `json:"name"`
+	Hash    string `json:"hash"`
+	Initial string `json:"initial"`
+}
+type bootstrapAdminResult struct {
+	R0 string `json:"r0"`
+	R1 bool   `json:"r1"`
+}
 type insertAdminArgs struct {
 	A wireAdmin `json:"a"`
 }
@@ -182,6 +191,9 @@ type pruneLogsResult struct {
 type setSettingArgs struct {
 	Key   string `json:"key"`
 	Value string `json:"value"`
+}
+type deleteSettingArgs struct {
+	Key string `json:"key"`
 }
 type upsertNodeArgs struct {
 	N Node `json:"n"`
@@ -368,6 +380,14 @@ func (cm *clusterMeta) CountAdmins(ctx context.Context) (int64, error) {
 	cm.read(ctx)
 	r0, err := cm.ro().CountAdmins(ctx)
 	return r0, err
+}
+
+func (cm *clusterMeta) BootstrapAdmin(ctx context.Context, name string, hash string, initial string) (string, bool, error) {
+	var r bootstrapAdminResult
+	if err := cm.call(ctx, "BootstrapAdmin", bootstrapAdminArgs{Name: name, Hash: hash, Initial: initial}, &r, nil); err != nil {
+		return *new(string), *new(bool), err
+	}
+	return r.R0, r.R1, nil
 }
 
 func (cm *clusterMeta) InsertAdmin(ctx context.Context, a *Admin) error {
@@ -573,6 +593,10 @@ func (cm *clusterMeta) SetSetting(ctx context.Context, key string, value string)
 	return cm.call(ctx, "SetSetting", setSettingArgs{Key: key, Value: value}, nil, nil)
 }
 
+func (cm *clusterMeta) DeleteSetting(ctx context.Context, key string) error {
+	return cm.call(ctx, "DeleteSetting", deleteSettingArgs{Key: key}, nil, nil)
+}
+
 func (cm *clusterMeta) QueryTraffic(ctx context.Context, since time.Time) ([]TrafficBucket, error) {
 	cm.read(ctx)
 	r0, err := cm.ro().QueryTraffic(ctx, since)
@@ -728,6 +752,11 @@ func applyMeta(ctx context.Context, m *sqliteMeta, op string, raw []byte) (any, 
 			r0, err := mm.AbortUpload(ctx, a.UploadID)
 			return abortUploadResult{R0: r0}, err
 		})
+	case "BootstrapAdmin":
+		return applyOne(ctx, m, raw, func(mm *sqliteMeta, a *bootstrapAdminArgs) (bootstrapAdminResult, error) {
+			r0, r1, err := mm.BootstrapAdmin(ctx, a.Name, a.Hash, a.Initial)
+			return bootstrapAdminResult{R0: r0, R1: r1}, err
+		})
 	case "InsertAdmin":
 		return applyOne(ctx, m, raw, func(mm *sqliteMeta, a *insertAdminArgs) (struct{}, error) {
 			return struct{}{}, mm.InsertAdmin(ctx, (*Admin)(&a.A))
@@ -814,6 +843,10 @@ func applyMeta(ctx context.Context, m *sqliteMeta, op string, raw []byte) (any, 
 	case "SetSetting":
 		return applyOne(ctx, m, raw, func(mm *sqliteMeta, a *setSettingArgs) (struct{}, error) {
 			return struct{}{}, mm.SetSetting(ctx, a.Key, a.Value)
+		})
+	case "DeleteSetting":
+		return applyOne(ctx, m, raw, func(mm *sqliteMeta, a *deleteSettingArgs) (struct{}, error) {
+			return struct{}{}, mm.DeleteSetting(ctx, a.Key)
 		})
 	case "UpsertNode":
 		return applyOne(ctx, m, raw, func(mm *sqliteMeta, a *upsertNodeArgs) (struct{}, error) { return struct{}{}, mm.UpsertNode(ctx, a.N) })

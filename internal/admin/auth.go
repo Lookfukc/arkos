@@ -100,41 +100,94 @@ func (l *loginLimiter) recent(key string, now time.Time) []time.Time {
 	return keep
 }
 
-// Bootstrap 在库里一个管理员都没有时，用配置里的用户名密码建第一个管理员。
-// 配置里没给密码就随机生成，并要求首次登录后修改；生成的密码只在这里返回一次，由启动日志打印。
-func (s *Server) Bootstrap(ctx context.Context) (string, error) {
+// Bootstrap 在库里一个管理员都没有时，用配置里的用户名密码建第一个管理员，返回要打到启动日志里的初始密码。
+// 密码来自配置：不返回，也不强制改。
+// 配置里没给密码：随机生成，首次登录后必须改掉。原文存进元数据库，改掉之前每个节点每次启动都返回同一个，
+// 错过第一次启动日志的人重启一次就能再看到；密码一改，存的那份就删了。
+// 返回的第二个值说明这次调用有没有真的建了管理员。
+func (s *Server) Bootstrap(ctx context.Context) (password string, created bool, err error) {
 	n, err := s.e.Meta.CountAdmins(ctx)
-	if err != nil || n > 0 {
-		return "", err
+	if err != nil {
+		return "", false, err
 	}
 	// 用户名不区分大小写：一律按小写保存和查找。
 	name := strings.ToLower(strings.TrimSpace(s.cfg.AdminUser))
-	if !validUserName(name) {
-		return "", errors.New("ARKOS_ADMIN_USER 不合法：" + userNameRule)
+	if n > 0 {
+		return s.pendingInitialPassword(ctx, name, s.storedInitialPassword(ctx)), false, nil
 	}
-	password, generated := s.cfg.AdminPassword, false
+	if !validUserName(name) {
+		return "", false, errors.New("ARKOS_ADMIN_USER 不合法：" + userNameRule)
+	}
+	// 没给密码时每个节点各生成一份候选；几个节点同时首次启动时，状态机只认最先到的那一份。
+	password, initial := s.cfg.AdminPassword, "" // 随机生成的那个才是密码原文：要存下来，改掉之前每次启动再打一遍
 	if password == "" {
-		password, generated = randomString(16, passwordAlphabet), true
+		password = randomString(16, passwordAlphabet)
+		initial = password
 	}
 	if err := checkPassword(password); err != nil {
-		return "", errors.New("ARKOS_ADMIN_PASSWORD 不合法：" + err.Error())
+		return "", false, errors.New("ARKOS_ADMIN_PASSWORD 不合法：" + err.Error())
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcryptCost)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	a := &store.Admin{UserName: name, PasswordHash: string(hash), Status: 1, MustChangePwd: generated, CreatedAt: s.now()}
-	if err := s.e.Meta.InsertAdmin(ctx, a); err != nil {
-		// 多节点同时首次启动时，另一个节点可能先一步建好了首个管理员
-		if errors.Is(err, store.ErrNameTaken) {
-			return "", nil
-		}
-		return "", err
+	stored, created, err := s.e.Meta.BootstrapAdmin(ctx, name, string(hash), initial)
+	if err != nil {
+		return "", false, err
 	}
-	if generated {
-		return password, nil
+	if created {
+		return stored, true, nil
 	}
-	return "", nil
+	return s.pendingInitialPassword(ctx, name, stored), false, nil
+}
+
+// storedInitialPassword 取出元数据库里存着的初始密码原文；没存过或者读不出来都返回空。
+func (s *Server) storedInitialPassword(ctx context.Context) string {
+	v, err := s.e.Meta.GetSetting(ctx, store.BootstrapPasswordKey)
+	if err != nil && !errors.Is(err, store.ErrSettingNotFound) {
+		s.log.Warn("读取初始密码失败", "err", err)
+		return ""
+	}
+	return v
+}
+
+// pendingInitialPassword 判断存下来的初始密码原文 stored 现在还能不能用：管理员还在、密码还没换过。
+// 能用就原样交回去；不能用了（密码已经改掉或被重设过）就把存的那份删掉，以后不再打印。
+func (s *Server) pendingInitialPassword(ctx context.Context, name, stored string) string {
+	if stored == "" {
+		return ""
+	}
+	a, err := s.e.Meta.GetAdminByName(ctx, name)
+	if errors.Is(err, store.ErrNotFound) {
+		s.forgetInitialPassword(ctx)
+		return ""
+	}
+	if err != nil {
+		s.log.Warn("读取首个管理员失败", "err", err)
+		return ""
+	}
+	if a.MustChangePwd && s.bcryptCompare([]byte(stored), []byte(a.PasswordHash)) == nil {
+		return stored
+	}
+	s.forgetInitialPassword(ctx)
+	return ""
+}
+
+// forgetInitialPassword 删掉存着的初始密码原文；本来就没有也算删掉了。
+func (s *Server) forgetInitialPassword(ctx context.Context) {
+	if err := s.e.Meta.DeleteSetting(ctx, store.BootstrapPasswordKey); err != nil {
+		s.log.Warn("删除初始密码失败", "err", err)
+	}
+}
+
+// dropInitialPassword 在一个账号的密码改掉之后调用，a 是改之前的那份账号资料。
+// 被改掉的正是初始密码时，把存着的原文删掉；不是的话什么都不做。
+func (s *Server) dropInitialPassword(ctx context.Context, a store.Admin) {
+	stored := s.storedInitialPassword(ctx)
+	if stored == "" || !a.MustChangePwd || s.bcryptCompare([]byte(stored), []byte(a.PasswordHash)) != nil {
+		return
+	}
+	s.forgetInitialPassword(ctx)
 }
 
 // loadSecret 取管理口的令牌签名密钥：优先用 ARKOS_SECRET_KEY，没配就读库里存的，都没有就生成一个落库。
@@ -383,6 +436,7 @@ func (s *Server) changePassword(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
+	s.dropInitialPassword(ctx, me)
 	a, err := s.e.Meta.GetAdmin(ctx, me.ID)
 	if err != nil {
 		s.fail(c, err)

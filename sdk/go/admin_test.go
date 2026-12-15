@@ -36,7 +36,7 @@ func TestGoSDK_CreateBucketWithKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("admin.New: %v", err)
 	}
-	if _, err := admSrv.Bootstrap(ctx); err != nil {
+	if _, _, err := admSrv.Bootstrap(ctx); err != nil {
 		t.Fatalf("admin.Bootstrap: %v", err)
 	}
 	adminHTTP := httptest.NewServer(admSrv.Routes(http.NotFoundHandler()))
