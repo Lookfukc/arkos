@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -53,10 +52,7 @@ func main() {
 			os.Exit(2)
 		}
 	}
-	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, "arkos:", err)
-		os.Exit(1)
-	}
+	os.Exit(run())
 }
 
 // app 是装配好的 arkos：两个口各自的处理函数，加上启动时要知道的几件事。
@@ -64,7 +60,6 @@ type app struct {
 	data         http.Handler // S3 数据口：/healthz 加 S3 接口
 	console      http.Handler // 管理口：控制台页面加 /api/v1 管理接口
 	password     string       // 还没改掉的随机初始密码，要打到启动日志里；为空表示不用打（密码来自配置，或者已经改掉了）
-	created      bool         // 这次启动有没有真的建首个管理员
 	consoleReady bool         // 控制台页面是否构建进了二进制
 	stop         func()       // 停掉后台清理并关库
 }
@@ -99,7 +94,7 @@ func newApp(ctx context.Context, cfg *config.Config, version string, log *slog.L
 	if err != nil {
 		return fail(fmt.Errorf("初始化管理口失败: %w", err))
 	}
-	password, created, err := adm.Bootstrap(ctx)
+	password, _, err := adm.Bootstrap(ctx)
 	if err != nil {
 		return fail(fmt.Errorf("创建首个管理员失败: %w", err))
 	}
@@ -131,35 +126,37 @@ func newApp(ctx context.Context, cfg *config.Config, version string, log *slog.L
 		data:         s3m,
 		console:      mgmt,
 		password:     password,
-		created:      created,
 		consoleReady: console.Ready(),
 		stop:         func() { stopHousekeeping(); <-done; _ = e.Close() },
 	}, nil
 }
 
-func run() error {
+// run 是主流程：装配、监听，阻塞到收到退出信号。返回值是进程的退出码。
+// 从日志器建起来那一刻起，所有的输出（包括出错和退出）都走日志器，一条一行，格式只有一种。
+func run() int {
 	cfg, err := config.Load()
 	if err != nil {
-		return err
+		// 日志的级别和格式正是配置里的两项，这时日志器还没建起来，这一条只能直接写到标准错误。
+		fmt.Fprintln(os.Stderr, "arkos:", err)
+		return 1
 	}
 	log := logging.New(cfg.LogLevel, cfg.LogFormat)
 	slog.SetDefault(log)
 	gin.SetMode(gin.ReleaseMode)
 
+	// 启动信息最先记：打开数据目录、建集群时记下的日志都排在它后面。
+	logStartup(log, newStartupInfo(cfg, version, console.Ready()))
+
 	a, err := newApp(context.Background(), cfg, version, log)
 	if err != nil {
-		return err
+		log.Error("arkos 异常退出", "err", err)
+		return 1
 	}
 	defer a.stop()
 
-	printStartup(log, os.Stdout, strings.EqualFold(cfg.LogFormat, "json"), newStartupInfo(cfg, version, a.consoleReady))
 	if a.password != "" {
-		// 随机生成的初始密码在改掉之前每次启动都会打出来，错过一次也不会登不进去；几个节点打的是同一个。
-		msg := "首个管理员还在用初始密码，改掉之前每次启动都会再显示一次，请登录后修改"
-		if a.created {
-			msg = "已创建首个管理员，初始密码如下，改掉之前每次启动都会再显示一次，请登录后修改"
-		}
-		log.Warn(msg, "user", cfg.AdminUser, "password", a.password)
+		// 初始密码在改掉之前每次启动都打出来，错过一次也不会登不进去；几个节点打的是同一个。
+		log.Info("管理员已创建，初始密码如下", "user", cfg.AdminUser, "password", a.password)
 	}
 	if !a.consoleReady {
 		log.Warn("控制台页面没有构建进来：在 web/ 目录里执行 npm install 和 npm run build 后重新编译。管理接口不受影响。")
@@ -172,7 +169,11 @@ func run() error {
 	if cfg.PprofAddr != "" {
 		ls = append(ls, listener{name: "性能分析口", addr: cfg.PprofAddr, handler: http.DefaultServeMux})
 	}
-	return serve(log, ls...)
+	if err := serve(log, ls...); err != nil {
+		log.Error("arkos 异常退出", "err", err)
+		return 1
+	}
+	return 0
 }
 
 // docsURL 是仓库地址，启动时打出来给运维看。
@@ -315,66 +316,23 @@ func isLoopback(host string) bool {
 	return strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
 }
 
-// printStartup 打印启动信息。text 格式打一块纯文本；json 格式下每一行都得能被解析，
-// 同样的内容并进一条日志。
-func printStartup(log *slog.Logger, w io.Writer, jsonFormat bool, info startupInfo) {
-	attrs := []any{
-		"version", info.version, "go", info.goVersion,
-		"api", info.apiURL, "console", info.consoleURL,
-		"data", info.dataDir, "region", info.region, "docs", docsURL,
+// logStartup 把启动信息记成一条日志：和其余日志同一个格式、同一个输出，text 和 json 两种格式下内容相同。
+// 服务刚起来时最先要找的就是这些。
+func logStartup(log *slog.Logger, info startupInfo) {
+	attrs := []any{"version", info.version, "go", info.goVersion, "api", info.apiURL}
+	// 网卡地址紧跟在它那个口的地址后面；没有网卡地址、没有要提示的事，就不带这几个字段。
+	if len(info.apiNICs) > 0 {
+		attrs = append(attrs, "apiNics", info.apiNICs)
 	}
-	if jsonFormat {
-		if len(info.apiNICs) > 0 {
-			attrs = append(attrs, "apiNics", info.apiNICs)
-		}
-		if len(info.consoleNICs) > 0 {
-			attrs = append(attrs, "consoleNics", info.consoleNICs)
-		}
-		if info.consoleNote != "" {
-			attrs = append(attrs, "consoleNote", info.consoleNote)
-		}
-		log.Info("arkos 启动", attrs...)
-		return
+	attrs = append(attrs, "console", info.consoleURL)
+	if len(info.consoleNICs) > 0 {
+		attrs = append(attrs, "consoleNics", info.consoleNICs)
 	}
-	console := info.consoleURL
 	if info.consoleNote != "" {
-		console += "（" + info.consoleNote + "）"
+		attrs = append(attrs, "consoleNote", info.consoleNote)
 	}
-	fmt.Fprintf(w, "arkos %s (%s)\n\n", info.version, info.goVersion)
-	printRow := func(label, value string, nics []string) {
-		fmt.Fprintf(w, "%s%s\n", padLabel(label), value)
-		// 网卡地址接着这一行往下排，值对齐到同一列。
-		for _, u := range nics {
-			fmt.Fprintln(w, strings.Repeat(" ", labelWidth+1)+u)
-		}
-	}
-	printRow("S3 接口", info.apiURL, info.apiNICs)
-	printRow("控制台", console, info.consoleNICs)
-	for _, row := range [][2]string{
-		{"文档", docsURL + "  （图文指南在 docs/guide.md）"},
-		{"数据目录", info.dataDir},
-		{"区域", info.region},
-	} {
-		fmt.Fprintf(w, "%s%s\n", padLabel(row[0]), row[1])
-	}
-	fmt.Fprintln(w)
-}
-
-// labelWidth 是启动信息里标签一栏的显示宽度，各行的值都从这一栏后面开始。
-const labelWidth = 10
-
-// padLabel 把标签补到 labelWidth 的显示宽度，让后面几行的值对齐。
-// 中文在终端里占两格，按字符数补空格会对不齐，所以按显示宽度算。
-func padLabel(label string) string {
-	n := 0
-	for _, r := range label {
-		if r > 0x2e7f { // 中文、日文、韩文的文字都从这个码位往上
-			n += 2
-		} else {
-			n++
-		}
-	}
-	return label + ":" + strings.Repeat(" ", labelWidth-n)
+	attrs = append(attrs, "data", info.dataDir, "region", info.region, "docs", docsURL)
+	log.Info("arkos 启动", attrs...)
 }
 
 type listener struct {

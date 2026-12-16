@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -240,7 +241,7 @@ func newRaftGroup(o raftOptions) (*raftGroup, error) {
 		return nil, err
 	}
 	g.rs.slow = func(n int, d time.Duration) {
-		g.log.Warn("Raft 日志落盘很慢", "entries", n, "ms", d.Milliseconds())
+		g.log.Debug("Raft 日志落盘很慢", "entries", n, "ms", d.Milliseconds())
 	}
 	snaps, err := raft.NewFileSnapshotStore(filepath.Join(raftDir, "snapshots"), 2, io.Discard)
 	if err != nil {
@@ -261,17 +262,18 @@ func newRaftGroup(o raftOptions) (*raftGroup, error) {
 	g.mux = newMuxStream(ln, o.token)
 	g.mux.start()
 
-	// Raft 库自己的日志接到本程序的日志上：主流程记到 Info，网络层只记警告以上
-	bridge := func(level slog.Level, min hclog.Level) hclog.Logger {
-		return hclog.New(&hclog.LoggerOptions{Output: slogWriter{log: o.log, level: level}, Level: min})
+	// Raft 库自己的日志接到本程序的日志上，级别按本程序的规矩换算（见 raftLogLevel）：
+	// 选举、切换主从这些过程只在 Debug 里输出，默认只看得到警告和错误。网络层只收警告以上。
+	bridge := func(min hclog.Level) hclog.Logger {
+		return hclog.New(&hclog.LoggerOptions{Output: slogWriter{log: o.log}, Level: min, JSONFormat: true, DisableTime: true})
 	}
 	g.trans = raft.NewNetworkTransportWithConfig(&raft.NetworkTransportConfig{
-		Stream: g.mux, ServerAddressProvider: g, Logger: bridge(slog.LevelWarn, hclog.Warn),
+		Stream: g.mux, ServerAddressProvider: g, Logger: bridge(hclog.Warn),
 		Timeout: 10 * time.Second, MaxPool: 3,
 	})
 	conf := raft.DefaultConfig()
 	conf.LocalID = raft.ServerID(o.id)
-	conf.Logger = bridge(slog.LevelInfo, hclog.Info)
+	conf.Logger = bridge(hclog.Info)
 	// 提交超时是主节点把「提交到哪了」捎给从节点的间隔上限（每次在 0 到它之间取随机值）。日志本体是
 	// 立刻复制过去的，但从节点要等到通知才知道它已经生效。每提交完一批，notifyCommit 会马上通知一次，
 	// 这个定时器只是兜底（通知没发出去、或者从节点刚回来）。库默认 50 毫秒，这里取 5 毫秒，
@@ -296,7 +298,9 @@ func newRaftGroup(o raftOptions) (*raftGroup, error) {
 	}
 	g.http = &http.Server{Handler: g.router, ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
 	go func() {
-		if serr := g.http.Serve(&chanListener{c: g.mux.httpC, done: g.mux.done, addr: ln.Addr()}); serr != nil && !errors.Is(serr, http.ErrServerClosed) {
+		// 关闭时 Accept 会带着「连接已关闭」返回，是正常退出，不用记。
+		if serr := g.http.Serve(&chanListener{c: g.mux.httpC, done: g.mux.done, addr: ln.Addr()}); serr != nil &&
+			!errors.Is(serr, http.ErrServerClosed) && !errors.Is(serr, net.ErrClosed) {
 			g.log.Warn("内部接口退出", "err", serr)
 		}
 	}()
@@ -430,12 +434,13 @@ func sizeMiB(path string) float64 {
 	return float64(st.Size()) / (1 << 20)
 }
 
-// slowApply 在这一步（应用一批日志）超过 slowOp 时记一笔告警：带上是哪个操作、等日志落盘和写数据库各用了多久，
+// slowApply 在这一步（应用一批日志）超过 slowOp 时记一条 Debug 日志：带上是哪个操作、等日志落盘和写数据库各用了多久，
 // 以及元数据库和它的预写日志有多大（预写日志特别大，说明这一次提交顺手做了一次很大的检查点）。
+// 虚拟机、容器里的磁盘偶尔停顿是常有的事，所以默认不显示，排查卡顿时把日志级别调到 debug 再看。
 func (g *raftGroup) slowApply(op string, n int, t0 time.Time) {
 	d := time.Since(t0)
 	if d > slowOp {
-		g.log.Warn("应用一批日志很慢", "op", op, "items", n, "ms", d.Milliseconds(),
+		g.log.Debug("应用一批日志很慢", "op", op, "items", n, "ms", d.Milliseconds(),
 			"durableMs", g.waited.Milliseconds(), "txMs", (d - g.waited).Milliseconds(),
 			"walMiB", sizeMiB(g.metaPath+"-wal"), "dbMiB", sizeMiB(g.metaPath))
 	}
@@ -673,7 +678,7 @@ func (s *metaSnapshot) Persist(sink raft.SnapshotSink) error {
 	}
 	if d := time.Since(t0); d > slowOp {
 		st, _ := f.Stat()
-		s.g.log.Warn("拍快照很慢", "copyMs", copied.Milliseconds(), "totalMs", d.Milliseconds(), "bytes", st.Size())
+		s.g.log.Debug("拍快照很慢", "copyMs", copied.Milliseconds(), "totalMs", d.Milliseconds(), "bytes", st.Size())
 	}
 	return nil
 }
@@ -1317,15 +1322,117 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func sqlQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 
-// slogWriter 把 hclog 的输出接到本程序的日志上。
+// slogWriter 把 hclog（Raft 库用的日志接口）的输出接到本程序的日志上。
+// hclog 一条日志写成一行 JSON，这里拆开再按本程序的级别记：时间和格式只由本程序的日志器决定一次。
 type slogWriter struct {
-	log   *slog.Logger
-	level slog.Level
+	log *slog.Logger
 }
 
 func (w slogWriter) Write(p []byte) (int, error) {
-	w.log.Log(context.Background(), w.level, strings.TrimRight(string(p), "\r\n"))
+	msg, level, pairs, err := parseHclog(p)
+	if err != nil {
+		w.log.Warn("Raft 库的日志不是一行 JSON", "line", strings.TrimRight(string(p), "\r\n"))
+		return len(p), nil
+	}
+	// 消息里留了占位符的，把库塞在键值对里的参数按顺序填回去，读起来才是一句完整的话；填过的不再单独带出来。
+	msg, pairs = fillPlaceholders(msg, pairs)
+	args := make([]any, 0, 2*len(pairs))
+	for _, kv := range pairs {
+		args = append(args, kv.key, kv.val)
+	}
+	w.log.Log(context.Background(), raftLogLevel(level, msg), msg, args...)
 	return len(p), nil
+}
+
+// hclogPair 是 Raft 库的一条日志里带的一对键值。
+type hclogPair struct {
+	key string
+	val any
+}
+
+// parseHclog 拆开 hclog 写出的一行 JSON：消息（@message）、级别（@level）和其余的键值对，键值对保持原来的顺序。
+func parseHclog(p []byte) (msg, level string, pairs []hclogPair, err error) {
+	dec := json.NewDecoder(bytes.NewReader(p))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		if err != nil {
+			return "", "", nil, err
+		}
+		return "", "", nil, errors.New("不是 JSON 对象")
+	}
+	for dec.More() {
+		// 对象的键要用 Token 读：进了逐个记号的模式，再对它用 Decode 会报「不在值的开头」。
+		tok, err := dec.Token()
+		if err != nil {
+			return "", "", nil, err
+		}
+		key, _ := tok.(string)
+		var val any
+		if err := dec.Decode(&val); err != nil {
+			return "", "", nil, err
+		}
+		switch key {
+		case "@message":
+			msg, _ = val.(string)
+		case "@level":
+			level, _ = val.(string)
+		default:
+			if !strings.HasPrefix(key, "@") {
+				pairs = append(pairs, hclogPair{key, val})
+			}
+		}
+	}
+	if msg == "" && level == "" {
+		return "", "", nil, errors.New("里面没有消息和级别")
+	}
+	return msg, level, pairs, nil
+}
+
+// placeholder 匹配 Raft 库在消息里留的占位符（%s、%d、%v、%q）。
+var placeholder = regexp.MustCompile(`%[sdvq]`)
+
+// fillPlaceholders 把消息里的占位符依次换成库带来的参数，返回填好的消息和没用到的键值对。
+// hclog 不替库填占位符，而是把参数塞进键值对里：一个参数自成一对（键和值是同一个内容），
+// 或者前一个参数当键、后一个当值凑成一对。这两种形状才认；对不上就原样留着，宁可不好看也不填错。
+func fillPlaceholders(msg string, pairs []hclogPair) (string, []hclogPair) {
+	var values []any
+	switch n := len(placeholder.FindAllStringIndex(msg, -1)); {
+	case n == 0:
+		return msg, pairs
+	case n == len(pairs):
+		for _, kv := range pairs {
+			values = append(values, kv.val)
+		}
+	case n == 2*len(pairs):
+		for _, kv := range pairs {
+			values = append(values, kv.key, kv.val)
+		}
+	default:
+		return msg, pairs
+	}
+	i := 0
+	msg = placeholder.ReplaceAllStringFunc(msg, func(string) string {
+		v, _ := values[i].(string)
+		i++
+		return v
+	})
+	return msg, nil
+}
+
+// raftLogLevel 把 Raft 库的日志级别换成本程序的。库里的「信息」说的是启动、选举、切换主从这类过程，
+// 对使用者是内部细节，记到 Debug（默认的 Info 级别下不显示）；警告和错误原样保留。
+// 例外是「心跳超时，开始选举」：节点每次启动、还没听到主节点的心跳时都会报这一条，单节点集群更是每次都有，
+// 它是正常流程，也记到 Debug。
+func raftLogLevel(level, msg string) slog.Level {
+	switch {
+	case strings.EqualFold(level, "error"):
+		return slog.LevelError
+	case strings.EqualFold(level, "warn"):
+		if strings.HasPrefix(msg, "heartbeat timeout reached, starting election") {
+			return slog.LevelDebug
+		}
+		return slog.LevelWarn
+	}
+	return slog.LevelDebug
 }
 
 // ---- 一个端口，两种流量 ----

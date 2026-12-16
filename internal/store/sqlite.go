@@ -211,7 +211,7 @@ func (c *checkpointer) run(log *slog.Logger) {
 	}
 	log.Debug("WAL 检查点", "ms", time.Since(start).Milliseconds(), "帧", frames, "已回填", done)
 	if d := time.Since(start); d >= slowCheckpoint {
-		log.Warn("WAL 检查点很慢", "ms", d.Milliseconds(), "帧", frames, "已回填", done, "MiB", float64(done)*4096/(1<<20))
+		log.Debug("WAL 检查点很慢", "ms", d.Milliseconds(), "帧", frames, "已回填", done, "MiB", float64(done)*4096/(1<<20))
 	}
 	// 长到门槛了：全部回填完也没有别的检查点在做，就让它从头开始用。等不到读事务结束（busy）就下次再试。
 	if busy == 0 && frames >= walRestartFrames {
@@ -228,7 +228,7 @@ func (c *checkpointer) run(log *slog.Logger) {
 		}
 		log.Debug("WAL 重头开始用", "ms", d.Milliseconds(), "帧", frames, "已回填", done)
 		if d >= slowCheckpoint {
-			log.Warn("WAL 重头开始用很慢", "ms", d.Milliseconds(), "帧", frames, "已回填", done)
+			log.Debug("WAL 重头开始用很慢", "ms", d.Milliseconds(), "帧", frames, "已回填", done)
 		}
 	}
 }

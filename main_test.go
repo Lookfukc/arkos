@@ -16,7 +16,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"arkos/internal/config"
 	"arkos/internal/s3"
@@ -392,91 +391,69 @@ func TestNICIPv4(t *testing.T) {
 	}
 }
 
-// displayCol 算字符串在终端里占到第几列：中文算两格，别的算一格。只用于全是中文和 ASCII 的标签。
-func displayCol(s string) int {
-	r := utf8.RuneCountInString(s)
-	return r + (len(s)-r)/2
-}
+// TestLogStartup 检查启动信息记成一条日志：text、json 两种格式下只有一行，内容相同；
+// 网卡地址只有监听在所有网卡上的口才带。
+func TestLogStartup(t *testing.T) {
+	// 数据口监听在所有网卡上，管理口只监听本机：只有数据口带网卡地址，管理口带一句提示。
+	cfg := &config.Config{Address: ":9000", ConsoleAddress: "127.0.0.1:9001", DataDir: "/data", Region: "us-east-1"}
+	info := buildStartupInfo(cfg, "0.1.0", true, []string{"192.168.1.5"})
 
-// TestPrintStartupText 检查 text 格式：第一行是版本，后面每行「标签: 值」，几行的冒号要对齐；
-// 监听在所有网卡上的口，网卡地址接着那一行往下排，对齐到值那一列。
-func TestPrintStartupText(t *testing.T) {
-	cfg := &config.Config{Address: ":9000", ConsoleAddress: ":9001", DataDir: "/data", Region: "us-east-1"}
-	var out strings.Builder
-	printStartup(slog.New(slog.NewTextHandler(io.Discard, nil)), &out, false,
-		buildStartupInfo(cfg, "0.1.0", true, []string{"192.168.1.5"}))
-
-	lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
-	// 版本、空行、五行内容；「S3 接口」和「控制台」各带一行网卡地址。
-	if len(lines) != 9 || lines[1] != "" || !strings.HasPrefix(lines[0], "arkos 0.1.0 (go") {
-		t.Fatalf("行数或首行不对：\n%s", out.String())
-	}
-	var labels, nics []string
-	col := -1
-	for _, line := range lines[2:] {
-		trim := strings.TrimLeft(line, " ")
-		if line != trim { // 网卡地址：没有标签，从值那一列开始
-			if c := displayCol(line[:len(line)-len(trim)]); c != col {
-				t.Errorf("网卡地址 %q 从第 %d 列开始，值从第 %d 列开始：\n%s", trim, c, col, out.String())
+	t.Run("text", func(t *testing.T) {
+		var out bytes.Buffer
+		logStartup(slog.New(slog.NewTextHandler(&out, nil)), info)
+		if n := strings.Count(strings.TrimRight(out.String(), "\n"), "\n"); n != 0 {
+			t.Fatalf("应该只有一行，实际有 %d 行：%s", n+1, out.String())
+		}
+		for _, want := range []string{
+			`level=INFO msg="arkos 启动" version=0.1.0 go=`,
+			` api=http://127.0.0.1:9000 apiNics=[http://192.168.1.5:9000]`,
+			` console=http://127.0.0.1:9001`,
+			` data=/data region=us-east-1 docs=` + docsURL,
+		} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("输出里缺少 %q：%s", want, out.String())
 			}
-			nics = append(nics, trim)
-			continue
 		}
-		i := strings.Index(line, ":")
-		if i < 0 {
-			t.Errorf("这一行没有冒号：%q", line)
-			continue
-		}
-		labels = append(labels, line[:i])
-		// 冒号后面是补出来的空格，值从哪一列开始就算到哪一列
-		rest := line[i+1:]
-		padded := line[:i+1+len(rest)-len(strings.TrimLeft(rest, " "))]
-		if c := displayCol(padded); col == -1 {
-			col = c
-		} else if c != col {
-			t.Errorf("%q 的冒号在第 %d 列，前面的行在第 %d 列：\n%s", line[:i], c, col, out.String())
-		}
-	}
-	if want := []string{"S3 接口", "控制台", "文档", "数据目录", "区域"}; strings.Join(labels, ",") != strings.Join(want, ",") {
-		t.Errorf("标签顺序不对：%v", labels)
-	}
-	if want := []string{"http://192.168.1.5:9000", "http://192.168.1.5:9001"}; !slices.Equal(nics, want) {
-		t.Errorf("网卡地址不对：%q，应为 %q：\n%s", nics, want, out.String())
-	}
-	for _, want := range []string{
-		"http://127.0.0.1:9000\n", "http://127.0.0.1:9001\n", docsURL, "/data", "us-east-1",
-	} {
-		if !strings.Contains(out.String(), want) {
-			t.Errorf("输出里缺少 %q：\n%s", want, out.String())
-		}
-	}
-}
+	})
 
-// TestPrintStartupJSON 检查 json 格式：只输出一行，而且是个能解析的 JSON 对象。
-func TestPrintStartupJSON(t *testing.T) {
-	var buf bytes.Buffer
-	// 数据口监听在所有网卡上，管理口只监听本机：只有数据口带网卡地址。
-	cfg := &config.Config{Address: ":9000", ConsoleAddress: "127.0.0.1:9001"}
-	printStartup(slog.New(slog.NewJSONHandler(&buf, nil)), io.Discard, true,
-		buildStartupInfo(cfg, "0.1.0", true, []string{"192.168.1.5"}))
-
-	if n := strings.Count(strings.TrimRight(buf.String(), "\n"), "\n"); n != 0 {
-		t.Errorf("应该只有一行，实际有 %d 行：%s", n+1, buf.String())
-	}
-	var got map[string]any
-	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
-		t.Fatalf("不是合法的 JSON：%v\n%s", err, buf.String())
-	}
-	for _, key := range []string{"version", "go", "api", "console", "consoleNote", "data", "region", "docs", "apiNics"} {
-		if _, ok := got[key]; !ok {
-			t.Errorf("缺少字段 %q：%s", key, buf.String())
+	t.Run("json", func(t *testing.T) {
+		var buf bytes.Buffer
+		logStartup(slog.New(slog.NewJSONHandler(&buf, nil)), info)
+		if n := strings.Count(strings.TrimRight(buf.String(), "\n"), "\n"); n != 0 {
+			t.Fatalf("应该只有一行，实际有 %d 行：%s", n+1, buf.String())
 		}
-	}
-	gotNICs, _ := got["apiNics"].([]any)
-	if want := []any{"http://192.168.1.5:9000"}; !slices.Equal(gotNICs, want) {
-		t.Errorf("apiNics 是 %v，应为 %v：%s", got["apiNics"], want, buf.String())
-	}
-	if _, ok := got["consoleNics"]; ok {
-		t.Errorf("管理口只监听本机，不该有 consoleNics：%s", buf.String())
-	}
+		var got map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+			t.Fatalf("不是合法的 JSON：%v\n%s", err, buf.String())
+		}
+		if got["msg"] != "arkos 启动" {
+			t.Errorf("msg 是 %v，应为「arkos 启动」：%s", got["msg"], buf.String())
+		}
+		for _, key := range []string{"version", "go", "api", "console", "consoleNote", "data", "region", "docs", "apiNics"} {
+			if _, ok := got[key]; !ok {
+				t.Errorf("缺少字段 %q：%s", key, buf.String())
+			}
+		}
+		gotNICs, _ := got["apiNics"].([]any)
+		if want := []any{"http://192.168.1.5:9000"}; !slices.Equal(gotNICs, want) {
+			t.Errorf("apiNics 是 %v，应为 %v：%s", got["apiNics"], want, buf.String())
+		}
+		if _, ok := got["consoleNics"]; ok {
+			t.Errorf("管理口只监听本机，不该有 consoleNics：%s", buf.String())
+		}
+	})
+
+	t.Run("管理口也监听在所有网卡上", func(t *testing.T) {
+		var out bytes.Buffer
+		logStartup(slog.New(slog.NewTextHandler(&out, nil)), buildStartupInfo(
+			&config.Config{Address: ":9000", ConsoleAddress: ":9001"}, "0.1.0", true, []string{"192.168.1.5"}))
+		for _, want := range []string{`console=http://127.0.0.1:9001 consoleNics=[http://192.168.1.5:9001]`} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("输出里缺少 %q：%s", want, out.String())
+			}
+		}
+		if strings.Contains(out.String(), "consoleNote") {
+			t.Errorf("不该带提示：%s", out.String())
+		}
+	})
 }

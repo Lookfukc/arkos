@@ -162,16 +162,20 @@ raft_state(key TEXT PRIMARY KEY, value)
 
 **慢在哪里，看日志**
 
-状态机上一步（应用一批日志、日志落盘、拍快照）平时是几毫秒到十几毫秒，超过 200 毫秒记一条告警，带着各阶段用了多久和文件大小；S3 请求超过 1 秒记 `S3 请求很慢`（请求体每 32 MiB 放宽 1 秒，批量删除放宽 5 秒；下载大文件花多久取决于对方收得多快，不在管辖内）。平时不刷屏，排查卡顿靠它们：
+状态机上一步（应用一批日志、日志落盘、拍快照、检查点）平时是几毫秒到十几毫秒，超过 200 毫秒在 Debug 里记一条，带着各阶段用了多久和文件大小；S3 请求超过 1 秒记一条告警 `S3 请求很慢`（请求体每 32 MiB 放宽 1 秒，批量删除放宽 5 秒；下载大文件花多久取决于对方收得多快，不在管辖内）。默认的 Info 级别下只有后者会显示，平时不刷屏；排查卡顿时把日志级别调到 Debug，两类都有：
 
-| 日志 | 位置 | 带的字段 |
-|---|---|---|
-| `应用一批日志很慢` | `raft_group.go` | `op`、`items`、`ms`、`durableMs`（等日志落盘）、`txMs`（写数据库）、`walMiB`、`dbMiB` |
-| `Raft 日志落盘很慢` | `raft_group.go` | `entries`（几条日志）、`ms` |
-| `拍快照很慢` | `raft_group.go` | `copyMs`、`totalMs`、`bytes` |
-| `WAL 检查点很慢` | `sqlite.go` | `ms`、`帧`、`已回填` |
-| `WAL 重头开始用很慢` | `sqlite.go` | `ms`、`帧`、`已回填`（等读事务结束没等到时不告警，只在 Debug 里记一笔） |
-| `S3 请求很慢` | `internal/s3/handler.go` | `op`、`method`、`bucket`、`key`、`ms`、`barrierMs`（对齐元数据）、`handlerMs`（处理） |
+| 日志 | 级别 | 位置 | 带的字段 |
+|---|---|---|---|
+| `应用一批日志很慢` | Debug | `raft_group.go` | `op`、`items`、`ms`、`durableMs`（等日志落盘）、`txMs`（写数据库）、`walMiB`、`dbMiB` |
+| `Raft 日志落盘很慢` | Debug | `raft_group.go` | `entries`（几条日志）、`ms` |
+| `拍快照很慢` | Debug | `raft_group.go` | `copyMs`、`totalMs`、`bytes` |
+| `WAL 检查点很慢` | Debug | `sqlite.go` | `ms`、`帧`、`已回填` |
+| `WAL 重头开始用很慢` | Debug | `sqlite.go` | `ms`、`帧`、`已回填` |
+| `S3 请求很慢` | Warn | `internal/s3/handler.go` | `op`、`method`、`bucket`、`key`、`ms`、`barrierMs`（对齐元数据）、`handlerMs`（处理） |
+
+状态机内部这几条不升成告警，是因为它们量的是一次磁盘落盘，而磁盘偶尔停一下很常见（虚拟盘、网络盘、宿主机在忙）：一停就报，日志里全是告警，真出问题反而看不出来。真要看的时候开 Debug。
+
+Raft 库（`hashicorp/raft`）自己的过程日志也接到同一个日志器上：库的「信息」说的是启动、选举、切换主从这类过程，对本程序是内部细节，记到 Debug；库的「警告」里「心跳超时，开始选举」是节点每次启动、还没听到主节点心跳时的正常流程，也记到 Debug；其余的警告和错误原样保留。
 
 **每请求一次的两件事不走 Raft**
 
