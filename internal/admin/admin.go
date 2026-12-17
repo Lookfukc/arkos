@@ -306,7 +306,7 @@ func (s *Server) recoverer(c *gin.Context) {
 func (s *Server) alignMeta(c *gin.Context) {
 	s.e.Barrier(c.Request.Context())
 	// 对齐过一次就够了：这次请求里后面的读不再各对齐一遍，否则一次请求要多等好几轮
-	c.Request = c.Request.WithContext(store.WithBarrier(c.Request.Context()))
+	c.Request = c.Request.WithContext(s.e.Barrier(c.Request.Context()))
 	c.Next()
 }
 

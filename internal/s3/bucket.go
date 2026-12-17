@@ -6,6 +6,9 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
+
+	"arkos/internal/store"
 )
 
 // bucketSubresources 是桶上会被查询参数点名的子资源（S3 用 ?acl、?policy 这类参数区分操作）。
@@ -198,7 +201,7 @@ func listBuckets(h *Handler, w http.ResponseWriter, r *http.Request, c *s3Req) e
 func createBucket(h *Handler, w http.ResponseWriter, r *http.Request, c *s3Req) error {
 	// CreateBucketConfiguration（区域）读了就丢：单机只有一个区域。
 	_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 1<<20))
-	if _, err := h.e.CreateBucket(r.Context(), c.bucket); err != nil {
+	if err := h.e.Meta.InsertBucket(r.Context(), store.Bucket{Name: c.bucket, CreatedAt: time.Now().UTC()}); err != nil {
 		return fromStore(err)
 	}
 	w.Header().Set("Location", "/"+c.bucket)
@@ -219,7 +222,7 @@ func deleteBucket(h *Handler, w http.ResponseWriter, r *http.Request, c *s3Req) 
 	if _, err := h.requireBucket(r.Context(), c.bucket); err != nil {
 		return err
 	}
-	if err := h.e.DeleteBucket(r.Context(), c.bucket); err != nil {
+	if err := h.e.Meta.DeleteBucket(r.Context(), c.bucket); err != nil {
 		return fromStore(err)
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -299,7 +302,7 @@ func listObjects(h *Handler, w http.ResponseWriter, r *http.Request, c *s3Req) e
 	} else {
 		after = q.Get("marker")
 	}
-	res, err := h.e.ListObjects(r.Context(), c.bucket, prefix, delim, after, token, maxKeys)
+	res, err := h.e.Meta.ListObjects(r.Context(), c.bucket, prefix, delim, after, token, maxKeys)
 	if err != nil {
 		if token != "" {
 			return invalidArgument("The continuation token provided is incorrect")

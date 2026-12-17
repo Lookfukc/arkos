@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"net/textproto"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -44,7 +45,13 @@ type env struct {
 	rootPass string // 第一个管理员的初始密码
 }
 
-func discardLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+// discardLogger 造一个什么都不打的日志器；设了 ARKOS_TEST_LOG 就打到标准错误，排错时用。
+func discardLogger() *slog.Logger {
+	if os.Getenv("ARKOS_TEST_LOG") != "" {
+		return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
 
 // newEnv 起一套管理口和数据口。adminPassword 为空时走「随机生成初始密码」的首次启动流程。
 func newEnvWith(t *testing.T, adminPassword string) *env {

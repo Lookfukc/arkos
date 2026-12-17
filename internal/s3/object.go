@@ -2,6 +2,7 @@ package s3
 
 import (
 	"bytes"
+	"context"
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/xml"
@@ -192,8 +193,8 @@ func deleteObjectTagging(h *Handler, w http.ResponseWriter, r *http.Request, c *
 		return err
 	}
 	// 对象标签没做，但对象得存在。
-	if _, err := h.e.Meta.GetObject(r.Context(), c.bucket, c.key); err != nil {
-		return fromStore(err)
+	if _, err := h.requireObject(r.Context(), c.bucket, c.key); err != nil {
+		return err
 	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
@@ -203,10 +204,22 @@ func getObjectACL(h *Handler, w http.ResponseWriter, r *http.Request, c *s3Req) 
 	if _, err := h.requireBucket(r.Context(), c.bucket); err != nil {
 		return err
 	}
-	if _, err := h.e.Meta.GetObject(r.Context(), c.bucket, c.key); err != nil {
-		return fromStore(err)
+	if _, err := h.requireObject(r.Context(), c.bucket, c.key); err != nil {
+		return err
 	}
 	return writeXML(w, http.StatusOK, fullControl())
+}
+
+// requireObject 取一个对象的元数据；对象不在时给出 NoSuchKey。
+func (h *Handler) requireObject(ctx context.Context, bucket, key string) (store.Object, error) {
+	o, _, _, ok, err := h.e.Meta.GetObject(ctx, bucket, key)
+	if err != nil {
+		return o, fromStore(err)
+	}
+	if !ok {
+		return o, fromStore(store.ErrNoSuchKey)
+	}
+	return o, nil
 }
 
 // parseCopySource 解析 x-amz-copy-source："/源桶/源对象名"，对象名在头值里只转义了一层。
@@ -247,9 +260,9 @@ func copyObject(h *Handler, w http.ResponseWriter, r *http.Request, c *s3Req) er
 	if _, err := h.requireBucket(r.Context(), srcBucket); err != nil {
 		return err
 	}
-	src, err := h.e.Meta.GetObject(r.Context(), srcBucket, srcKey)
+	src, err := h.requireObject(r.Context(), srcBucket, srcKey)
 	if err != nil {
-		return fromStore(err)
+		return err
 	}
 	if !isAdmin(c.ak) && !authorize(c.ak, actGetObject, srcBucket, srcKey, "") {
 		return errAccessDenied

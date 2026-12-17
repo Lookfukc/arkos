@@ -1,0 +1,257 @@
+package store
+
+import (
+	"context"
+	"strconv"
+	"time"
+
+	"arkos/internal/model"
+	"arkos/internal/objmeta"
+	"arkos/internal/root"
+	"arkos/internal/shard"
+	"arkos/internal/volume"
+)
+
+// 压实
+//
+// 卷封口之后不再往里写。里面的数据被删掉、被覆盖、分片上传合并之后，旧的那几段就没用了——只是作了废，地方没腾出来。
+// 压实就是把还活着的数据搬到新的卷里去，搬完把旧卷整个删掉。
+//
+// 谁来做：名单里第一个在线的副本（主副本优先）。一个节点一次只压一个卷，这是一件后台的活，不能抢前台的读写。
+//
+// 怎么搬：按元数据找出这个卷里还活着的数据段，一段一段读出来、写进新的卷，然后提交一条「搬家」命令把记录指到新位置。
+// 搬到一半出任何错都算这一轮白做：已经搬走的算数，没搬的下一轮接着搬。
+
+const (
+	compactEvery = 15 * time.Second      // 多久看一次有没有该压的卷
+	compactIdle  = 10 * time.Millisecond // 每搬一条歇一下，别占着卷和分区的写入
+	compactGain  = 30                    // 卷里作废的不到这个百分比（三成）就不值得压
+)
+
+// compactVolumes 每轮看一遍封了口的卷：等够了时候、本机该牵头的，就起一个后台任务去压。
+func (e *Engine) compactVolumes(ctx context.Context) {
+	vols, err := localRoot(e, root.ListVolumes)
+	if err != nil {
+		return
+	}
+	online, err := e.onlineNodes(ctx)
+	if err != nil {
+		return
+	}
+	on := make(map[string]bool, len(online))
+	for _, n := range online {
+		on[n.ID] = true
+	}
+	for _, v := range vols {
+		if v.State != model.VolSealed || v.SealedAt.IsZero() || time.Since(v.SealedAt) < compactWait {
+			continue
+		}
+		if !e.every("compact "+v.ID, compactEvery) {
+			continue
+		}
+		lead := ""
+		if on[v.Primary] {
+			lead = v.Primary
+		} else {
+			for _, id := range v.Replicas {
+				if on[id] {
+					lead = id
+					break
+				}
+			}
+		}
+		if lead != e.id || e.writing(v.ID) || !e.beginCompact(v.ID) {
+			continue
+		}
+		go e.compactVolume(context.WithoutCancel(ctx), v)
+		return
+	}
+}
+
+// beginCompact 记下「本机开始压这个卷」；已经有在压的就返回 false（一次只压一个）。
+func (e *Engine) beginCompact(vol string) bool {
+	e.compmu.Lock()
+	defer e.compmu.Unlock()
+	if len(e.compacting) == 0 {
+		e.compacting = map[string]bool{}
+	}
+	if len(e.compacting) > 0 {
+		return false
+	}
+	e.compacting[vol] = true
+	return true
+}
+
+func (e *Engine) endCompact(vol string) {
+	e.compmu.Lock()
+	delete(e.compacting, vol)
+	e.compmu.Unlock()
+}
+
+// compactVolume 压实一个封口的卷。
+func (e *Engine) compactVolume(ctx context.Context, v model.Volume) {
+	defer e.endCompact(v.ID)
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Hour)
+	defer cancel()
+
+	cur, ok, err := e.volumeInfo(ctx, v.ID)
+	if err != nil || !ok || cur.State != model.VolSealed {
+		return // 刚被别的节点抢先了，或者记录变了
+	}
+	v = cur
+	lead := v.Primary
+	v.State, v.Primary = model.VolCompacting, e.id
+	if err := proposeRoot(ctx, e, root.OpPutVolume, root.VolumeHead{V: v}, nil); err != nil {
+		e.log.Warn("卷改成压实中没记上", "vol", v.ID, "err", err)
+		return
+	}
+	put := func() error {
+		return proposeRoot(ctx, e, root.OpPutVolume, root.VolumeHead{V: v}, nil)
+	}
+	giveUp := func(state string, why string, err error) {
+		v.State, v.Primary = state, lead
+		if perr := put(); perr != nil {
+			e.log.Warn("把卷的状态改回去没记上", "vol", v.ID, "state", state, "err", perr)
+		}
+		if err != nil {
+			e.log.Warn("压实没做完："+why, "vol", v.ID, "err", err)
+		} else {
+			e.log.Info("压实没有做："+why, "vol", v.ID)
+		}
+	}
+
+	total := v.Size
+	if st, ok := e.vols.StatsOf(v.ID); ok && st.Total > total {
+		total = st.Total
+	}
+	live, err := e.liveIn(ctx, v.ID)
+	if err != nil {
+		giveUp(model.VolSealed, "数不出还活着多少数据", err)
+		return
+	}
+	v.Live = live
+	if live*100 > total*(100-compactGain) {
+		giveUp(model.VolSealed, "作废的不多，不值得压", nil)
+		return
+	}
+	moved, err := e.moveLive(ctx, v.ID)
+	if err != nil {
+		giveUp(model.VolSealed, "已经搬走的算数，下一轮接着搬", err)
+		return
+	}
+	// 搬完了再数一遍：卷里确实没有活着的数据了才能删。
+	if left, err := e.liveIn(ctx, v.ID); err != nil || left > 0 {
+		v.Live = left
+		giveUp(model.VolSealed, "搬完了可卷里还有活着的数据", err)
+		return
+	}
+	v.State, v.Live = model.VolRetiring, 0
+	if err := put(); err != nil {
+		e.log.Warn("卷改成可以删了没记上", "vol", v.ID, "err", err)
+		return
+	}
+	e.log.Info("卷压实完成，可以删了", "vol", v.ID, "moved", moved, "bytes", total)
+	e.poke()
+}
+
+// scanShard 给出一个分区的扫描函数：本机存着这个分区就在本机扫，不然请存着它的节点扫。
+func (e *Engine) scanShard(ctx context.Context, id uint64) objmeta.ScanFunc {
+	return func(fn shard.Visit) error { return e.m.Scan(ctx, id, nil, nil, 0, fn) }
+}
+
+// liveIn 数出一个卷里还活着多少字节（元数据里还有人指着的数据段）。
+func (e *Engine) liveIn(ctx context.Context, vol string) (int64, error) {
+	shards, err := e.objectShards(ctx)
+	if err != nil {
+		return 0, err
+	}
+	var live int64
+	for _, s := range shards {
+		err := objmeta.RunsIn(e.scanShard(ctx, shardID(s)), vol, func(ref objmeta.Ref, runs []model.Run) (bool, error) {
+			for _, r := range runs {
+				live += r.Len
+			}
+			return true, nil
+		})
+		if err != nil {
+			return live, err
+		}
+	}
+	return live, nil
+}
+
+// moveLive 把一个卷里还活着的数据段都搬到新的卷里去。返回搬了多少段。
+func (e *Engine) moveLive(ctx context.Context, vol string) (int, error) {
+	shards, err := e.objectShards(ctx)
+	if err != nil {
+		return 0, err
+	}
+	others, err := e.volumeReplicas(ctx, vol)
+	if err != nil {
+		return 0, err
+	}
+	moved := 0
+	for _, s := range shards {
+		sid := shardID(s)
+		err := objmeta.RunsIn(e.scanShard(ctx, sid), vol, func(ref objmeta.Ref, runs []model.Run) (bool, error) {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			n, err := e.moveRecord(ctx, sid, vol, ref, runs, others)
+			moved += n
+			if err != nil {
+				return false, err
+			}
+			time.Sleep(compactIdle)
+			return true, nil
+		})
+		if err != nil {
+			return moved, err
+		}
+	}
+	return moved, nil
+}
+
+// moveRecord 把一条记录（一个对象、或者一次上传的一个分片）落在这个卷里的那几段搬到新的卷里，
+// 再提交一条搬家命令把记录指到新位置。
+func (e *Engine) moveRecord(ctx context.Context, sid uint64, vol string, ref objmeta.Ref, runs []model.Run, others []string) (int, error) {
+	moves := make([]objmeta.Move, 0, len(runs))
+	fresh := make([]model.Run, 0, len(runs))
+	for _, old := range runs {
+		data, err := e.vols.Read(ctx, old, others)
+		if err != nil {
+			e.release(fresh)
+			return 0, err
+		}
+		nu, err := e.appendBlock(ctx, data, volume.Owner{
+			Bucket: strconv.FormatUint(ref.Bucket, 10), Key: ref.Key, Upload: ref.Upload, Part: ref.Part,
+		})
+		if err != nil {
+			e.release(fresh)
+			return 0, err
+		}
+		fresh = append(fresh, nu)
+		moves = append(moves, objmeta.Move{B: ref.Bucket, Key: ref.Key, Upload: ref.Upload, Part: ref.Part, Old: old, New: nu})
+	}
+	out, err := proposeTo(ctx, e, sid, objmeta.OpRetarget, objmeta.RetargetHead{Moves: moves})
+	if err != nil {
+		// 没提交上：新写的作废，旧的原样还在。
+		e.release(fresh)
+		return 0, err
+	}
+	var res objmeta.RetargetResult
+	value(out, &res)
+	done := 0
+	for i, mv := range moves {
+		if i < len(res.Done) && res.Done[i] {
+			// 搬成了：旧位置的数据没人要了；新位置的有主了。
+			e.settled([]model.Run{mv.New})
+			e.release([]model.Run{mv.Old})
+			done++
+		} else {
+			// 记录已经不在了（刚被删掉）：新旧都没人要，新的作废。
+			e.release([]model.Run{mv.New})
+		}
+	}
+	return done, nil
+}

@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -103,7 +104,11 @@ func (s *Server) createBucket(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	b, err := s.e.CreateBucket(ctx, in.Name)
+	if err := s.e.Meta.InsertBucket(ctx, store.Bucket{Name: in.Name, CreatedAt: time.Now().UTC()}); err != nil {
+		s.fail(c, err)
+		return
+	}
+	b, err := s.e.Meta.GetBucket(ctx, in.Name)
 	if err != nil {
 		s.fail(c, err)
 		return
@@ -209,7 +214,7 @@ func (s *Server) deleteBucket(c *gin.Context) {
 	if force {
 		err = s.e.DeleteBucketForce(c.Request.Context(), name)
 	} else {
-		err = s.e.DeleteBucket(c.Request.Context(), name)
+		err = s.e.Meta.DeleteBucket(c.Request.Context(), name)
 	}
 	if err != nil {
 		s.fail(c, err)

@@ -23,7 +23,7 @@ func (s *Server) clusterInfo(c *gin.Context) {
 		return
 	}
 	replicas := s.e.Replicas()
-	health, err := s.e.Meta.ClusterHealth(ctx, replicas)
+	health, err := s.e.Meta.ClusterHealth(ctx)
 	if err != nil {
 		s.fail(c, err)
 		return

@@ -27,7 +27,7 @@
 
 ## 1. 启动服务与获取初始密码
 
-在项目根目录使用 Docker Compose 一键启动（元数据使用内嵌纯 Go SQLite 存在 `/data/meta.db`，文件内容切成数据块存在 `/data/chunks`，无需额外安装数据库）：
+在项目根目录使用 Docker Compose 一键启动（元数据和文件内容都存在 `/data` 这个数据目录里，无需额外安装数据库）：
 
 ```bash
 docker compose up -d

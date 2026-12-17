@@ -177,10 +177,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 集群里哪个节点都能接请求。本机不是主节点时，先把元数据对齐到主节点当前的进度，
 	// 「刚在别的节点写完、马上到这里读」才读得到；单节点或者自己就是主节点时这一步什么都不做。
 	tBarrier := time.Now()
-	h.e.Barrier(r.Context())
-	barrierMs = time.Since(tBarrier).Milliseconds()
 	// 对齐过一次就够了：这次请求里后面的读不再各对齐一遍，否则一次请求要多等好几轮
-	r = r.WithContext(store.WithBarrier(r.Context()))
+	r = r.WithContext(h.e.Barrier(r.Context()))
+	barrierMs = time.Since(tBarrier).Milliseconds()
 	ak, err := h.authenticate(r, o, c)
 	if err != nil {
 		h.writeError(rw, r, c, err)

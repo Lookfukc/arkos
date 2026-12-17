@@ -166,6 +166,8 @@ const Keys: React.FC = () => {
     {
       title: t("权限"),
       dataIndex: "grants",
+      width: 120,
+      ellipsis: true,
       render: (grants: Grant[]) => <GrantTags grants={grants} />,
     },
     ...(superUser

@@ -75,7 +75,7 @@ func (s *Server) listObjects(c *gin.Context) {
 	if !s.checkBucketAccess(c, bucketName(c), "", "readonly") {
 		return
 	}
-	res, err := s.e.ListObjects(c.Request.Context(), bucketName(c), prefix, delimiter, "", token, limit)
+	res, err := s.e.Meta.ListObjects(c.Request.Context(), bucketName(c), prefix, delimiter, "", token, limit)
 	if err != nil {
 		s.fail(c, err)
 		return

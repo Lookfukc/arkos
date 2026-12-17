@@ -1,0 +1,760 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"slices"
+	"time"
+
+	"arkos/internal/model"
+	"arkos/internal/objmeta"
+	"arkos/internal/root"
+	"arkos/internal/shard"
+)
+
+// ---- 控制循环 ----
+//
+// 每隔几秒跑一轮（有节点入群、有新分区、有卷要封口的时候会被叫醒），一轮里按顺序做四件事：
+//
+//	1. 入群   自己还没进名册就登记（加入已有集群的，向对方发请求）。
+//	2. 心跳   刷新名册里自己这一行（磁盘、卷占的空间、最近一次心跳的时间）。
+//	3. 开分区 根分区里登记了本机的分区，本机还没有组的就打开。
+//	4. 收拾   每个节点做自己那份的事（补拷卷、删不要的卷、封口、放弃过期的上传）；
+//	         根分区的主节点多做几件：判离线、建第一个分区、补分区和卷的副本、封掉没人写的卷、分裂、压实。
+
+const (
+	passEvery    = 5 * time.Second  // 控制循环多久跑一轮
+	offlineAfter = 15 * time.Second // 名册里的节点多久没心跳算离线（心跳也是每 passEvery 一次）
+	removeAfter  = 10 * time.Minute // 节点离线多久才把它从分区、卷的名单里摘掉（早点回来就不用换人）
+	compactWait  = time.Minute      // 卷封口之后等多久才能压实：让当时还在传的对象先把元数据提交上去
+	maxVoters    = 3                // 一个分区最多几个有投票权的副本
+)
+
+func (e *Engine) housekeeping(ctx context.Context) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		e.pass(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-e.wake:
+		case <-time.After(passEvery):
+		}
+	}
+}
+
+func (e *Engine) pass(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := e.ensureJoined(ctx); err != nil {
+		e.log.Debug("还没入群，下一轮再试", "err", err)
+		return
+	}
+	e.refreshDisk()
+	// 名册里本机是「已移出」：集群已经不要本机的数据了，收工（进程据此退出，见 topology.go 的 Removed）。
+	// 「正在移出」的时候照常干自己的活，别人还要从本机拷数据，只是不再接新的写入（见 PutObject）。
+	if e.selfStatus(ctx) == model.NodeRemoved {
+		e.noteRemoved()
+		return
+	}
+	if e.leaving.Load() && e.every("leaving-note", time.Hour) {
+		e.log.Warn("本机正在被移出集群：手上的数据挪到别的节点之后进程会退出")
+	}
+	if err := e.heartbeat(ctx); err != nil {
+		e.log.Debug("心跳没记上", "err", err)
+	}
+	e.reconcileShards(ctx)
+	e.localDuties(ctx)
+	if e.rootLeader() == e.id {
+		e.leaderDuties(ctx)
+	}
+}
+
+// every 说明叫 name 的那件费事的事这一轮要不要做（每隔 interval 做一次）。
+func (e *Engine) every(name string, interval time.Duration) bool {
+	e.cmu.Lock()
+	defer e.cmu.Unlock()
+	if t, ok := e.tick[name]; ok && time.Since(t) < interval {
+		return false
+	}
+	if e.tick == nil {
+		e.tick = map[string]time.Time{}
+	}
+	e.tick[name] = time.Now()
+	return true
+}
+
+// ---- 1. 入群 ----
+
+type joinArgs struct {
+	ID       string `json:"id"`
+	Addr     string `json:"addr"`
+	Hostname string `json:"hostname"`
+	Version  string `json:"version"`
+}
+
+// ensureJoined 确认本机在名册里。自己建群的直接登记；加入已有集群的向加入地址发请求，由对方登记并把自己加进根分区。
+func (e *Engine) ensureJoined(ctx context.Context) error {
+	in, err := localRoot(e, func(r *shard.Reader) (bool, error) {
+		_, ok, err := root.GetNode(r, e.id)
+		return ok, err
+	})
+	if err == nil && in {
+		if !e.joined {
+			e.joined = true
+			e.loadReplicas(ctx) // 控制台改过的目标副本数记在设置里，以它为准
+		}
+		return nil
+	}
+	if e.join == "" {
+		return e.registerSelf(ctx)
+	}
+	body, _ := json.Marshal(joinArgs{ID: e.id, Addr: e.m.Addr(), Hostname: hostname(), Version: e.version})
+	_, err = e.m.Request(ctx, e.join, http.MethodPost, "/v1/store/join", body)
+	return err
+}
+
+// selfStatus 读名册里本机那一行的状态；还没登记返回空串。
+func (e *Engine) selfStatus(ctx context.Context) string {
+	st, err := localRoot(e, func(r *shard.Reader) (string, error) {
+		n, ok, err := root.GetNode(r, e.id)
+		if err != nil || !ok {
+			return "", err
+		}
+		if n.Status == model.NodeRemoving {
+			e.leaving.Store(true)
+		}
+		return n.Status, nil
+	})
+	if err != nil {
+		return ""
+	}
+	return st
+}
+
+func (e *Engine) registerSelf(ctx context.Context) error {
+	return proposeRoot(ctx, e, root.OpUpsertNode, root.NodeHead{N: e.selfNode()}, nil)
+}
+
+func (e *Engine) selfNode() model.Node {
+	return model.Node{
+		ID: e.id, Addr: e.m.Addr(), Hostname: hostname(), Version: e.version,
+		StartedAt: e.started, LastSeen: now(), Status: model.NodeOnline, Voter: e.voter,
+		DiskTotal: e.diskTotal.Load(), DiskFree: e.diskFree.Load(), VolBytes: e.vols.Bytes(),
+	}
+}
+
+func hostname() string {
+	h, err := os.Hostname()
+	if err != nil {
+		return ""
+	}
+	return h
+}
+
+// handleJoin：POST /v1/store/join。收到请求的节点把对方加进根分区（不投票的副本）并登记进名册。
+func (e *Engine) handleJoin(w http.ResponseWriter, r *http.Request) {
+	var in joinArgs
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in) != nil || !model.ValidNodeID(in.ID) || in.Addr == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("join request is malformed"))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	if err := e.admit(ctx, in); err != nil {
+		e.log.Warn("节点入群没办成", "node", in.ID, "err", err)
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	e.poke()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (e *Engine) admit(ctx context.Context, in joinArgs) error {
+	if g := e.m.Group(shard.Root); g != nil && !slices.ContainsFunc(g.Peers(), func(p shard.Peer) bool { return p.ID == in.ID }) {
+		if err := e.m.ChangeMember(ctx, shard.Root, shard.MemberChange{Action: "add", ID: in.ID, Addr: in.Addr, Voter: false}); err != nil {
+			return fmt.Errorf("add %s to the root shard: %w", in.ID, err)
+		}
+	}
+	known, err := localRoot(e, func(r *shard.Reader) (bool, error) {
+		_, ok, err := root.GetNode(r, in.ID)
+		return ok, err
+	})
+	if err == nil && known {
+		return nil // 名册里已经有它：它自己会心跳，别把它启动时刻冲掉
+	}
+	return proposeRoot(ctx, e, root.OpUpsertNode, root.NodeHead{N: model.Node{
+		ID: in.ID, Addr: in.Addr, Hostname: in.Hostname, Version: in.Version,
+		LastSeen: now(), Status: model.NodeOnline,
+	}}, nil)
+}
+
+// ---- 2. 心跳 ----
+
+func (e *Engine) heartbeat(ctx context.Context) error {
+	return proposeRoot(ctx, e, root.OpHeartbeat, root.HeartbeatHead{
+		ID: e.id, DiskTotal: e.diskTotal.Load(), DiskFree: e.diskFree.Load(), VolBytes: e.vols.Bytes(),
+	}, nil)
+}
+
+// ---- 3. 打开分区 ----
+
+// reconcileShards 让本机打开根分区里登记了本机的那些分区；名单里已经没有本机的，组关掉。
+func (e *Engine) reconcileShards(ctx context.Context) {
+	list, err := e.loadShards(ctx)
+	if err != nil {
+		return
+	}
+	addrs, _ := e.nodeAddrs(ctx)
+	for _, s := range list {
+		id := shardID(s)
+		g := e.m.Group(id)
+		if !slices.Contains(s.Replicas, e.id) {
+			if g != nil {
+				if err := e.m.Drop(id); err != nil {
+					e.log.Warn("关分区失败", "shard", id, "err", err)
+				}
+			}
+			continue
+		}
+		if g != nil {
+			continue
+		}
+		if e.overlapsOpen(s) {
+			continue // 刚分裂出来的右半：本机管着的那半还没切开，先不建（见 split.go）
+		}
+		if err := e.m.Ensure(e.shardRange(s), true); err != nil {
+			e.log.Warn("打开分区失败", "shard", id, "err", err)
+			continue
+		}
+		if slices.Index(s.Replicas, e.id) != 0 {
+			continue // 建群由名单里排最前的那个节点做，其余的只打开等着
+		}
+		peers := make([]shard.Peer, 0, len(s.Replicas))
+		for i, nid := range s.Replicas {
+			peers = append(peers, shard.Peer{ID: nid, Addr: addrs[nid], Voter: i < s.Voters})
+		}
+		if err := e.m.Bootstrap(id, peers); err != nil {
+			e.log.Debug("分区建群没办成（多半是已经建过了）", "shard", id, "err", err)
+		}
+	}
+}
+
+// ---- 4a. 每个节点自己做的事 ----
+
+func (e *Engine) localDuties(ctx context.Context) {
+	vols, err := localRoot(e, root.ListVolumes)
+	if err != nil {
+		return
+	}
+	for _, v := range vols {
+		mine := slices.Contains(v.Replicas, e.id)
+		have := e.vols.Has(v.ID)
+		switch {
+		case v.State == model.VolRetiring:
+			if mine {
+				e.retireVolume(ctx, v)
+			} else if have {
+				e.dropVolume(v.ID)
+			}
+		case mine && e.leaving.Load():
+			// 本机正在被移出：不再往本机拷新的卷，只等着别人把本机现有的拷走。
+		case mine && !have && (v.State != model.VolOpen || time.Since(v.Created) > compactWait):
+			// 本机该有一份却没有。还在写的卷先等主副本推；等了一阵还没有（多半是建卷的时候本机正好不在），就整卷拷。
+			e.resyncVolume(ctx, v)
+		case mine && e.vols.Behind(v.ID):
+			e.resyncVolume(ctx, v)
+		case !mine && have:
+			// 名单里已经没有本机（副本换人了）：本机这一份删掉。
+			e.dropVolume(v.ID)
+		}
+	}
+	e.semu.Lock()
+	waiting := make([]string, 0, len(e.seals))
+	for id := range e.seals {
+		waiting = append(waiting, id)
+	}
+	e.semu.Unlock()
+	for _, id := range waiting {
+		e.sealVolume(ctx, id)
+	}
+	e.sweepVolumes(vols)
+	e.expireUploads(ctx)
+}
+
+// sweepVolumes 删掉本机上卷表里已经没有的卷文件。正常情况下不会有（名单里少了本机的时候上面就删了），
+// 这是兜底：删到一半崩了、或者记录先没了文件还在，都不能让那块磁盘一直占着。
+// 刚建不久的文件不动：建卷的时候文件先落地、记录晚一步才提交，正在写的那个卷也在表里了。
+func (e *Engine) sweepVolumes(vols []model.Volume) {
+	known := make(map[string]bool, len(vols))
+	for _, v := range vols {
+		known[v.ID] = true
+	}
+	for _, id := range e.vols.List() {
+		if known[id] || e.writing(id) {
+			continue
+		}
+		if mt := e.vols.ModTime(id); !mt.IsZero() && time.Since(mt) < compactWait {
+			continue
+		}
+		e.log.Warn("卷表里没有这个卷，可本机有它的文件：删掉", "vol", id)
+		e.dropVolume(id)
+	}
+}
+
+// dropVolume 删掉本机上一个卷（文件和索引）。
+func (e *Engine) dropVolume(id string) {
+	e.closeIndex(id)
+	os.Remove(indexPath(e.dir, id))
+	if err := e.vols.Remove(id); err != nil && !os.IsNotExist(err) {
+		e.log.Warn("删卷失败", "vol", id, "err", err)
+	}
+}
+
+// resyncVolume 把卷从别的副本整卷拷过来（本机该有一份却没有，或者中间缺了一段）。
+func (e *Engine) resyncVolume(ctx context.Context, v model.Volume) {
+	src := e.replicaAddr(ctx, v)
+	if src == "" {
+		return
+	}
+	if err := e.vols.Sync(ctx, src, v.ID); err != nil {
+		e.log.Warn("补拷卷没办成，下一轮再试", "vol", v.ID, "from", src, "err", err)
+	}
+}
+
+// replicaAddr 给出卷的另一个副本的地址：主副本优先，其次名单里排最前的在线节点。
+func (e *Engine) replicaAddr(ctx context.Context, v model.Volume) string {
+	nodes, _ := e.nodeTable(ctx)
+	pick := func(id string) string {
+		// 正在被移出的节点也算：它手上的卷正是要拷走的那些。
+		if n := nodes[id]; id != e.id && (n.Status == model.NodeOnline || n.Status == model.NodeRemoving) && time.Since(n.LastSeen) <= offlineAfter {
+			return n.Addr
+		}
+		return ""
+	}
+	if a := pick(v.Primary); a != "" {
+		return a
+	}
+	for _, id := range v.Replicas {
+		if a := pick(id); a != "" {
+			return a
+		}
+	}
+	return ""
+}
+
+// retireVolume 处理一个「可以删了」的卷：本机删掉文件，再把自己从名单里去掉；本机是最后一份就连记录一起删。
+func (e *Engine) retireVolume(ctx context.Context, v model.Volume) {
+	e.dropVolume(v.ID)
+	left := slices.DeleteFunc(slices.Clone(v.Replicas), func(id string) bool { return id == e.id })
+	if len(left) == 0 {
+		if err := proposeRoot(ctx, e, root.OpDeleteVolume, root.NameHead{Name: v.ID}, nil); err != nil {
+			e.log.Warn("删卷的记录没办成，下一轮再试", "vol", v.ID, "err", err)
+		}
+		return
+	}
+	v.Replicas = left
+	if err := proposeRoot(ctx, e, root.OpPutVolume, root.VolumeHead{V: v}, nil); err != nil {
+		e.log.Warn("改卷的名单没办成，下一轮再试", "vol", v.ID, "err", err)
+	}
+}
+
+// expireUploads：本机是主节点的对象分区，放弃太久没有新分片的上传。
+func (e *Engine) expireUploads(ctx context.Context) {
+	if !e.every("expire", 10*time.Minute) {
+		return
+	}
+	list, err := e.objectShards(context.WithoutCancel(ctx))
+	if err != nil {
+		return
+	}
+	for _, s := range list {
+		g := e.m.Group(shardID(s))
+		if g == nil || g.Leader() != e.id {
+			continue
+		}
+		if _, err := proposeTo(ctx, e, shardID(s), objmeta.OpAbortExpired, objmeta.AbortExpiredHead{Before: now().Add(-AbandonAfter), Limit: 200}); err != nil {
+			e.log.Debug("放弃过期的上传没办成", "shard", s.ID, "err", err)
+		}
+	}
+}
+
+// ---- 4b. 根分区的主节点做的事 ----
+
+func (e *Engine) leaderDuties(ctx context.Context) {
+	nodes, _ := e.nodeTable(ctx)
+	for _, n := range nodes {
+		if n.Status == model.NodeOnline && time.Since(n.LastSeen) > offlineAfter {
+			_ = proposeRoot(ctx, e, root.OpSetNodeStatus, root.NodeStatusHead{ID: n.ID, Status: model.NodeOffline}, nil)
+		}
+	}
+	e.ensureFirstShard(ctx)
+	e.probeOpening(ctx)
+	e.repairShards(ctx)
+	e.sealOrphanVolumes(ctx)
+	e.repairVolumes(ctx)
+	e.forgetNodes(ctx, nodes)
+	e.tidyRoot(ctx)
+	e.splitShards(ctx)
+	e.compactVolumes(ctx)
+}
+
+// forgetNodes 看「正在移出」的节点：它手上的分区和卷都挪到别的节点上了，就把它记成「已移出」。
+// 它自己看到这个状态就退出（见 pass）。只数还在用的卷（在写、封了口、在压实）；
+// 「可以删了」的卷不算，那种卷各个节点自己会把文件删掉、把记录清掉，挪不挪都无所谓。
+func (e *Engine) forgetNodes(ctx context.Context, nodes map[string]model.Node) {
+	leaving := false
+	for _, n := range nodes {
+		if n.Status == model.NodeRemoving {
+			leaving = true
+		}
+	}
+	if !leaving {
+		return
+	}
+	shards, err := e.loadShards(ctx)
+	if err != nil {
+		return
+	}
+	vols, err := localRoot(e, root.ListVolumes)
+	if err != nil {
+		return
+	}
+	for id, n := range nodes {
+		if n.Status != model.NodeRemoving {
+			continue
+		}
+		busy := slices.ContainsFunc(shards, func(s model.Shard) bool { return slices.Contains(s.Replicas, id) })
+		for _, v := range vols {
+			if v.State != model.VolRetiring && (v.Primary == id || slices.Contains(v.Replicas, id)) {
+				busy = true
+			}
+		}
+		if busy {
+			continue
+		}
+		// 对象分区都不在它手上了，根分区里也不用留着它。
+		_ = e.m.ChangeMember(ctx, shard.Root, shard.MemberChange{Action: "remove", ID: id})
+		if err := proposeRoot(ctx, e, root.OpSetNodeStatus, root.NodeStatusHead{ID: id, Status: model.NodeRemoved}, nil); err != nil {
+			e.log.Warn("把节点记成「已移出」没记上", "node", id, "err", err)
+			continue
+		}
+		e.log.Info("节点已经移出集群", "node", id)
+	}
+}
+
+// tidyRoot 清过期的登录和太旧的操作记录（一天做一次就够）；顺手把移出集群满一天的节点从名册里删掉。
+func (e *Engine) tidyRoot(ctx context.Context) {
+	if !e.every("tidy", 24*time.Hour) {
+		return
+	}
+	_ = proposeRoot(ctx, e, root.OpDeleteExpiredSessions, root.ExpiredHead{Now: now()}, nil)
+	_ = proposeRoot(ctx, e, root.OpPruneLogs, root.PruneHead{Before: now().AddDate(0, 0, -180)}, nil)
+	nodes, err := e.nodeTable(ctx)
+	if err != nil {
+		return
+	}
+	for _, n := range nodes {
+		if n.Status == model.NodeRemoved && time.Since(n.LastSeen) > 24*time.Hour {
+			_ = proposeRoot(ctx, e, root.OpDeleteNode, root.NameHead{Name: n.ID}, nil)
+		}
+	}
+}
+
+// ensureFirstShard：集群里一个对象分区都没有（刚建群）就建第一个。
+func (e *Engine) ensureFirstShard(ctx context.Context) {
+	list, err := e.loadShards(ctx)
+	if err != nil || len(list) > 0 {
+		return
+	}
+	online, err := e.onlineNodes(ctx)
+	if err != nil || len(online) == 0 {
+		return
+	}
+	n := min(e.Replicas(), len(online))
+	s := model.Shard{
+		ID: model.ShardID(1), Kind: model.ShardObject, Start: []byte("o"),
+		Replicas: idsOf(online[:n]), Voters: min(maxVoters, n), State: model.ShardOpening,
+	}
+	if err := proposeRoot(ctx, e, root.OpPutShard, root.ShardHead{ID: 1, S: s}, nil); err != nil {
+		e.log.Warn("建第一个分区没办成", "err", err)
+	}
+	e.poke()
+}
+
+// probeOpening 把还没完全可用的分区推到可用：
+//   - opening：刚登记的分区。提交一条空命令试试，成了就是可以用了（ready）。
+//   - splitting：从别的分区切出来的右半。先让左边那半切开（提交一条分裂命令），再照上面那样试。
+//
+// 做不到就等下一轮。
+func (e *Engine) probeOpening(ctx context.Context) {
+	list, err := e.loadShards(ctx)
+	if err != nil {
+		return
+	}
+	for _, s := range list {
+		if s.State != model.ShardOpening && s.State != model.ShardSplitting {
+			continue
+		}
+		// 本机是它的副本、可组还没打开（名单是这一轮才定的）：先不试。试一次要等上好几秒，
+		// 会把控制循环卡住；组开起来了下一轮自然会试。
+		if g := e.m.Group(shardID(s)); g == nil && slices.Contains(s.Replicas, e.id) {
+			continue
+		}
+		if s.State == model.ShardSplitting {
+			left, ok := leftOf(list, s)
+			if !ok {
+				continue
+			}
+			if _, err := proposeTo(ctx, e, left, objmeta.OpSplit, objmeta.SplitHead{NewID: shardID(s), At: s.Start}); err != nil {
+				e.log.Debug("让左边那半切开没办成", "shard", s.ID, "left", left, "err", err)
+				continue
+			}
+		}
+		probe, cancel := context.WithTimeout(ctx, 3*time.Second)
+		_, err := e.m.Propose(probe, shardID(s), model.Command{Op: model.OpNoop, At: now()})
+		cancel()
+		if err != nil {
+			continue
+		}
+		s.State = model.ShardReady
+		if err := proposeRoot(ctx, e, root.OpPutShard, root.ShardHead{ID: shardID(s), S: s}, nil); err != nil {
+			e.log.Warn("分区改成可用没记上", "shard", s.ID, "err", err)
+		}
+	}
+}
+
+// leftOf 找出 s 是从哪个分区切出来的：起点在 s 前面、末尾不早于 s 的起点的那个对象分区。
+// 左半后来又切过一次的话，找出来的是紧挨着 s 的那一小块（给它提交切到 s.Start 的分裂命令不会有任何效果，没害处）。
+func leftOf(list []model.Shard, s model.Shard) (uint64, bool) {
+	for _, x := range list {
+		if x.Kind != model.ShardObject || shardID(x) == shardID(s) || len(x.Start) == 0 {
+			continue
+		}
+		if bytes.Compare(s.Start, x.Start) > 0 && (len(x.End) == 0 || bytes.Compare(s.Start, x.End) <= 0) {
+			return shardID(x), true
+		}
+	}
+	return 0, false
+}
+
+// gone 说明一个节点是不是可以从分区、卷的名单里换掉了：离线很久的，和正在被移出集群的。
+func gone(n model.Node) bool {
+	return n.Status == model.NodeRemoving || n.Status == model.NodeRemoved ||
+		(n.Status == model.NodeOffline && time.Since(n.LastSeen) > removeAfter)
+}
+
+// alive 说明一个节点此刻算不算在线：状态是在线，而且刚发过心跳。正在被移出集群的不算。
+func alive(n model.Node) bool {
+	return n.Status == model.NodeOnline && time.Since(n.LastSeen) <= offlineAfter
+}
+
+func countOn(ids []string, on map[string]bool) int {
+	n := 0
+	for _, id := range ids {
+		if on[id] {
+			n++
+		}
+	}
+	return n
+}
+
+// rosterOf 把分区自己报上来的成员排成名单：有投票权的排前面，其余的排后面。
+func rosterOf(peers []shard.Peer) ([]string, int) {
+	var voters, rest []string
+	for _, p := range peers {
+		if p.Voter {
+			voters = append(voters, p.ID)
+		} else {
+			rest = append(rest, p.ID)
+		}
+	}
+	slices.Sort(voters)
+	slices.Sort(rest)
+	return append(voters, rest...), len(voters)
+}
+
+// repairShards 给副本不够的分区补副本，把离线太久的副本换掉。
+func (e *Engine) repairShards(ctx context.Context) {
+	list, err := e.loadShards(ctx)
+	if err != nil {
+		return
+	}
+	online, err := e.onlineNodes(ctx)
+	if err != nil || len(online) == 0 {
+		return
+	}
+	on := make(map[string]bool, len(online))
+	for _, n := range online {
+		on[n.ID] = true
+	}
+	nodes, _ := e.nodeTable(ctx)
+	want := min(e.Replicas(), len(online))
+	for _, s := range list {
+		if s.Kind != model.ShardObject || s.State != model.ShardReady {
+			continue
+		}
+		id := shardID(s)
+		s.Replicas = slices.Clone(s.Replicas)
+		// 成员以分区自己说的为准：上一次改了成员、名单没记上的时候，两边会对不上。
+		for _, nid := range s.Replicas {
+			if !on[nid] {
+				continue
+			}
+			peers := e.shardPeers(ctx, id, nodes[nid].Addr)
+			if len(peers) == 0 {
+				continue
+			}
+			s.Replicas, s.Voters = rosterOf(peers)
+			break
+		}
+		changed := false
+		voters := s.Voters
+		// 人手不够就补：补进来的节点在线、手上没有这个分区。
+		for countOn(s.Replicas, on) < want {
+			c := pickNodes(online, s.Replicas, 1)
+			if len(c) == 0 {
+				break
+			}
+			asVoter := countOn(s.Replicas[:voters], on) < min(maxVoters, want)
+			if err := e.m.ChangeMember(ctx, id, shard.MemberChange{Action: "add", ID: c[0].ID, Addr: c[0].Addr, Voter: asVoter}); err != nil {
+				e.log.Warn("给分区补副本没办成", "shard", id, "node", c[0].ID, "err", err)
+				break
+			}
+			s.Replicas = append(s.Replicas, c[0].ID)
+			if asVoter { // 有投票权的排在前面
+				last := len(s.Replicas) - 1
+				s.Replicas[voters], s.Replicas[last] = s.Replicas[last], s.Replicas[voters]
+				voters++
+			}
+			changed = true
+		}
+		// 该换掉的摘掉：离线太久的，和正在被移出集群的。有投票权的先降成不投票的（过半数的票不能丢），再摘。
+		for i := 0; i < len(s.Replicas); {
+			nid := s.Replicas[i]
+			if !gone(nodes[nid]) {
+				i++
+				continue
+			}
+			if i < voters {
+				if err := e.m.ChangeMember(ctx, id, shard.MemberChange{Action: "demote", ID: nid}); err != nil {
+					e.log.Debug("把离线的副本降成不投票没办成", "shard", id, "node", nid, "err", err)
+					i++
+					continue
+				}
+				s.Replicas = slices.Delete(s.Replicas, i, i+1)
+				s.Replicas = slices.Insert(s.Replicas, voters-1, nid)
+				voters--
+			}
+			if err := e.m.ChangeMember(ctx, id, shard.MemberChange{Action: "remove", ID: nid}); err != nil {
+				e.log.Debug("把离线的副本摘掉没办成", "shard", id, "node", nid, "err", err)
+				i++
+				continue
+			}
+			if k := slices.Index(s.Replicas, nid); k >= 0 {
+				s.Replicas = slices.Delete(s.Replicas, k, k+1)
+			}
+			changed = true
+		}
+		s.Voters = voters
+		if changed {
+			if err := proposeRoot(ctx, e, root.OpPutShard, root.ShardHead{ID: id, S: s}, nil); err != nil {
+				e.log.Warn("改分区的名单没记上", "shard", id, "err", err)
+			}
+			e.poke()
+		}
+	}
+}
+
+// sealOrphanVolumes 把「还在写、可主副本已经不在线了」的卷封掉（主副本宕机了，或者正在被移出集群）。
+// 封掉之后活的数据会被压实搬走（见 compact.go）。
+func (e *Engine) sealOrphanVolumes(ctx context.Context) {
+	vols, err := localRoot(e, root.ListVolumes)
+	if err != nil {
+		return
+	}
+	nodes, _ := e.nodeTable(ctx)
+	for _, v := range vols {
+		if v.State != model.VolOpen || alive(nodes[v.Primary]) {
+			continue
+		}
+		v.State, v.SealedAt = model.VolSealed, now()
+		if err := proposeRoot(ctx, e, root.OpPutVolume, root.VolumeHead{V: v}, nil); err != nil {
+			e.log.Warn("封口没记上", "vol", v.ID, "err", err)
+		}
+	}
+}
+
+// repairVolumes 给副本不够的卷补副本：离线的换掉；本机是主副本的，把推不通的也换掉。
+// 新补进来的节点由它自己把卷拷过去（见 localDuties）。
+func (e *Engine) repairVolumes(ctx context.Context) {
+	vols, err := localRoot(e, root.ListVolumes)
+	if err != nil {
+		return
+	}
+	online, err := e.onlineNodes(ctx)
+	if err != nil || len(online) == 0 {
+		return
+	}
+	nodes, _ := e.nodeTable(ctx)
+	want := min(e.Replicas(), len(online))
+	// 主副本刚才推给谁没推成，记在 bad 里：这样的节点先不要算作这个卷的副本。
+	e.bmu.Lock()
+	bad := e.badv
+	e.badv = map[string]bool{}
+	e.bmu.Unlock()
+	for _, v := range vols {
+		// 主副本不在线的卷另有去处：上面已经把它封掉了，等压实把活的数据搬走。
+		if v.State != model.VolOpen || !alive(nodes[v.Primary]) {
+			continue
+		}
+		keep := make([]string, 0, len(v.Replicas))
+		for _, id := range v.Replicas {
+			broken := v.Primary == e.id && bad[v.ID] && slices.Contains(e.vols.BadReps(v.ID), nodes[id].Addr)
+			if alive(nodes[id]) && !broken {
+				keep = append(keep, id)
+			}
+		}
+		for len(keep) < want {
+			c := pickNodes(online, keep, 1)
+			if len(c) == 0 {
+				break
+			}
+			keep = append(keep, c[0].ID)
+		}
+		if slices.Equal(keep, v.Replicas) {
+			continue
+		}
+		v.Replicas = keep
+		if v.Primary == e.id {
+			e.setWriterReplicas(v.ID, keep, nodes)
+		}
+		if err := proposeRoot(ctx, e, root.OpPutVolume, root.VolumeHead{V: v}, nil); err != nil {
+			e.log.Warn("改卷的名单没记上", "vol", v.ID, "err", err)
+		}
+	}
+}
+
+// setWriterReplicas 是本机主副本的卷换了副本名单：现在正往里写的那个卷，之后推给新的名单。
+func (e *Engine) setWriterReplicas(vol string, replicas []string, nodes map[string]model.Node) {
+	addrs := make([]string, 0, len(replicas))
+	for _, id := range replicas {
+		if id != e.id {
+			addrs = append(addrs, nodes[id].Addr)
+		}
+	}
+	e.wmu.Lock()
+	if e.wvol != nil && e.wvol.ID() == vol {
+		e.wreps = addrs
+	}
+	e.wmu.Unlock()
+	// 回来的节点重新给推：把「跟不上了」的记录清掉（它那一份缺了的话会自己整卷拷，拷完再补推）。
+	e.vols.ForgetBad(vol, addrs...)
+}

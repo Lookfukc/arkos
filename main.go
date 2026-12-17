@@ -57,11 +57,12 @@ func main() {
 
 // app 是装配好的 arkos：两个口各自的处理函数，加上启动时要知道的几件事。
 type app struct {
-	data         http.Handler // S3 数据口：/healthz 加 S3 接口
-	console      http.Handler // 管理口：控制台页面加 /api/v1 管理接口
-	password     string       // 还没改掉的随机初始密码，要打到启动日志里；为空表示不用打（密码来自配置，或者已经改掉了）
-	consoleReady bool         // 控制台页面是否构建进了二进制
-	stop         func()       // 停掉后台清理并关库
+	data         http.Handler    // S3 数据口：/healthz 加 S3 接口
+	console      http.Handler    // 管理口：控制台页面加 /api/v1 管理接口
+	password     string          // 还没改掉的随机初始密码，要打到启动日志里；为空表示不用打（密码来自配置，或者已经改掉了）
+	consoleReady bool            // 控制台页面是否构建进了二进制
+	evicted      <-chan struct{} // 关上表示本机已经被移出集群，数据都在别的节点上了
+	stop         func()          // 停掉后台清理并关库
 }
 
 // newApp 打开数据目录，把两个口各自的处理函数装出来。
@@ -127,7 +128,18 @@ func newApp(ctx context.Context, cfg *config.Config, version string, log *slog.L
 		console:      mgmt,
 		password:     password,
 		consoleReady: console.Ready(),
-		stop:         func() { stopHousekeeping(); <-done; _ = e.Close() },
+		evicted:      e.Removed(),
+		stop: func() {
+			stopHousekeeping()
+			<-done
+			_ = e.Close()
+			// 被移出集群的节点：数据都挪到别的节点上了，退出的时候把本机的数据目录清掉。
+			select {
+			case <-e.Removed():
+				e.Retire()
+			default:
+			}
+		},
 	}, nil
 }
 
@@ -169,7 +181,7 @@ func run() int {
 	if cfg.PprofAddr != "" {
 		ls = append(ls, listener{name: "性能分析口", addr: cfg.PprofAddr, handler: http.DefaultServeMux})
 	}
-	if err := serve(log, ls...); err != nil {
+	if err := serve(log, a.evicted, ls...); err != nil {
 		log.Error("arkos 异常退出", "err", err)
 		return 1
 	}
@@ -341,8 +353,8 @@ type listener struct {
 	handler http.Handler
 }
 
-// serve 启动全部监听，阻塞到收到 SIGINT / SIGTERM，再逐个优雅退出。
-func serve(log *slog.Logger, ls ...listener) error {
+// serve 启动全部监听，阻塞到收到 SIGINT / SIGTERM、或者本机被移出集群，再逐个优雅退出。
+func serve(log *slog.Logger, evicted <-chan struct{}, ls ...listener) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -376,6 +388,10 @@ func serve(log *slog.Logger, ls ...listener) error {
 		return err
 	case <-ctx.Done():
 		log.Info("收到退出信号，正在关闭")
+		shutdown(log, svrs)
+		return nil
+	case <-evicted:
+		log.Info("本机已经被移出集群：数据都在别的节点上了，进程退出")
 		shutdown(log, svrs)
 		return nil
 	}
