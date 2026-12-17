@@ -310,18 +310,24 @@ func (e *Engine) writer(ctx context.Context) (*volume.Vol, []string, error) {
 	if err := e.vols.Create(id); err != nil {
 		return nil, nil, err
 	}
+	e.log.Info("新建了一个卷", "vol", id, "replicas", strings.Join(idsOf(picked), ","))
 	if err := proposeRoot(ctx, e, root.OpPutVolume, root.VolumeHead{V: model.Volume{
 		ID: id, Primary: e.id, Replicas: idsOf(picked), State: model.VolOpen, Created: now(),
 	}}, nil); err != nil {
-		_ = e.vols.Remove(id)
+		// 没记上不等于没生效：命令可能已经提交、只是回包没等到。名单里确实没有它才删文件，
+		// 不然会出现「名单里有这个卷、哪个节点都没有它的文件」。拿不准就留着，巡检会清掉名单外的卷。
+		if _, ok, terr := e.volumeInfo(ctx, id); terr == nil && !ok {
+			_ = e.vols.Remove(id)
+		}
 		return nil, nil, err
 	}
 	v, ok := e.vols.Get(id)
 	if !ok {
 		return nil, nil, fmt.Errorf("%w: 新建的卷没有打开", ErrUnavailable)
 	}
-	e.wvol, e.wreps = v, addrsOf(picked)
-	return v, e.wreps, nil
+	reps := addrsOf(picked[1:]) // 排头是本机自己，不用再给自己推一遍
+	e.wvol, e.wreps = v, reps
+	return v, reps, nil
 }
 
 func idsOf(ns []model.Node) []string {

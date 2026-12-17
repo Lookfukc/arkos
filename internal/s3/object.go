@@ -166,9 +166,16 @@ func getObject(h *Handler, w http.ResponseWriter, r *http.Request, c *s3Req) err
 	// 响应头发出去之后读失败，ServeContent 只能掐断连接，自己不记日志。这里把原因记下来，
 	// 不然排查时只看得到客户端报「数据不完整」。
 	defer func() {
-		if err := f.ReadErr(); err != nil {
-			h.log.Warn("下载中途读数据失败，连接已掐断", "bucket", c.bucket, "key", c.key, "err", err)
+		err := f.ReadErr()
+		if err == nil {
+			return
 		}
+		if r.Context().Err() != nil {
+			// 客户端自己断的（关页面、取消下载）：数据流被掐是应该的，不算故障。
+			h.log.Debug("客户端取消了下载", "bucket", c.bucket, "key", c.key)
+			return
+		}
+		h.log.Warn("下载中途读数据失败，连接已掐断", "bucket", c.bucket, "key", c.key, "err", err)
 	}()
 	setObjectHeaders(w, &o)
 	applyResponseOverrides(w.Header(), c.q)

@@ -42,17 +42,15 @@ func (m *meta) CountAdmins(ctx context.Context) (int64, error) {
 // 这个账号首次登录后必须改密码；空表示密码来自配置，不强制改。
 // 返回值里的 password 是初始密码；created 为假说明账号早就有了，什么都没做。
 func (m *meta) BootstrapAdmin(ctx context.Context, name, hash, initial string) (string, bool, error) {
-	pw := initial
-	if pw == "" {
-		pw = randomToken(15)
-	}
+	// initial 是随机生成的那个密码的原文；空表示密码来自配置，这时只传哈希。
+	// 这里不能再随手补一个：补出来的那个既没有生效，又会被当成「初始密码」写进启动日志。
 	var res root.Res
-	err := proposeRoot(ctx, m.e, root.OpBootstrap, root.BootstrapHead{Name: name, Hash: hash, Password: pw, Initial: initial != ""}, &res)
+	err := proposeRoot(ctx, m.e, root.OpBootstrap, root.BootstrapHead{Name: name, Hash: hash, Password: initial, Initial: initial != ""}, &res)
 	if err != nil {
 		return "", false, err
 	}
 	if res.Created {
-		return pw, true, nil
+		return initial, true, nil
 	}
 	// 已经有账号了。要是同一时刻别的节点也来建、它先建成，密码是它生成的那个。
 	stored, _ := m.GetSetting(ctx, model.BootstrapPasswordKey)

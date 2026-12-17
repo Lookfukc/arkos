@@ -105,6 +105,8 @@ type Engine struct {
 	// tick 记着几件不用每轮做的事（放弃过期的上传、压实、分裂……）上一次是什么时候做的。
 	cmu  sync.Mutex
 	tick map[string]time.Time
+	// seen 是上一轮名册里各节点的状态（离线、回来要记日志，见 noteNodeChanges）。归 cmu 管。
+	seen map[string]string
 	// measuring 说明此刻有一个分区正在被量大小（一次只量一个：量要把整个分区读一遍）。
 	measuring atomic.Bool
 	// compacting 是此刻正在被压实的卷（一个节点一次只压一个）。
@@ -217,8 +219,9 @@ func Open(dir string, o Options, log *slog.Logger) (*Engine, error) {
 	e.m, err = shard.Open(shard.Options{
 		ID: e.id, Listen: o.Listen, Advert: o.Advertise, Token: o.Secret, Root: dir,
 		Peers: peers, Join: o.Join, Log: log,
-		ReplicasOf:  e.replicasOf,
-		ResolveNode: e.resolveNode,
+		ReplicasOf:   e.replicasOf,
+		ResolveNode:  e.resolveNode,
+		UnknownShard: func() { e.poke() }, // 别的节点给本机还没打开的分区发来了连接：马上去看名单
 		Routes: func(m *shard.Manager) {
 			e.vols.Register(m.Handle)
 			m.Handle("POST /v1/store/read", e.handleRead)
@@ -229,7 +232,7 @@ func Open(dir string, o Options, log *slog.Logger) (*Engine, error) {
 		e.vols.Close()
 		return fail(err)
 	}
-	e.m.RegisterApplier(model.ShardRoot, root.NewApplier())
+	e.m.RegisterApplier(model.ShardRoot, &rootApplier{Applier: root.NewApplier(), poke: e.poke})
 	oa := objmeta.NewApplier(log)
 	oa.Split = func(uint64, []byte, []byte) { e.poke() } // 新的分区按根分区里登记的名单打开，见 reconcileShards
 	e.m.RegisterApplier(model.ShardObject, oa)

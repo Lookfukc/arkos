@@ -397,21 +397,39 @@ func (s *Store) Append(ctx context.Context, vol string, replicas []string, data 
 		wg.Add(1)
 		go func(addr string) {
 			defer wg.Done()
-			if err := s.push(ctx, addr, vol, seq, data); err != nil {
-				if ctx.Err() == nil {
-					s.log.Warn("推给副本没成功", "vol", vol, "node", addr, "err", err)
+			err := s.push(ctx, addr, vol, seq, data)
+			if err != nil {
+				// 副本回「我少了几条」：上一条推给它的时候上传正好被取消、那条没送到，就会这样。
+				// 把它缺的那几条补上再推这一条，不用把整个卷重拷一遍。
+				var st *staleErr
+				if ctx.Err() == nil && errors.As(err, &st) && seq > st.at && seq-st.at <= maxFill {
+					if ferr := s.fill(ctx, addr, vol, st.at, seq); ferr == nil {
+						err = s.push(ctx, addr, vol, seq, data)
+					} else {
+						err = ferr
+					}
 				}
-				v.mu.Lock()
-				if v.bad == nil {
-					v.bad = map[string]bool{}
-				}
-				v.bad[addr] = true
-				v.mu.Unlock()
-				if s.bad != nil {
-					s.bad(vol, addr)
-				}
-				errs <- addr
 			}
+			if err == nil {
+				return
+			}
+			if ctx.Err() != nil {
+				// 上传被取消了（客户端断开）：这条记录本来也不会提交，不算副本的事。
+				// 副本那头要么没写，要么写了一半，下一条推过去的时候它自己会对齐（见 AppendLocal、HandleAppend）。
+				errs <- addr
+				return
+			}
+			s.log.Warn("推给副本没成功", "vol", vol, "node", addr, "err", err)
+			v.mu.Lock()
+			if v.bad == nil {
+				v.bad = map[string]bool{}
+			}
+			v.bad[addr] = true
+			v.mu.Unlock()
+			if s.bad != nil {
+				s.bad(vol, addr)
+			}
+			errs <- addr
 		}(addr)
 	}
 	wg.Wait()

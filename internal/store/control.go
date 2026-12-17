@@ -15,6 +15,7 @@ import (
 	"arkos/internal/objmeta"
 	"arkos/internal/root"
 	"arkos/internal/shard"
+	"arkos/internal/volume"
 )
 
 // ---- 控制循环 ----
@@ -70,6 +71,7 @@ func (e *Engine) pass(ctx context.Context) {
 	if err := e.heartbeat(ctx); err != nil {
 		e.log.Debug("心跳没记上", "err", err)
 	}
+	e.noteNodeChanges()
 	e.reconcileShards(ctx)
 	e.localDuties(ctx)
 	if e.rootLeader() == e.id {
@@ -287,6 +289,12 @@ func (e *Engine) localDuties(ctx context.Context) {
 	}
 	e.sweepVolumes(vols)
 	e.expireUploads(ctx)
+	e.bmu.Lock()
+	flagged := len(e.badv) > 0
+	e.bmu.Unlock()
+	if flagged {
+		e.repairVolumes(ctx, true)
+	}
 }
 
 // sweepVolumes 删掉本机上卷表里已经没有的卷文件。正常情况下不会有（名单里少了本机的时候上面就删了），
@@ -319,12 +327,22 @@ func (e *Engine) dropVolume(id string) {
 }
 
 // resyncVolume 把卷从别的副本整卷拷过来（本机该有一份却没有，或者中间缺了一段）。
+// 同一个卷一分钟最多试一次：拷一次要传完整个卷，失败了还一轮一轮地重试没有意义。
 func (e *Engine) resyncVolume(ctx context.Context, v model.Volume) {
+	if !e.every("resync:"+v.ID, time.Minute) {
+		return
+	}
 	src := e.replicaAddr(ctx, v)
 	if src == "" {
 		return
 	}
 	if err := e.vols.Sync(ctx, src, v.ID); err != nil {
+		if errors.Is(err, volume.ErrGone) {
+			// 来源上已经没有这个卷（它那边刚清掉了一个退场的卷，或者本机的名册还没跟上）。
+			// 等下一轮：要么别的来源有，要么名单改了、本机不再需要它。
+			e.log.Info("要拷的卷在来源节点上已经没有了，稍后再试", "vol", v.ID, "from", src)
+			return
+		}
 		e.log.Warn("补拷卷没办成，下一轮再试", "vol", v.ID, "from", src, "err", err)
 	}
 }
@@ -399,7 +417,7 @@ func (e *Engine) leaderDuties(ctx context.Context) {
 	e.probeOpening(ctx)
 	e.repairShards(ctx)
 	e.sealOrphanVolumes(ctx)
-	e.repairVolumes(ctx)
+	e.repairVolumes(ctx, false)
 	e.forgetNodes(ctx, nodes)
 	e.tidyRoot(ctx)
 	e.splitShards(ctx)
@@ -694,7 +712,8 @@ func (e *Engine) sealOrphanVolumes(ctx context.Context) {
 
 // repairVolumes 给副本不够的卷补副本：离线的换掉；本机是主副本的，把推不通的也换掉。
 // 新补进来的节点由它自己把卷拷过去（见 localDuties）。
-func (e *Engine) repairVolumes(ctx context.Context) {
+// 每个节点都会为本机主副本的卷跑一遍（mineOnly）：推不通的副本只有主副本知道，不能等根分区的主节点来换。
+func (e *Engine) repairVolumes(ctx context.Context, mineOnly bool) {
 	vols, err := localRoot(e, root.ListVolumes)
 	if err != nil {
 		return
@@ -707,12 +726,20 @@ func (e *Engine) repairVolumes(ctx context.Context) {
 	want := min(e.Replicas(), len(online))
 	// 主副本刚才推给谁没推成，记在 bad 里：这样的节点先不要算作这个卷的副本。
 	e.bmu.Lock()
-	bad := e.badv
-	e.badv = map[string]bool{}
+	bad := make(map[string]bool, len(e.badv))
+	for k := range e.badv {
+		bad[k] = true
+	}
+	if !mineOnly {
+		e.badv = map[string]bool{}
+	}
 	e.bmu.Unlock()
 	for _, v := range vols {
 		// 主副本不在线的卷另有去处：上面已经把它封掉了，等压实把活的数据搬走。
 		if v.State != model.VolOpen || !alive(nodes[v.Primary]) {
+			continue
+		}
+		if mineOnly && v.Primary != e.id {
 			continue
 		}
 		keep := make([]string, 0, len(v.Replicas))

@@ -21,6 +21,18 @@ import (
 
 // ---- 和副本来往 ----
 
+// staleErr：副本回 409——它比这条记录少了几条。at 是它现在到第几条（也就是它等着的那条的序号）。
+type staleErr struct {
+	at   uint64
+	addr string
+}
+
+func (e *staleErr) Error() string {
+	return fmt.Sprintf("%v: 副本 %s 现在到第 %d 条", ErrStale, e.addr, e.at)
+}
+
+func (e *staleErr) Unwrap() error { return ErrStale }
+
 // push 把一条记录推给一个副本。
 func (s *Store) push(ctx context.Context, addr, vol string, seq uint64, data []byte) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/v1/vol/"+vol+"/append?n="+strconv.FormatUint(seq, 10), bytes.NewReader(data))
@@ -39,21 +51,27 @@ func (s *Store) push(ctx context.Context, addr, vol string, seq uint64, data []b
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode != http.StatusOK {
 		if resp.StatusCode == http.StatusConflict {
-			return fmt.Errorf("%w: 副本现在到第 %s 条", ErrStale, strings.TrimSpace(string(body)))
+			var reply struct {
+				At uint64 `json:"at"`
+			}
+			_ = json.Unmarshal(body, &reply)
+			return &staleErr{at: reply.At, addr: addr}
 		}
-		return fmt.Errorf("副本回 %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return fmt.Errorf("副本 %s 回 %d: %s", addr, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return nil
 }
 
 // Read 取一段数据：本机有就读本机，没有就从给出地址的节点里找一个读。读出来核对校验值。
 func (s *Store) Read(ctx context.Context, run model.Run, others []string) ([]byte, error) {
+	var last error
 	if v, ok := s.get(run.Vol); ok {
 		if b, err := v.Read(run.Off, run.Len); err == nil {
 			return b, nil
+		} else {
+			last = err // 本机这份坏了或者缺了：记住原因，别的节点上也读不到时把它报出去
 		}
 	}
-	var last error
 	for _, addr := range others {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/v1/vol/"+run.Vol+"/read?off="+strconv.FormatInt(run.Off, 10)+"&len="+strconv.FormatInt(run.Len, 10), nil)
 		if err != nil {
@@ -338,12 +356,17 @@ func (s *Store) HandleAppend(w http.ResponseWriter, r *http.Request) {
 	off, err := v.AppendLocal(seq, data)
 	if err != nil {
 		if errors.Is(err, ErrStale) {
-			// 中间缺了一条：之后推来的都会对不上。记下来，等控制循环整卷重新拷。
+			// 中间缺了一条：之后推来的都会对不上。记下来（等控制循环整卷重新拷），
+			// 同时告诉对方本机到第几条了：对方是主副本的话，它会把缺的补推过来。
 			s.markBehind(vol)
+			writeJSON(w, http.StatusConflict, map[string]any{"error": ErrStale.Error(), "at": v.nextSeq()})
+			return
 		}
 		writeErr(w, statusOf(err), err)
 		return
 	}
+	// 这条接上了：本机之前缺的那一段已经被补上了。
+	s.clearBehind(vol)
 	writeJSON(w, http.StatusOK, map[string]any{"off": off, "seq": v.nextSeq()})
 }
 
@@ -486,6 +509,9 @@ func (s *Store) Sync(ctx context.Context, addr, vol string) error {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return fmt.Errorf("%w：来源 %s 上已经没有卷 %s", ErrGone, addr, vol)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("从 %s 拷卷 %s，对方回 %d", addr, vol, resp.StatusCode)
 	}
@@ -563,8 +589,8 @@ func (s *Store) HandleCaught(w http.ResponseWriter, r *http.Request) {
 	delete(v.bad, who)
 	v.mu.Unlock()
 	n, err := strconv.ParseUint(r.URL.Query().Get("n"), 10, 64)
-	if err != nil || n == 0 {
-		n = 1 // 没说到第几条：从头补
+	if err != nil {
+		n = 0 // 没说到第几条：从头补（第一条的序号就是 0）
 	}
 	// 副本是按某一刻的文件拷的，拷完之后主副本可能又写了几条：把差的这一截补推过去（在后台做，不挡着对方）。
 	go func() {
@@ -589,6 +615,23 @@ func (s *Store) catchUp(ctx context.Context, addr, vol string, from uint64) erro
 	}
 	v.wmu.Lock()
 	defer v.wmu.Unlock()
+	cur := v.nextSeq()
+	if from >= cur {
+		return nil
+	}
+	return s.fill(ctx, addr, vol, from, cur)
+}
+
+// maxFill 是一次最多给副本补多少条。缺得更多就不补了：让这个副本整卷重新拷更划算。
+const maxFill = 256
+
+// fill 把卷里第 from 条起、第 to 条之前（不含）的记录依次推给 addr。
+// 调用的时候要拿着这个卷的写锁（Append 和 catchUp 里都是），这样补的期间文件尾不会再长。
+func (s *Store) fill(ctx context.Context, addr, vol string, from, to uint64) error {
+	v, ok := s.get(vol)
+	if !ok {
+		return ErrGone
+	}
 	off := int64(0)
 	// 先数到第 from 条记录的位置：一条接一条，每条的长度写在它自己的记录头里。
 	for seq := uint64(1); seq < from; seq++ {
@@ -598,13 +641,7 @@ func (s *Store) catchUp(ctx context.Context, addr, vol string, from uint64) erro
 		}
 		off += HeaderSize + l
 	}
-	for seq := from; ; seq++ {
-		v.mu.Lock()
-		cur := v.seq
-		v.mu.Unlock()
-		if seq >= cur {
-			return nil
-		}
+	for seq := from; seq < to; seq++ {
 		l, err := v.recordLen(off)
 		if err != nil {
 			return err
@@ -618,6 +655,7 @@ func (s *Store) catchUp(ctx context.Context, addr, vol string, from uint64) erro
 		}
 		off += HeaderSize + l
 	}
+	return nil
 }
 
 // recordLen 读出 off 这个位置上记录头里写的长度。

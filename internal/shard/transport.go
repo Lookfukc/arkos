@@ -30,10 +30,18 @@ type muxStream struct {
 	done  chan struct{}
 	once  sync.Once
 
+	// unknown：来了一个本机没有入口的分区的 Raft 连接时调一下（上层据此赶紧去看名单）。可以为空。
+	unknown func()
+
 	// taps 是每个分区在这个端口上的入口。队列和「入口已撤销」都在锁里改，交接不会丢连接。
 	mu   sync.Mutex
 	taps map[uint64]*raftTap
 }
+
+// tapWait 是「来了一个本机还没有入口的分区的连接」时最多等多久。
+// 新建分区的时候排头的副本先建群、马上开始选举，别的副本要等登记分区的命令应用下来才打开组；
+// 这几毫秒到几百毫秒里不能把连接直接掐掉，不然第一次选举白费一轮。
+const tapWait = 5 * time.Second
 
 // raftTap 是一个分区的 Raft 入口：连进来的连接排在 q 里，每排进一个往 wake 里放一个信号。
 type raftTap struct {
@@ -128,20 +136,36 @@ func (s *muxStream) untap(id uint64) {
 	}
 }
 
-// push 把一条 Raft 连接交给某个分区；这个分区在本机没有入口（不是它的副本，或者还没起来）就关掉连接。
+// push 把一条 Raft 连接交给某个分区。这个分区在本机还没有入口（不是它的副本，或者还没起来），
+// 先等一会儿：刚建的分区多半下一刻就开了。等不到才关掉连接。
 func (s *muxStream) push(id uint64, c net.Conn) {
-	s.mu.Lock()
-	t := s.taps[id]
-	if t == nil || t.closed {
-		s.mu.Unlock()
-		_ = c.Close()
-		return
+	if s.unknown != nil {
+		s.unknown()
 	}
-	t.q = append(t.q, c)
-	s.mu.Unlock()
-	select {
-	case t.wake <- struct{}{}:
-	default:
+	deadline := time.Now().Add(tapWait)
+	for {
+		s.mu.Lock()
+		t := s.taps[id]
+		if t != nil && !t.closed {
+			t.q = append(t.q, c)
+			s.mu.Unlock()
+			select {
+			case t.wake <- struct{}{}:
+			default:
+			}
+			return
+		}
+		s.mu.Unlock()
+		if !time.Now().Before(deadline) {
+			_ = c.Close()
+			return
+		}
+		select {
+		case <-s.done:
+			_ = c.Close()
+			return
+		case <-time.After(25 * time.Millisecond):
+		}
 	}
 }
 

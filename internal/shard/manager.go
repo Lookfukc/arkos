@@ -49,6 +49,9 @@ type Options struct {
 	// ResolveNode 把节点名换成内部地址。Raft 拨号、找主节点都用它；由上层按名册实现。
 	// 空白节点还没有名册时退回用初始成员的地址。
 	ResolveNode func(id string) (string, error)
+	// UnknownShard：别的节点给一个本机还没有入口的分区发来了 Raft 连接。多半是那个分区刚建、
+	// 本机还没来得及打开；调一下上层，让它赶紧去看名单。可以为空。
+	UnknownShard func()
 }
 
 // Manager 管着本机的全部分区组：一个引擎、一个日志库、一个内部端口。
@@ -152,6 +155,7 @@ func Open(o Options) (m *Manager, err error) {
 		m.inner = net.JoinHostPort("127.0.0.1", port)
 	}
 	m.mux = newMuxStream(ln, o.Token)
+	m.mux.unknown = o.UnknownShard
 	m.mux.start()
 	// Raft 库自己的日志接到本程序的日志上，级别按本程序的规矩换算（见 raftLogLevel）：
 	// 选举、切换主从这些过程只在 Debug 里输出，默认只看得到警告和错误。网络层只收警告以上。

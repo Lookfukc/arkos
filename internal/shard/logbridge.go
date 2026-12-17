@@ -111,19 +111,55 @@ func fillPlaceholders(msg string, pairs []hclogPair) (string, []hclogPair) {
 
 // raftLogLevel 把 Raft 库的日志级别换成本程序的。库里的「信息」说的是启动、选举、切换主从这类过程，
 // 对使用者是内部细节，记到 Debug（默认的 Info 级别下不显示）；警告和错误原样保留。
-// 例外是「心跳超时，开始选举」：节点每次启动、还没听到主节点的心跳时都会报这一条，单节点集群更是每次都有，
-// 它是正常流程，也记到 Debug。
+//
+// 有几种「看起来是错、其实是正常流程」的也降到 Debug，否则一个节点停机几分钟，主节点的日志里就有上百行：
+//   - 心跳超时，开始选举：节点每次启动、还没听到主节点的心跳时都会报，单节点集群更是每次都有；
+//   - 选举超时，重新选：选到一半主节点回来了，或者别的节点先当选，都走这条；
+//   - 联系不上某个节点（发心跳、发日志、要票失败，给对方装快照失败）：对方停机或者在重启。
+//     节点离线这件事控制循环会用自己的话记一条（见 store.noteNodeChanges），这里不用每 100 毫秒喊一次；
+//   - 对端把连接断了、本机的传输层关了：节点退出、重启的时候都有；
+//   - 本机日志比对方旧，对端没接受、让它从更早的位置重发：对端刚启动、本机还是候选人的时候有；
+//   - 还不认识任何同伴、没法选举：刚启动、名册还没读到的那个瞬间；
+//   - 本机已经有主节点了，拒绝了别人的预选票：停机的节点回来找主节点的时候有。
 func raftLogLevel(level, msg string) slog.Level {
 	switch {
 	case strings.EqualFold(level, "error"):
+		if anyPrefix(msg,
+			"failed to heartbeat to",
+			"failed to appendEntries to",
+			"failed to make requestVote RPC",
+			"failed to installSnapshot",
+			"failed to decode incoming command",
+			"failed to encode outgoing command",
+			"failed to send message",
+		) {
+			return slog.LevelDebug
+		}
 		return slog.LevelError
 	case strings.EqualFold(level, "warn"):
-		if strings.HasPrefix(msg, "heartbeat timeout reached, starting election") {
+		if anyPrefix(msg,
+			"heartbeat timeout reached, starting election",
+			"Election timeout reached, restarting election",
+			"failed to get previous log", // 对方比自己新、本机还没有那条日志：让它从头传
+			"failed to contact",
+			"appendEntries rejected, sending older logs",
+			"no known peers, aborting election",
+			"rejecting pre-vote request since we have a leader",
+		) {
 			return slog.LevelDebug
 		}
 		return slog.LevelWarn
 	}
 	return slog.LevelDebug
+}
+
+func anyPrefix(msg string, prefixes ...string) bool {
+	for _, p := range prefixes {
+		if strings.HasPrefix(msg, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // fmtTime / parseTime 是 Raft 日志里「什么时候写进来的」的存法。
