@@ -1,0 +1,403 @@
+package shard
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"arkos/internal/model"
+)
+
+// 这一层下面已经没有存储业务了，所以用一个最简单的键值状态机来试：
+// 写一个键、删一个键、把分区的末尾收起来（切分的时候用）。
+// 操作码从 16 起：0 和 1 是分区管理器自己用的（空命令、合并日志）。
+const (
+	opPut    = 16
+	opDel    = 17
+	opShrink = 18
+)
+
+type kvApplier struct{}
+
+func (kvApplier) Apply(tx *Tx, index uint64, cmd model.Command) (any, error) {
+	switch cmd.Op {
+	case opPut:
+		if err := tx.Put(cmd.Head, cmd.Data); err != nil {
+			return nil, err
+		}
+		return len(cmd.Data), nil
+	case opDel:
+		if err := tx.Del(cmd.Head); err != nil {
+			return nil, err
+		}
+	case opShrink:
+		tx.Resize(cmd.Data)
+	}
+	return nil, nil
+}
+
+// roster 是测试里的名册：谁是节点、地址是多少。真实的名册在根分区里，这里只放在内存里。
+type roster struct {
+	mu    sync.Mutex
+	addrs map[string]string // 节点 → 地址
+}
+
+func newRoster() *roster { return &roster{addrs: map[string]string{}} }
+
+func (r *roster) add(id, addr string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.addrs[id] = addr
+}
+
+func (r *roster) ids(_ context.Context, _ uint64) ([]string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ids := make([]string, 0, len(r.addrs))
+	for id := range r.addrs {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids, nil
+}
+
+func (r *roster) addr(id string) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	a, ok := r.addrs[id]
+	if !ok {
+		return "", fmt.Errorf("名册里没有节点 %s", id)
+	}
+	return a, nil
+}
+
+type node struct {
+	id, addr, dir string
+	m             *Manager
+	closed        bool
+}
+
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}
+
+// newNode 起一个节点并登记到名册里。close 为真时在这个测试结束的时候把它关掉。
+func newNode(t *testing.T, r *roster, id, addr, dir string, peers []InitialPeer, close bool) *node {
+	t.Helper()
+	r.add(id, addr)
+	n := &node{id: id, addr: addr, dir: dir}
+	n.open(t, r, peers)
+	if close {
+		t.Cleanup(n.close)
+	}
+	return n
+}
+
+func (n *node) open(t *testing.T, r *roster, peers []InitialPeer) {
+	t.Helper()
+	m, err := Open(Options{
+		ID: n.id, Listen: n.addr, Advert: n.addr, Token: "secret", Root: n.dir, Peers: peers,
+		Log:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+		ReplicasOf:   r.ids,
+		ResolveNode:  r.addr,
+		UnknownShard: func() {},
+	})
+	if err != nil {
+		t.Fatalf("%s 打开分区管理器失败: %v", n.id, err)
+	}
+	m.RegisterApplier(model.ShardRoot, kvApplier{})
+	m.RegisterApplier("kv", kvApplier{})
+	if err := m.Start(len(peers) == 0); err != nil {
+		_ = m.Close()
+		t.Fatalf("%s 启动分区管理器失败: %v", n.id, err)
+	}
+	n.m, n.closed = m, false
+}
+
+func (n *node) close() {
+	if !n.closed {
+		_ = n.m.Close()
+		n.closed = true
+	}
+}
+
+var letters = Range{ID: 7, Kind: "kv", Start: []byte("p"), End: []byte("z")}
+
+// openShard 按真实做法打开一个分区：每个副本自己打开，建群由名单里排最前的那个做。
+func openShard(t *testing.T, rng Range, members ...*node) {
+	t.Helper()
+	for _, n := range members {
+		if err := n.m.Ensure(rng, true); err != nil {
+			t.Fatalf("%s 打开分区 %d 失败: %v", n.id, rng.ID, err)
+		}
+	}
+	peers := make([]Peer, 0, len(members))
+	for _, n := range members {
+		peers = append(peers, Peer{ID: n.id, Addr: n.addr, Voter: true})
+	}
+	if err := members[0].m.Bootstrap(rng.ID, peers); err != nil {
+		t.Fatalf("%s 给分区 %d 建群失败: %v", members[0].id, rng.ID, err)
+	}
+}
+
+func put(t *testing.T, m *Manager, shard uint64, key, val string) {
+	t.Helper()
+	if _, err := m.Propose(context.Background(), shard, model.Command{Op: opPut, Head: []byte(key), Data: []byte(val)}); err != nil {
+		t.Fatalf("写 %s 失败: %v", key, err)
+	}
+}
+
+// localValue 在这个节点自己那份上读一个键，不对齐（所以落后的时候会读不到）。
+func localValue(t *testing.T, m *Manager, shard uint64, key string) (string, bool) {
+	t.Helper()
+	return value(t, m.ReadLocal, shard, key)
+}
+
+// readValue 先等本机追上主节点再读。
+func readValue(t *testing.T, m *Manager, shard uint64, key string) (string, bool) {
+	t.Helper()
+	return value(t, func(id uint64, fn func(*Reader) error) error {
+		return m.Read(context.Background(), id, fn)
+	}, shard, key)
+}
+
+func value(t *testing.T, read func(uint64, func(*Reader) error) error, shard uint64, key string) (string, bool) {
+	t.Helper()
+	var got string
+	var ok bool
+	err := read(shard, func(r *Reader) error {
+		v, has, err := r.Get([]byte(key))
+		got, ok = string(v), has
+		return err
+	})
+	if errors.Is(err, ErrNotReady) {
+		// 这个节点上分区还没打开（刚关掉、还没起来）：当作没有，轮询的人会再来看。
+		return "", false
+	}
+	if err != nil {
+		t.Fatalf("读分区 %d 上的 %s 失败: %v", shard, key, err)
+	}
+	return got, ok
+}
+
+func waitUntil(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for !done() {
+		if time.Now().After(deadline) {
+			t.Fatalf("等不到：%s", what)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestSingleNodeWritesReadsAndRemembersAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	n := newNode(t, newRoster(), "n1", freeAddr(t), t.TempDir(), nil, true)
+	openShard(t, letters, n)
+	put(t, n.m, letters.ID, "pear", "1")
+	put(t, n.m, letters.ID, "plum", "2")
+	if v, _ := readValue(t, n.m, letters.ID, "plum"); v != "2" {
+		t.Fatalf("写进去的是 2，读出来的是 %q", v)
+	}
+
+	// 关掉重开：分区要重新打开（按名册，每个节点自己开；已经建过群的这一步什么都不做），数据应当还在。
+	n.close()
+	n.open(t, newRoster(), nil)
+	defer n.close()
+	openShard(t, letters, n)
+	for key, want := range map[string]string{"pear": "1", "plum": "2"} {
+		if v, ok := readValue(t, n.m, letters.ID, key); !ok || v != want {
+			t.Errorf("重启之后 %s 应当还是 %q，得到 %q（有=%v）", key, want, v, ok)
+		}
+	}
+	if _, err := n.m.Propose(ctx, letters.ID, model.Command{Op: opDel, Head: []byte("pear")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readValue(t, n.m, letters.ID, "pear"); ok {
+		t.Error("删掉的键不应当再读到")
+	}
+	if v, ok := readValue(t, n.m, letters.ID, "plum"); !ok || v != "2" {
+		t.Errorf("删 pear 不应当影响 plum，得到 %q（有=%v）", v, ok)
+	}
+}
+
+func TestThreeNodesAgreeAndKeepWorkingWhenOneRestarts(t *testing.T) {
+	ctx := context.Background()
+	r := newRoster()
+	a1, a2, a3 := freeAddr(t), freeAddr(t), freeAddr(t)
+	peers := []InitialPeer{{ID: "n1", Addr: a1}, {ID: "n2", Addr: a2}, {ID: "n3", Addr: a3}}
+	n1 := newNode(t, r, "n1", a1, t.TempDir(), peers, true)
+	n2 := newNode(t, r, "n2", a2, t.TempDir(), peers, true)
+	n3 := newNode(t, r, "n3", a3, t.TempDir(), peers, true)
+	all := []*node{n1, n2, n3}
+	openShard(t, letters, all...)
+
+	// 每个节点都发起过写入：不是主节点的那个要自己把命令转给主节点。
+	for i := 0; i < 18; i++ {
+		put(t, all[i%3].m, letters.ID, fmt.Sprintf("s%02d", i), fmt.Sprint(i))
+	}
+	has := func(n *node, key string) func() bool {
+		return func() bool {
+			_, ok := localValue(t, n.m, letters.ID, key)
+			return ok
+		}
+	}
+	waitUntil(t, "三个节点都有最后一条", func() bool {
+		return has(n1, "s17")() && has(n2, "s17")() && has(n3, "s17")()
+	})
+	for i := 0; i < 18; i++ {
+		key, want := fmt.Sprintf("s%02d", i), fmt.Sprint(i)
+		for _, n := range all {
+			if v, ok := localValue(t, n.m, letters.ID, key); !ok || v != want {
+				t.Fatalf("%s 上的 %s 应当是 %q，得到 %q（有=%v）", n.id, key, want, v, ok)
+			}
+		}
+	}
+
+	// 排最前的那个节点关掉重开：它要靠日志把停机期间的东西追上，然后照常工作。
+	n1.close()
+	put(t, n2.m, letters.ID, "while-away", "kept")
+	waitUntil(t, "n2、n3 有停机期间写的那条", func() bool { return has(n2, "while-away")() && has(n3, "while-away")() })
+	n1.open(t, r, peers)
+	if err := n1.m.Ensure(letters, true); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "n1 追上停机期间写的那条", has(n1, "while-away"))
+	put(t, n1.m, letters.ID, "w-after-back", "1")
+	waitUntil(t, "三个节点都有 n1 回来之后写的那条", func() bool {
+		return has(n1, "w-after-back")() && has(n2, "w-after-back")() && has(n3, "w-after-back")()
+	})
+
+	// 去掉一个副本：剩下的两个照常读写。
+	if err := n2.m.ChangeMember(ctx, letters.ID, MemberChange{Action: "remove", ID: "n3"}); err != nil {
+		t.Fatal(err)
+	}
+	put(t, n1.m, letters.ID, "without-n3", "1")
+	waitUntil(t, "n2 有去掉 n3 之后写的那条", has(n2, "without-n3"))
+	if g := n1.m.Group(letters.ID); g == nil {
+		t.Fatal("分区在 n1 上应当还开着")
+	} else if p := g.Peers(); len(p) != 2 {
+		t.Errorf("去掉一个之后应当剩 2 个成员，得到 %d 个（%v）", len(p), p)
+	}
+}
+
+func TestSplitShrinksTheShardAndHandsTheRightHalfToANewOne(t *testing.T) {
+	n := newNode(t, newRoster(), "n1", freeAddr(t), t.TempDir(), nil, true)
+	openShard(t, letters, n)
+	put(t, n.m, letters.ID, "q", "1")
+	put(t, n.m, letters.ID, "u", "2")
+	put(t, n.m, letters.ID, "y", "3")
+
+	// 把末尾收到 t：这一步和别的命令一样走日志，所以每个副本都是在同一个位置切开的。
+	if _, err := n.m.Propose(context.Background(), letters.ID, model.Command{Op: opShrink, Data: []byte("t")}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "分区的末尾收成 t", func() bool { return string(n.m.Group(letters.ID).Range().End) == "t" })
+	if v, ok := readValue(t, n.m, letters.ID, "q"); !ok || v != "1" {
+		t.Fatalf("切开之后左边这半的 q 应当还在，得到 %q（有=%v）", v, ok)
+	}
+	if _, ok := readValue(t, n.m, letters.ID, "y"); ok {
+		t.Error("右边那半的键不应当再从旧分区读到")
+	}
+
+	// 右边那半个分区：数据本来就在同一个库里，开一个组就能用，不用搬。
+	right := Range{ID: 8, Kind: "kv", Start: []byte("t"), End: []byte("z")}
+	openShard(t, right, n)
+	for key, want := range map[string]string{"u": "2", "y": "3"} {
+		if v, ok := readValue(t, n.m, right.ID, key); !ok || v != want {
+			t.Errorf("新的分区里 %s 应当是 %q，得到 %q（有=%v）", key, want, v, ok)
+		}
+	}
+	put(t, n.m, right.ID, "x", "4")
+	if v, _ := readValue(t, n.m, right.ID, "x"); v != "4" {
+		t.Errorf("新的分区里写的 x 读出来是 %q", v)
+	}
+	if _, ok := readValue(t, n.m, letters.ID, "x"); ok {
+		t.Error("旧分区里不应当看到写到新分区的键")
+	}
+}
+
+func TestNodeThatStartsAloneLaterJoinsTheOthers(t *testing.T) {
+	r := newRoster()
+	n1 := newNode(t, r, "n1", freeAddr(t), t.TempDir(), nil, true)
+	openShard(t, letters, n1)
+	put(t, n1.m, letters.ID, "yearly", "1")
+
+	// 第二个节点自己起、然后被加进来：它要先把整个分区的现状拿过去，再接着收日志。
+	a2 := freeAddr(t)
+	n2 := newNode(t, r, "n2", a2, t.TempDir(), nil, true)
+	if err := n2.m.Ensure(letters, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := n1.m.ChangeMember(context.Background(), letters.ID, MemberChange{Action: "add", ID: "n2", Addr: a2, Voter: true}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "n2 拿到了加入之前写的那条", has(t, n2, letters.ID, "yearly"))
+	put(t, n2.m, letters.ID, "yak", "2")
+	waitUntil(t, "n1 有 n2 加进来之后写的那条", has(t, n1, letters.ID, "yak"))
+}
+
+func has(t *testing.T, n *node, shard uint64, key string) func() bool {
+	return func() bool {
+		_, ok := localValue(t, n.m, shard, key)
+		return ok
+	}
+}
+
+// 引擎里的键范围是定死的：根分区是 "o" 之前的整段，对象分区是 ["o", 0xC0) 里它自己那一段。
+// 状态机要写范围之外的键会被当成「这个副本不可信」而停机，所以范围本身要在这里试清楚。
+func TestRangeCovers(t *testing.T) {
+	left := Range{ID: 7, Kind: "kv", Start: []byte("p"), End: []byte("t")}
+	right := Range{ID: 8, Kind: "kv", Start: []byte("t"), End: []byte("z")}
+	for key, want := range map[string]bool{"pear": true, "pt": true, "p": true, "apple": false, "t": false, "zz": false} {
+		if got := left.has([]byte(key)); got != want {
+			t.Errorf("左边那半管不管 %q：应当是 %v，得到 %v", key, want, got)
+		}
+	}
+	for key, want := range map[string]bool{"t": true, "yak": true, "pear": false, "z": false, "\xff\x00": false} {
+		if got := right.has([]byte(key)); got != want {
+			t.Errorf("右边那半管不管 %q：应当是 %v，得到 %v", key, want, got)
+		}
+	}
+	root := Range{ID: Root, Kind: model.ShardRoot}
+	for key, want := range map[string]bool{"admin": true, "n9": true, "\x00": true, "pear": false, "o1": false} {
+		if got := root.has([]byte(key)); got != want {
+			t.Errorf("根分区管不管 %q：应当是 %v，得到 %v", key, want, got)
+		}
+	}
+	// 分区的范围再宽，也不能伸到根分区或者内部记录那一段里。
+	wide := Range{ID: 9, Kind: "kv", Start: []byte("a"), End: []byte("\xff")}
+	for key, want := range map[string]bool{"oak": true, "pear": true, "\xbf\xff": true, "apple": false, "\xc0\x00": false, "\xd0\x00": false} {
+		if got := wide.has([]byte(key)); got != want {
+			t.Errorf("范围写得很宽的分区管不管 %q：应当是 %v，得到 %v", key, want, got)
+		}
+	}
+}
+
+func TestDirectoryIsLockedWhileOpen(t *testing.T) {
+	dir := t.TempDir()
+	newNode(t, newRoster(), "n1", freeAddr(t), dir, nil, true)
+	_, err := Open(Options{ID: "n2", Listen: freeAddr(t), Advert: "127.0.0.1:1", Token: "x", Root: dir, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err == nil {
+		t.Fatal("同一个目录被打开着的时候，再打开一次应当被拒绝")
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatal(err)
+	}
+}
