@@ -9,14 +9,21 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"os"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"arkos/internal/model"
 	"arkos/internal/root"
 	"arkos/internal/volume"
 )
+
+// traceOn：设了环境变量 ARKOS_TRACE 就把每个对象、每一批落盘的各段用时记进日志（查性能用）。
+var traceOn = os.Getenv("ARKOS_TRACE") != ""
+
+func ms(d time.Duration) int64 { return d.Milliseconds() }
 
 // ---- 数据怎么写 ----
 //
@@ -52,6 +59,10 @@ type received struct {
 	inline []byte      // 没进卷的那一份数据
 	size   int64
 	etag   string
+	wait   time.Duration // 等卷落盘一共花了多久
+	readNs int64         // 读请求体花的时间（查性能用，下面几个都是）
+	slotNs int64         // 交块的时候等空位花的时间
+	tailNs int64         // 收完了等最后几块落盘花的时间
 }
 
 // release 通知各节点：这几段数据没人要了。
@@ -100,7 +111,9 @@ func (e *Engine) PutObject(ctx context.Context, bucket, key string, r io.Reader,
 		}
 	}
 	owner := volume.Owner{Bucket: bucket, Key: key}
+	t0 := time.Now()
 	res, err := e.receive(ctx, r, size, chk, owner, true)
+	t1 := time.Now()
 	if err != nil {
 		return o, err
 	}
@@ -114,6 +127,11 @@ func (e *Engine) PutObject(ctx context.Context, bucket, key string, r io.Reader,
 	}
 	e.settled(res.runs)
 	e.release(freed)
+	if traceOn {
+		e.log.Info("写对象各段用时", "桶", bucket, "对象", key, "字节", res.size, "收数据毫秒", ms(t1.Sub(t0)),
+			"读请求体毫秒", res.readNs/1e6, "等空位毫秒", res.slotNs/1e6, "等收尾毫秒", res.tailNs/1e6,
+			"其中等卷毫秒", ms(res.wait), "提交毫秒", ms(time.Since(t1)))
+	}
 	return o, nil
 }
 
@@ -136,6 +154,7 @@ func (e *Engine) checkQuota(ctx context.Context, bucket, key string, quota, grow
 }
 
 // receive 把请求体收完：算校验值、超过内联上限的切块进卷。allowInline 为假时一律进卷（分片就是这样）。
+// 一块满了就交给别人写进卷，这边不等它落盘、接着收下一块；收完了再等它们都落盘（见 blockSink）。
 func (e *Engine) receive(ctx context.Context, r io.Reader, size int64, chk *Checksum, owner volume.Owner, allowInline bool) (*received, error) {
 	res := &received{}
 	inlineMax := int64(0)
@@ -149,55 +168,44 @@ func (e *Engine) receive(ctx context.Context, r io.Reader, size int64, chk *Chec
 	sp := scratchPool.Get().(*[]byte)
 	scratch := *sp
 	defer scratchPool.Put(sp)
-	pend := make([]byte, 0, volume.MaxBlock+readChunk)
-
-	flush := func(block []byte) error {
-		if len(block) == 0 {
-			return nil
-		}
-		run, err := e.appendBlock(ctx, block, owner)
-		if err != nil {
-			e.release(res.runs)
-			res.runs = nil
-			return err
-		}
-		res.runs = append(res.runs, run)
-		return nil
+	// 已知不大的对象用小块缓冲，攒齐了一次写进卷；再大的（或者不知道多大）按 MaxBlock 一块一块来。
+	pool := bigBlocks
+	if size >= 0 && size <= smallBlock {
+		pool = smallBlocks
 	}
-	// 收下刚读到的 n 个字节：还没进卷就先攒着，攒过内联上限就进卷；进了卷就按块写。
+	cur := pool.get()
+	pend := *cur
+	sink := &blockSink{ctx: ctx, e: e, owner: owner}
+	ok := false
+	defer func() {
+		if runs, _ := sink.wait(); !ok {
+			e.release(runs)
+		}
+		pool.put(cur)
+	}()
+
 	take := func(n int) error {
 		pend = append(pend, scratch[:n]...)
-		if len(res.runs) == 0 {
-			if res.size <= inlineMax {
-				return nil
-			}
-			if err := flush(pend); err != nil {
-				return err
-			}
-			pend = pend[:0]
+		if !sink.started() && (res.size <= inlineMax || pool == smallBlocks) {
+			// 还不知道要不要进卷（没过内联上限），或者已知是小对象：先攒着，最后一起定。
 			return nil
 		}
 		for len(pend) >= volume.MaxBlock {
-			if err := flush(pend[:volume.MaxBlock]); err != nil {
+			// 先把多出来的挪到新的一块上，旧的那块才能交出去（交出去之后随时可能被写完还回池子）。
+			nx := pool.get()
+			*nx = append((*nx)[:0], pend[volume.MaxBlock:]...)
+			*cur = pend
+			t := time.Now()
+			err := sink.add(pool, cur)
+			res.slotNs += int64(time.Since(t))
+			if err != nil {
+				pool.put(nx)
 				return err
 			}
-			pend = append(pend[:0], pend[volume.MaxBlock:]...)
+			cur = nx
+			pend = *cur
 		}
 		return nil
-	}
-	// done 是流正常读完之后要做的：核对校验值，把剩下的写出去。
-	done := func() (*received, error) {
-		if err := verifyDigest(dg, chk); err != nil {
-			e.release(res.runs)
-			return nil, err
-		}
-		if len(res.runs) == 0 {
-			res.inline = append([]byte(nil), pend...)
-		} else if err := flush(pend); err != nil {
-			return nil, err
-		}
-		res.etag = hex.EncodeToString(dg.md5.Sum(nil))
-		return res, nil
 	}
 	for {
 		want := readChunk
@@ -206,17 +214,17 @@ func (e *Engine) receive(ctx context.Context, r io.Reader, size int64, chk *Chec
 				// 声明的长度收满了，还要确认流到此为止：aws-chunked 最后一片的签名排在数据后面，
 				// 要再读一下才会去核对（读出来的错误就是签名不对）；读出了别的字节说明请求体比声明的长。
 				if _, err := readOnce(r, scratch[:1]); err == nil {
-					e.release(res.runs)
 					return nil, ErrIncompleteBody
 				} else if !errors.Is(err, io.EOF) {
-					e.release(res.runs)
 					return nil, err
 				}
 				break
 			}
 			want = int(min(int64(readChunk), size-res.size))
 		}
+		t := time.Now()
 		n, err := readOnce(r, scratch[:want])
+		res.readNs += int64(time.Since(t))
 		dg.write(scratch[:n])
 		res.size += int64(n)
 		if err := take(n); err != nil {
@@ -227,16 +235,158 @@ func (e *Engine) receive(ctx context.Context, r io.Reader, size int64, chk *Chec
 		}
 		// 读不下去了。不能只看是不是 EOF：解码器会把最后一段数据和「这一片的签名不对」一起交回来。
 		if !errors.Is(err, io.EOF) {
-			e.release(res.runs)
 			return nil, err
 		}
 		if size >= 0 && res.size < size {
-			e.release(res.runs)
 			return nil, ErrIncompleteBody
 		}
-		return done()
+		break
 	}
-	return done()
+	if err := verifyDigest(dg, chk); err != nil {
+		return nil, err
+	}
+	tw := time.Now()
+	runs, err := sink.wait()
+	res.tailNs = int64(time.Since(tw))
+	if err != nil {
+		e.release(runs)
+		return nil, err
+	}
+	res.runs = runs
+	if len(res.runs) == 0 && res.size <= inlineMax {
+		res.inline = append([]byte(nil), pend...)
+	} else if len(pend) > 0 {
+		start := time.Now()
+		run, err := e.appendBlock(ctx, pend, owner)
+		res.wait += time.Since(start)
+		if err != nil {
+			e.release(res.runs)
+			res.runs = nil
+			return nil, err
+		}
+		res.runs = append(res.runs, run)
+	}
+	res.etag = hex.EncodeToString(dg.md5.Sum(nil))
+	ok = true
+	return res, nil
+}
+
+// smallBlock：已知不超过它的对象用小块缓冲。
+const smallBlock = 2 << 20
+
+// blockPool 是一摞一样大的缓冲，进卷的数据从这里拿，写完还回来，不用每个请求都重新开、清零。
+type blockPool struct {
+	n int
+	p sync.Pool
+}
+
+func newBlockPool(n int) *blockPool {
+	return &blockPool{n: n, p: sync.Pool{New: func() any {
+		b := make([]byte, 0, n)
+		return &b
+	}}}
+}
+
+func (p *blockPool) get() *[]byte  { return p.p.Get().(*[]byte) }
+func (p *blockPool) put(b *[]byte) { *b = (*b)[:0]; p.p.Put(b) }
+
+var (
+	bigBlocks   = newBlockPool(volume.MaxBlock + readChunk)
+	smallBlocks = newBlockPool(smallBlock + readChunk)
+)
+
+// maxBlocksInFlight 是一个请求最多同时有几块在写进卷。写进卷比收数据慢的时候，收数据的一方在这里等着，
+// 这样一个请求占的缓冲有上限。给到四块（32 MiB）是为了让单个大对象的上传也能把一批攒满：
+// 只给两块的话，卷里每一批只有一块，一块就得等上一块落完，单个客户端传大对象快不起来。
+const maxBlocksInFlight = 4
+
+// blockBudget 是整台机器同时在往卷里写的块数的上限（每块 8 MiB，最多占半 GB 内存）。
+// 并发的大对象上传很多的时候，大家在这里排队，谁也不会把内存吃光。
+var blockBudget = make(chan struct{}, 64)
+
+// blockSink 替一个请求把满块写进卷：add 一块就起一个协程去写，不等它落盘；wait 等全部落盘，按次序给出落在哪。
+type blockSink struct {
+	ctx   context.Context
+	e     *Engine
+	owner volume.Owner
+	slots chan struct{} // 同时在写的块数
+	wg    sync.WaitGroup
+	going []*blockJob // 每块一个，只由收数据的协程往后加，写完之后才读
+	done  bool
+	runs  []model.Run
+	err   error
+}
+
+type blockJob struct {
+	run model.Run
+	err error
+}
+
+// started：是不是已经有块在写了（或者已经写完了）。
+func (s *blockSink) started() bool { return len(s.going) > 0 }
+
+// take 拿一个名额：先拿全机的，再拿本请求的；拿不到就等，请求取消了就把缓冲还回去报错。
+func (s *blockSink) take(pool *blockPool, blk *[]byte) error {
+	if s.slots == nil {
+		s.slots = make(chan struct{}, maxBlocksInFlight)
+	}
+	select {
+	case blockBudget <- struct{}{}:
+	case <-s.ctx.Done():
+		pool.put(blk)
+		return s.ctx.Err()
+	}
+	select {
+	case s.slots <- struct{}{}:
+		return nil
+	case <-s.ctx.Done():
+		<-blockBudget
+		pool.put(blk)
+		return s.ctx.Err()
+	}
+}
+
+// give 归还一个名额。
+func (s *blockSink) give() {
+	<-s.slots
+	<-blockBudget
+}
+
+// add 交出一块：blk 指着的那块缓冲归 add，写完自动还回 pool。
+func (s *blockSink) add(pool *blockPool, blk *[]byte) error {
+	if err := s.take(pool, blk); err != nil {
+		return err
+	}
+	s.going = append(s.going, &blockJob{})
+	job := s.going[len(s.going)-1]
+	data := (*blk)[:volume.MaxBlock]
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		job.run, job.err = s.e.appendBlock(s.ctx, data, s.owner)
+		pool.put(blk)
+		s.give()
+	}()
+	return nil
+}
+
+// wait 等交出去的块都落盘，按次序给出落在哪。中途有错的回第一个错，写成了的也一并给出（调用方拿去作废）。
+// 调几次都只是第一次在等。
+func (s *blockSink) wait() ([]model.Run, error) {
+	if s.done {
+		return s.runs, s.err
+	}
+	s.wg.Wait()
+	s.done = true
+	for _, j := range s.going {
+		if j.err != nil && s.err == nil {
+			s.err = j.err
+		}
+		if j.err == nil {
+			s.runs = append(s.runs, j.run)
+		}
+	}
+	return s.runs, s.err
 }
 
 // readOnce 读一次。有的解码器会先交回 (0, nil)，这种就再要一次，要不到几次当作读不动了。
@@ -272,7 +422,7 @@ func (e *Engine) appendBlock(ctx context.Context, data []byte, owner volume.Owne
 		if err != nil {
 			return model.Run{}, err
 		}
-		if st, _ := e.vols.StatsOf(v.ID()); st.Total >= VolumeSize {
+		if v.Length() >= VolumeSize {
 			e.sealWriter(ctx)
 			continue
 		}

@@ -24,8 +24,28 @@ import (
 //
 // 第 1 步做完、第 3 步还没做的时候，落在右边那半的对象会有一小会儿写不进去（它们被归到一个还没建好的分区）。
 
-// splitEvery 是同一个分区两次量大小之间至少隔多久。
-const splitEvery = time.Minute
+// splitEvery 是同一个分区两次量大小之间至少隔多久；量一次要把整个分区读一遍，所以另外还要求
+// 自上次量过之后又写进来了足够多的东西（见 splitShards），不是到了点就量。
+const splitEvery = 5 * time.Minute
+
+// measureLeast 是离分裂线已经很近的分区，两次量大小之间至少要再写进来多少。
+const measureLeast = 32 << 20
+
+// measuredChurn 报告上一次量某个分区时它的 Churn 是多少；没量过是 0（刚重启的组 Churn 也从 0 起算，正好对得上）。
+func (e *Engine) measuredChurn(id string) int64 {
+	e.cmu.Lock()
+	defer e.cmu.Unlock()
+	return e.measured[id]
+}
+
+func (e *Engine) noteMeasured(id string, churn int64) {
+	e.cmu.Lock()
+	defer e.cmu.Unlock()
+	if e.measured == nil {
+		e.measured = map[string]int64{}
+	}
+	e.measured[id] = churn
+}
 
 // splitShards 每轮看一遍：有没有该分的区。只有本机是它的主节点时才动；一次只量一个（量要把整个分区读一遍）。
 func (e *Engine) splitShards(ctx context.Context) {
@@ -39,6 +59,12 @@ func (e *Engine) splitShards(ctx context.Context) {
 		}
 		g := e.m.Group(shardID(s))
 		if g == nil || g.Leader() != e.id {
+			continue
+		}
+		// 量一次要把整个分区读一遍，几万个内联对象就是几百 MB，不能到点就量：
+		// 离分裂线（的一半）还差多少，就等至少又写进来那么多再量；已经很近的给个下限。
+		// 2026-12-18 实测：每分钟量一次的话，根分区的主节点每分钟白读几百 MB，把盘挤满。
+		if g.Churn()-e.measuredChurn(s.ID) < max(ShardSize/2-s.Bytes, measureLeast) {
 			continue
 		}
 		if !e.measuring.CompareAndSwap(false, true) {
@@ -80,6 +106,7 @@ func (e *Engine) measureAndSplit(ctx context.Context, s model.Shard) {
 		return
 	}
 	total, keys, err := eng.Size(rng)
+	e.noteMeasured(s.ID, g.Churn())
 	if err != nil {
 		e.log.Warn("量分区大小失败", "shard", id, "err", err)
 		return

@@ -105,6 +105,9 @@ type Engine struct {
 	// tick 记着几件不用每轮做的事（放弃过期的上传、压实、分裂……）上一次是什么时候做的。
 	cmu  sync.Mutex
 	tick map[string]time.Time
+	// measured 记着上一次量各个分区大小时它的 Churn 是多少：量一次要把整个分区读一遍，
+	// 得靠它知道「自上次量过之后又写进来了多少」，够多了才再量（见 splitShards）。归 cmu 管。
+	measured map[string]int64
 	// seen 是上一轮名册里各节点的状态（离线、回来要记日志，见 noteNodeChanges）。归 cmu 管。
 	seen map[string]string
 	// measuring 说明此刻有一个分区正在被量大小（一次只量一个：量要把整个分区读一遍）。

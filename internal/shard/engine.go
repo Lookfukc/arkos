@@ -57,9 +57,11 @@ func OpenEngine(dir string, log *slog.Logger) (*Engine, error) {
 		MemTableSize:                64 << 20,
 		MemTableStopWritesThreshold: 4,
 		L0CompactionThreshold:       4,
-		MaxConcurrentCompactions:    func() int { return 4 },
-		BytesPerSync:                1 << 22,
-		Logger:                      pebbleLogger{log: log},
+		// 后台同时压实的路数。默认按核数给，这里收到 2：压实和前面的写入（卷、日志）抢的是同一块盘，
+		// 路数多了写入的尾延迟明显变长，而压实的总字节数并不会因此变少。
+		MaxConcurrentCompactions: func() int { return 2 },
+		BytesPerSync:             1 << 22,
+		Logger:                   pebbleLogger{log: log},
 	}
 	db, err := pebble.Open(dir, opts)
 	if err != nil {

@@ -2,7 +2,7 @@
 
 > 状态：设计稿，还没写代码。方向在 2026-12-17 定下，依据是同一天的业界调研（阿里 OSS、美团、Azure、Dropbox、Snowflake、CubeFS、TiKV 等，结论见第 16 节）。
 >
-> 这份文档讲的是**要做成什么样**。`cluster` 分支上现在的实现是另一套，记在 [design-cluster.md](design-cluster.md)，两边不要混着读。
+> 这份文档讲的是**要做成什么样**。`cluster` 分支上现在就是按它实现的；已经做到哪一步、哪里和设计不一样，见第 18 节。上一版（全集群一个 Raft 组、SQLite 状态机、一个对象一个块文件）的设计文档已经删掉，要看就去 git 历史里找 `docs/design-cluster.md`。
 
 先说四个词，全文都按这个意思用：
 
@@ -463,9 +463,9 @@ flowchart LR
 
 前四项只在集群第一次形成时写进设置，之后改设置，和副本数一样。
 
-## 14. 和现有代码的对应
+## 14. 旧代码的去向
 
-对外接口不变，所以 `internal/s3` 和 `internal/admin` 的大部分代码不动。核心重写集中在 `internal/store` 和 `internal/chunk`，合计约 8900 行。
+对外接口不变，所以 `internal/s3` 和 `internal/admin` 的大部分代码没动。下表是替换时旧代码的去向，已经全部做完：
 
 | 现在的 | 怎么处理 | 说明 |
 |---|---|---|
@@ -478,7 +478,7 @@ flowchart LR
 | `internal/chunk/`（整个包，1731 行） | 删，换成新包 `internal/volume` | 一个对象一个文件、按内容寻址、推块都没了。并行算摘要、带缓冲的管道这两段搬过去继续用 |
 | `internal/s3/`（2487 行） | 小改 | 对客户端不变。写对象从「先写块文件再提交」改成「把请求体交给协调器」 |
 | `internal/admin/`（3279 行） | 小改 | 用量改从对象分区取；分区和卷还没有单独的接口 |
-| `internal/config/config.go` | 没加 | 第 13 节的新配置项还没做成环境变量，现在用的是代码里的常数 |
+| `internal/config/config.go` | 没加 | 第 13 节的新配置项还没做成环境变量，现在用的是代码里的常数（见第 18 节） |
 | `web/src/pages/Nodes` | 没做 | 「分区」「卷」两个页签还没有，节点页和原来一样 |
 | `go.mod` | 换依赖 | 加上 `cockroachdb/pebble`；SQLite 驱动留着，Raft 日志库还是它 |
 
@@ -492,7 +492,7 @@ flowchart LR
 | `internal/objmeta` | 对象分区的状态机：对象、分片上传、用量、待回收清单 |
 | `internal/volume` | 卷：格式、追加、复制、释放、压实 |
 
-行为测试（对象的增删改查、分片上传、权限、配额这些）用同一套用例换引擎重跑。协议测试新增四个：分裂时并发读写、节点在写入中途被杀、释放重复送达、卷副本掉队后追上。
+行为测试（对象的增删改查、分片上传、权限、配额这些）用同一套用例换引擎重跑。协议测试做了四个：「节点在写入中途停掉又回来」「卷的副本缺一段时补齐」「分区管理器的成员变更和切分」「数据目录被占着时不能再打开」。「分裂时并发读写」「3 台加到 6 台」还没有专门的测试。
 
 ## 15. 怎么验收
 
@@ -528,8 +528,11 @@ flowchart LR
 - [美团对象存储（QCon 2025）：按桶和对象名范围分区，小记录追加进 256 MB 分区](https://qcon.infoq.cn/2025/beijing/presentation/6354)
 - [Azure 存储冗余](https://learn.microsoft.com/en-us/azure/storage/common/storage-redundancy)
 - [Dropbox Magic Pocket：块聚成 1 GB，全部副本落盘后回包](https://dropbox.tech/infrastructure/inside-the-magic-pocket)
+- [CubeFS 元数据设计：多 Raft，靠分裂扩展](https://github.com/cubefs/cubefs/blob/master/docs/source/design/metanode.md)
+- [TiKV region 大小说明](https://docs.pingcap.com/tidb/stable/tune-region-performance/)
+- [Pebble](https://github.com/cockroachdb/pebble)
 
-## 18. 实现进度（2026-12-17）
+## 18. 实现进度（2026-12-18）
 
 已经落地的：
 
@@ -545,12 +548,26 @@ flowchart LR
 | 第 2 节的目录名（`meta/kv`、`volumes/`、`node.json`、`local.db`） | 已按第 2 节现在的写法落地：`engine/`、`raft.db`、`shards/`、`vols/`；节点名记在 `node-id`，口令只从环境变量来；没有 `local.db` |
 | 第 11 节：配额先向根分区预支额度 | 没做预支。写之前读对象分区上这个桶的用量来判，所以配额是软的：几个并发上传可能一起略微超出 |
 | 第 11 节：流量统计每个节点记自己的、不进 Raft | 流量仍然经根分区复制（攒几秒批量提交），每个节点都有一份完整的 |
-| 第 12 节：控制台拆出「分区」「卷」页签 | 没做，节点页和原来一样 |
+| 第 12 节：控制台拆出「分区」「卷」页签 | 没拆页签。节点页改成按分区显示：元数据分区数、缺副本分区数、不可用分区数，每个节点一行里多了「卷占用」 |
 | 第 13 节：新增的环境变量 | 没做成配置项，现在是代码里的常数：内联 64 KiB、块 8 MiB、卷 4 GiB、分区 1 GiB 分裂、封口 1 分钟后可以压实 |
 | Raft 日志用 BoltDB | 沿用 SQLite：所有分区的日志放在一个 `raft.db` 里，按分区号分开存 |
+| 对象分区的份数跟着目标副本数走 | 不跟：目标副本数不是 1 时，节点够 3 台每个分区就留 3 份，都有投票权。只有两份又各有一票时，任何一台停了这个分区就既不能写也不能读，要等那台回来。所以 64 KiB 以内的对象（记在元数据里）在 3 台的集群里是 3 份，目标副本数只管数据卷 |
 | 分区副本和卷的均衡迁移 | 只做了「副本缺了补上」，没有为了均衡而主动迁走 |
 | 节点之间数据传输限速 | 没有限速 |
-| 第 15 节的验收 | 只做了「三节点跨节点读写一致、停一个节点仍能读」这类基本测试；「写入中途杀节点」「分裂时并发读写」「3 台加到 6 台」「回收后磁盘占用回到预期」和压测都还没做 |
-- [CubeFS 元数据设计：多 Raft，靠分裂扩展](https://github.com/cubefs/cubefs/blob/master/docs/source/design/metanode.md)
-- [TiKV region 大小说明](https://docs.pingcap.com/tidb/stable/tune-region-performance/)
-- [Pebble](https://github.com/cockroachdb/pebble)
+
+### 测试
+
+- 行为测试沿用原来那一套，换引擎重跑：`internal/s3`、`internal/admin`、`main_test.go`、`sdk/go`、`cmd/arkos-bench` 都过。
+- `internal/store`：`store_test.go`（单机走一遍建桶、内联和进卷的上传、下载、范围读、删除、分片上传、批量删除；三节点跨节点读写一致；停一个节点后仍能读、回来后追上）、`volume_test.go`（节点在写入中途停掉又回来；卷的副本中间缺一段时补齐）、`notfound_test.go`、`usage_test.go`。
+- `internal/shard/shard_test.go`：分区管理器的成员变更、切分（切分后右半边交给新分区，两边数据对得上）、单独启动的节点后来入群、数据目录被占着时不能再打开。
+
+### 第 15 节的验收对照
+
+| 验收 | 做到哪 |
+|---|---|
+| 1. 写入中途杀节点，恢复后核对已经回过成功的对象 | 做了一半：停掉一个节点后读写照常、回来后自动补齐，已经测过；「写入压测中途杀节点再逐个核对」还没做 |
+| 2. 一个写、另一个在别的节点上立刻读和列举 | 做了基本的：三节点上从任意一台读到的都是最新的；专门的并发读写交错测试没写 |
+| 3. 写到触发分裂，期间读写不报错 | 做了一半：分区管理器层面的切分测过；整条链路写到 1 GiB 自动分裂、分裂期间的并发读写没测 |
+| 4. 从 3 台加到 6 台，自动均衡 | 没做。现在只有「副本缺了补上」 |
+| 5. 写入、覆盖、删除之后磁盘占用回到预期 | 做了一半：压实本身测过（活记录搬进新卷、旧卷删掉）；整轮下来磁盘占用的核对没做 |
+| 6. 性能 | 数字见 [bench-cluster.md](bench-cluster.md) |

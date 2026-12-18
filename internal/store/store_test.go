@@ -27,6 +27,23 @@ func objectShardReady(t *testing.T, e *Engine) {
 	t.Fatalf("半分钟内没有建出第一个对象分区")
 }
 
+// waitShardCopies 等到对象分区的名单里至少有 want 个节点（后台补副本要几轮）。
+func waitShardCopies(t *testing.T, e *Engine, want int) {
+	t.Helper()
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		if list, err := e.loadShards(context.Background()); err == nil {
+			for _, s := range list {
+				if s.Kind == "object" && len(s.Replicas) >= want && s.Voters >= want {
+					return
+				}
+			}
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	t.Fatalf("一分钟内没有把对象分区补到 %d 个节点上", want)
+}
+
 // 这一组测试直接开真的引擎（真的 Raft、真的 Pebble、真的卷文件），在一个进程里起一个或三个节点，
 // 走一遍建桶、上传、下载、删除、分片上传，再看跨节点的读写和节点下线之后还能不能读。
 
@@ -372,22 +389,29 @@ func TestClusterThreeNodes(t *testing.T) {
 		same(t, n.id+" 上读到 n3 写的对象", got, small)
 	}
 
-	// 停掉 n3：另外两个节点照样读得到、写得进
-	n3.close()
-	putObj(t, n1.e, "shared", "after-n3-down", big, "application/octet-stream")
-	for _, n := range []*testNode{n1, n2} {
-		_, got := readObj(t, n.e, "shared", "after-n3-down")
-		same(t, "n3 停了之后 "+n.id+" 上读到的新对象", got, big)
-		_, got = readObj(t, n.e, "shared", "via-n3")
-		same(t, "n3 停了之后 "+n.id+" 上读到 n3 写的对象", got, small)
+	// 目标副本数是 2，但元数据分区在三台上各留一份：两份凑不出容错，见 shardCopies。等名单补满。
+	waitShardCopies(t, n2.e, 3)
+
+	// 停掉 n1：第一个分区起初就在它上面。另外两个节点照样读得到、写得进
+	n1.close()
+	putObj(t, n2.e, "shared", "after-n1-down", big, "application/octet-stream")
+	for _, n := range []*testNode{n2, n3} {
+		_, got := readObj(t, n.e, "shared", "after-n1-down")
+		same(t, "n1 停了之后 "+n.id+" 上读到的新对象", got, big)
+		_, got = readObj(t, n.e, "shared", "via-n2-small")
+		same(t, "n1 停了之后 "+n.id+" 上读到之前写的对象", got, small)
+		_, got = readObj(t, n.e, "shared", "via-n2-big")
+		same(t, "n1 停了之后 "+n.id+" 上读到之前写的大对象", got, big)
 	}
 
-	// n3 回来：它自己又能读能写
-	n3.restart(t, 2)
-	waitReady(t, n3)
-	putObj(t, n3.e, "shared", "n3-back", small, "text/plain")
-	_, got := readObj(t, n1.e, "shared", "n3-back")
-	same(t, "n3 回来之后写的对象", got, small)
+	// n1 回来：它自己又能读能写，停掉的那段时间里写的也看得到
+	n1.restart(t, 2)
+	waitReady(t, n1)
+	putObj(t, n1.e, "shared", "n1-back", small, "text/plain")
+	_, got := readObj(t, n3.e, "shared", "n1-back")
+	same(t, "n1 回来之后写的对象", got, small)
+	_, got = readObj(t, n1.e, "shared", "after-n1-down")
+	same(t, "n1 回来之后读到它停着时写的对象", got, big)
 }
 
 func TestDataDirLayout(t *testing.T) {

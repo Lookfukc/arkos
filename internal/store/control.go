@@ -36,6 +36,16 @@ const (
 	maxVoters    = 3                // 一个分区最多几个有投票权的副本
 )
 
+// shardCopies 是一个元数据分区要留在几台节点上。分区的多数派靠有投票权的副本来凑，两台凑不出容错：
+// 只有两份、又各有一票时，任何一台停了这个分区就既不能写也不能读，要等那台回来。所以只要目标副本数
+// 不是 1，节点够 3 台就留 3 份（都投票）；目标副本数只管数据卷。
+func (e *Engine) shardCopies(nodes int) int {
+	if e.Replicas() <= 1 {
+		return min(1, nodes)
+	}
+	return min(maxVoters, nodes)
+}
+
 func (e *Engine) housekeeping(ctx context.Context) {
 	for {
 		if ctx.Err() != nil {
@@ -496,10 +506,10 @@ func (e *Engine) ensureFirstShard(ctx context.Context) {
 	if err != nil || len(online) == 0 {
 		return
 	}
-	n := min(e.Replicas(), len(online))
+	n := e.shardCopies(len(online))
 	s := model.Shard{
 		ID: model.ShardID(1), Kind: model.ShardObject, Start: []byte("o"),
-		Replicas: idsOf(online[:n]), Voters: min(maxVoters, n), State: model.ShardOpening,
+		Replicas: idsOf(online[:n]), Voters: n, State: model.ShardOpening,
 	}
 	if err := proposeRoot(ctx, e, root.OpPutShard, root.ShardHead{ID: 1, S: s}, nil); err != nil {
 		e.log.Warn("建第一个分区没办成", "err", err)
@@ -614,7 +624,7 @@ func (e *Engine) repairShards(ctx context.Context) {
 		on[n.ID] = true
 	}
 	nodes, _ := e.nodeTable(ctx)
-	want := min(e.Replicas(), len(online))
+	want := e.shardCopies(len(online))
 	for _, s := range list {
 		if s.Kind != model.ShardObject || s.State != model.ShardReady {
 			continue
@@ -635,23 +645,34 @@ func (e *Engine) repairShards(ctx context.Context) {
 		}
 		changed := false
 		voters := s.Voters
-		// 人手不够就补：补进来的节点在线、手上没有这个分区。
+		// 人手不够就补：补进来的节点在线、手上没有这个分区。先加成不投票的：有投票权的副本一多，凑多数派的要求
+		// 立刻就变了，新副本还没跟上之前谁都提交不了（分区大的话要等它收完一整份快照）。
 		for countOn(s.Replicas, on) < want {
 			c := pickNodes(online, s.Replicas, 1)
 			if len(c) == 0 {
 				break
 			}
-			asVoter := countOn(s.Replicas[:voters], on) < min(maxVoters, want)
-			if err := e.m.ChangeMember(ctx, id, shard.MemberChange{Action: "add", ID: c[0].ID, Addr: c[0].Addr, Voter: asVoter}); err != nil {
+			if err := e.m.ChangeMember(ctx, id, shard.MemberChange{Action: "add", ID: c[0].ID, Addr: c[0].Addr, Voter: false}); err != nil {
 				e.log.Warn("给分区补副本没办成", "shard", id, "node", c[0].ID, "err", err)
 				break
 			}
 			s.Replicas = append(s.Replicas, c[0].ID)
-			if asVoter { // 有投票权的排在前面
-				last := len(s.Replicas) - 1
-				s.Replicas[voters], s.Replicas[last] = s.Replicas[last], s.Replicas[voters]
-				voters++
+			changed = true
+		}
+		// 不投票的副本跟上了再提成有投票权的。没跟上的时候对方会拒绝，下一轮再试。
+		for i := voters; i < len(s.Replicas) && countOn(s.Replicas[:voters], on) < min(maxVoters, want); {
+			nid := s.Replicas[i]
+			if !on[nid] || gone(nodes[nid]) || nodes[nid].Addr == "" {
+				i++
+				continue
 			}
+			if err := e.m.ChangeMember(ctx, id, shard.MemberChange{Action: "add", ID: nid, Addr: nodes[nid].Addr, Voter: true}); err != nil {
+				e.log.Debug("把副本提成有投票权的还没办成（多半是它还没跟上）", "shard", id, "node", nid, "err", err)
+				i++
+				continue
+			}
+			s.Replicas[voters], s.Replicas[i] = s.Replicas[i], s.Replicas[voters] // 有投票权的排在前面
+			voters++
 			changed = true
 		}
 		// 该换掉的摘掉：离线太久的，和正在被移出集群的。有投票权的先降成不投票的（过半数的票不能丢），再摘。

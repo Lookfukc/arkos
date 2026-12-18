@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -28,6 +29,8 @@ const (
 
 	applyTimeout = 10 * time.Second
 	waitLeader   = 10 * time.Second
+	// promoteWait 是等一个副本追上日志、再给它投票权的最长时间；没等到就报 ErrNotCaughtUp，下一轮再试。
+	promoteWait = 4 * time.Second
 	// 提交通道上同一时刻最多放在路上的批数，以及这些批的命令字节总数上限。满了就等最旧的一批，
 	// 不然一个写入洪峰会把内存吃光。
 	maxInflight      = 16
@@ -40,13 +43,25 @@ const (
 	// commitNotifyEvery 是主节点「兜底」通知从节点「提交到哪了」的间隔上限，见 openGroup 里的说明。
 	commitNotifyEvery = 5 * time.Millisecond
 
-	// snapshotInterval / snapshotThreshold 是拍快照的间隔和门槛：隔这么久、并且应用了这么多条日志之后才拍。
-	snapshotInterval  = 30 * time.Second
-	snapshotThreshold = 8192
-	// trailingLogs 是拍完快照之后还留在盘上的日志条数：新副本追日志、落后不多的副本补日志都靠它，
-	// 不够的话主节点要发整份快照。
+	// 快照只在「日志攒多了」的时候拍，不按条数定时拍。
+	//
+	// 状态机本身就在引擎里存着，快照只有两处用得上：落后的副本追不上日志时要一份、日志已经不在了要一份。
+	// 拍一次却要把整个分区读一遍再写一遍，内联对象多的分区一次就是几百 MB。库的默认做法是「离上次快照
+	// 满 8192 条、每 30 秒看一次」：几万个 20 KiB 的对象就是每半分钟三个节点各把几百 MB 读写一遍，
+	// 前面的写入全被挤慢（2026-12-18 实测：提交从 25 毫秒涨到 100 毫秒，大对象从 180 MiB/s 掉到 60）。
+	// 所以库的定时快照关掉，由 snapshotLoop 按下面的规矩拍。
+	snapshotCheckEvery = 15 * time.Second // 多久看一次「该不该拍」
+	snapshotMinEntries = 1 << 14          // 条数不到这个数不看字节数：刚起头几条大命令不急着拍
+	snapshotBytes      = 512 << 20        // 自上次快照以来日志攒到这么多就拍
+	snapshotMaxEntries = 1 << 20          // 条数到了也拍：重启回放日志的时间要有个上限
+	// trailingLogs 是拍完快照之后还留在盘上的日志条数：落后不多的副本补日志靠它，不够的话要发整份快照。
 	trailingLogs = 10240
 )
+
+// Churn 报告本机打开这个组以来应用过的命令一共多少字节。它只增不减：删除、覆盖也照算，所以它不等于分区的
+// 大小，只能当「这里写过了多少东西」用。量一个分区的大小要把整个分区读一遍，就得靠它来省着量
+// （见 store 的 splitShards）；拍快照也按它来定（见 snapshotLoop）。
+func (g *Group) Churn() int64 { return g.churn.Load() }
 
 // Applier 是一个分区的状态机：在开着的事务里应用一条命令。
 //
@@ -121,6 +136,15 @@ type Group struct {
 	applied atomic.Uint64 // 本机已经应用到的日志位置
 	waited  time.Duration // 最近一条日志在「等它落盘」上花了多久；只有应用协程读写，慢日志用
 
+	// done 关掉的时候通知这个组自己的后台循环（snapshotLoop）退出；closeOnce 保证它只关一次。
+	done      chan struct{}
+	closeOnce sync.Once
+	// churn 是本机打开这个组以来应用过的命令字节总数。churnAtSnap 是最近一次拍快照时它是多少，
+	// snapIndex 是那份快照标的位置：下次该不该拍，看的就是「从那儿到现在攒了多少」（见 shouldSnapshot）。
+	churn       atomic.Int64
+	churnAtSnap atomic.Int64
+	snapIndex   atomic.Uint64
+
 	// restoring 为真时引擎里这段范围正在被快照整体替换，新的读请求先等一等。
 	restoring atomic.Bool
 	// halting 为真时状态机已经停机（进程正在退出），之后的日志一律不再应用。
@@ -162,7 +186,7 @@ func (m *Manager) openGroup(rng Range) (g *Group, err error) {
 			return nil, err
 		}
 	}
-	g = &Group{m: m, applier: applier, dir: dir, appliedCh: make(chan struct{}), log: m.log.With("shard", rng.ID)}
+	g = &Group{m: m, applier: applier, dir: dir, appliedCh: make(chan struct{}), done: make(chan struct{}), log: m.log.With("shard", rng.ID)}
 	g.rng.Store(&rng)
 	g.rs = shardLogStore{s: m.logs, id: rng.ID}
 	defer func() {
@@ -193,13 +217,15 @@ func (m *Manager) openGroup(rng Range) (g *Group, err error) {
 	// 启动时不从快照恢复：状态机自己记着「应用到了哪」，并且和命令写在同一个批次里，重启后还在。
 	// 库仍然会把「应用到了哪」对到快照的位置上，只重放快照之后的日志（见 reconcile）。
 	conf.NoSnapshotRestoreOnStart = true
-	conf.SnapshotInterval = snapshotInterval
-	conf.SnapshotThreshold = snapshotThreshold
+	// 库自己的定时快照关掉：门槛抬到到不了，什么时候拍由 snapshotLoop 说了算。
+	conf.SnapshotInterval = time.Hour
+	conf.SnapshotThreshold = math.MaxUint64
 	conf.TrailingLogs = trailingLogs
 	if g.r, err = raft.NewRaft(conf, &groupFSM{g: g}, g.rs, g.rs, g.snaps, g.net); err != nil {
 		g.close()
 		return nil, err
 	}
+	go g.snapshotLoop()
 	return g, nil
 }
 
@@ -214,6 +240,7 @@ func (g *Group) reconcile() error {
 	var latest *raft.SnapshotMeta
 	if len(snaps) > 0 {
 		latest = snaps[0]
+		g.snapIndex.Store(latest.Index)
 	}
 	// 上一次恢复做到一半就崩溃了：引擎里这段范围的数据不可信，对着快照文件重来一遍。
 	if target := g.m.eng.Restoring(id); target != 0 {
@@ -260,6 +287,7 @@ func (g *Group) loadSnapshot(meta *raft.SnapshotMeta) error {
 }
 
 func (g *Group) close() {
+	g.closeOnce.Do(func() { close(g.done) }) // 先让后台循环收手，再停 Raft
 	if g.r != nil {
 		if f := g.r.Shutdown(); f != nil {
 			_ = f.Error()
@@ -587,6 +615,7 @@ func (g *Group) applyLog(index uint64, cmd *model.Command) []*model.Outcome {
 		g.halt(fmt.Errorf("状态机提交日志 %d 失败，本副本已经不可信: %w", index, err))
 		return []*model.Outcome{halted}
 	}
+	g.churn.Add(int64(len(cmd.Head) + len(cmd.Data)))
 	if end := tx.Resized(); len(end) != 0 {
 		nr := g.Range()
 		nr.End = append([]byte(nil), end...)
@@ -610,6 +639,53 @@ func (g *Group) halt(err error) {
 }
 
 // ---- 快照与恢复 ----
+
+// snapshotLoop 隔一阵看一眼该不该拍快照，该拍就拍。每个副本各拍各的，用不着和主节点对表：
+// 要不要拍看的是自己手里的日志。
+func (g *Group) snapshotLoop() {
+	t := time.NewTicker(snapshotCheckEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-g.done:
+			return
+		case <-t.C:
+		}
+		if g.halting.Load() || !g.shouldSnapshot() {
+			continue
+		}
+		t0 := time.Now()
+		f := g.r.Snapshot()
+		err := f.Error()
+		if err == nil {
+			if meta, r, oerr := f.Open(); oerr == nil {
+				_ = r.Close()
+				g.snapIndex.Store(meta.Index)
+				g.churnAtSnap.Store(g.churn.Load())
+				g.log.Info("分区拍了快照", "index", meta.Index, "bytes", meta.Size, "ms", time.Since(t0).Milliseconds())
+			} else {
+				err = oerr
+			}
+		}
+		if err != nil && !errors.Is(err, raft.ErrNothingNewToSnapshot) {
+			g.log.Warn("拍快照失败", "err", err)
+		}
+	}
+}
+
+// shouldSnapshot 说明现在该不该拍：离上一份快照日志不够长就不拍；够长了再看字节数——内联对象多的分区
+// 几万条就攒了几百 MB，只有元数据的分区几万条才几 MB，按同一个条数一刀切不合理。条数另有一个上限，
+// 不然只有元数据的分区会一直不拍，重启回放日志没完。
+func (g *Group) shouldSnapshot() bool {
+	delta := g.r.LastIndex() - g.snapIndex.Load()
+	if delta < snapshotMinEntries {
+		return false
+	}
+	if delta >= snapshotMaxEntries {
+		return true
+	}
+	return g.churn.Load()-g.churnAtSnap.Load() >= snapshotBytes
+}
 
 // Snapshot 不在这里导出：它在状态机线程上执行，导出期间新日志应用不了，读请求的对齐也跟着等。
 // 这里只交出一个句柄，真正的导出放到 Persist 里做，那是 Raft 库另起的协程。
@@ -875,6 +951,13 @@ func (g *Group) changeMember(ch MemberChange, timeout time.Duration) error {
 	switch ch.Action {
 	case "add":
 		if ch.Voter {
+			// 不投票的副本要提成有投票权的，先确认它把日志追上了
+			ctx, cancel := context.WithTimeout(context.Background(), promoteWait+2*time.Second)
+			err := g.awaitCaughtUp(ctx, ch.ID, ch.Addr)
+			cancel()
+			if err != nil {
+				return err
+			}
 			fut = g.r.AddVoter(id, addr, 0, timeout)
 		} else {
 			fut = g.r.AddNonvoter(id, addr, 0, timeout)
@@ -890,4 +973,29 @@ func (g *Group) changeMember(ch MemberChange, timeout time.Duration) error {
 		return unavailable(err)
 	}
 	return nil
+}
+
+// ErrNotCaughtUp：要提成的副本还没把日志追上，过一会儿再试。
+var ErrNotCaughtUp = errors.New("replica has not caught up yet")
+
+// awaitCaughtUp 等一个不投票的副本把日志追上。投票权一给，凑多数派就要算上它：它要是还没跟上
+// （组还没打开、快照还在收），主节点什么都提交不了，还会因为凑不齐多数派下台，之后谁都选不上。
+// 它应用到的位置差不多贴着本机的最后一条日志才算跟上（差着的那些是正在路上、还没来得及应用的；
+// 真没跟上的要落后成千上万条，还在收快照的时候更是差着整个分区）。
+func (g *Group) awaitCaughtUp(ctx context.Context, _ string, addr string) error {
+	deadline := time.Now().Add(promoteWait)
+	for addr != "" {
+		var st Status
+		if err := g.m.get(ctx, addr, fmt.Sprintf("/v1/shard/%d/status", g.ID()), &st); err == nil && st.Applied+256 >= g.r.LastIndex() {
+			return nil
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return ErrNotCaughtUp
 }
