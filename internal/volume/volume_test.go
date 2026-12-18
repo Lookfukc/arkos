@@ -26,7 +26,11 @@ type peer struct {
 // mount 起一个节点：数据目录是 dir，卷的接口挂在一个测试用的 HTTP 服务上。
 func mount(t *testing.T, dir, name string, bad func(vol, addr string)) *peer {
 	t.Helper()
-	s, err := Open(dir, name, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, bad)
+	var out io.Writer = io.Discard
+	if os.Getenv("ARKOS_TEST_LOG") != "" {
+		out = os.Stderr
+	}
+	s, err := Open(dir, name, slog.New(slog.NewTextHandler(out, nil)), nil, bad)
 	if err != nil {
 		t.Fatal(err)
 	}

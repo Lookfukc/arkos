@@ -11,15 +11,20 @@ export interface ClusterNode {
   voter: boolean;
   diskTotal: number;
   diskFree: number;
-  chunkBytes: number;
+  volBytes: number;
   isSelf: boolean;
   isLeader: boolean;
 }
 
 export interface ClusterHealth {
-  totalChunks: number;
+  total: number;
+  online: number;
+  leader: string;
+  replicas: number;
+  shards: number;
   underReplicated: number;
   unavailable: number;
+  volumes: number;
 }
 
 export interface ClusterInfo {

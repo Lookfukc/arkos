@@ -78,7 +78,7 @@ const Nodes: React.FC = () => {
 
   const nodes = info?.nodes ?? [];
   const onlineCount = nodes.filter((n) => n.status === "online").length;
-  const health = info?.health ?? { totalChunks: 0, underReplicated: 0, unavailable: 0 };
+  const health = info?.health ?? { shards: 0, volumes: 0, underReplicated: 0, unavailable: 0 };
 
   const statusTag = (status: string) => {
     if (status === "online") return <Tag color="success">{t("在线")}</Tag>;
@@ -128,9 +128,9 @@ const Nodes: React.FC = () => {
       ),
     },
     {
-      title: t("数据块占用"),
-      dataIndex: "chunkBytes",
-      key: "chunkBytes",
+      title: t("卷占用"),
+      dataIndex: "volBytes",
+      key: "volBytes",
       render: (bytes: number) => formatSize(bytes || 0),
     },
     {
@@ -185,7 +185,7 @@ const Nodes: React.FC = () => {
         <Alert
           type="error"
           showIcon
-          message={t("当前有 {n} 个数据块没有任何在线副本，相关对象暂时无法读取", {
+          message={t("当前有 {n} 个分区没有任何在线副本，这些分区里的对象暂时读写不了", {
             n: health.unavailable,
           })}
         />
@@ -203,13 +203,13 @@ const Nodes: React.FC = () => {
         </Col>
         <Col xs={24} sm={12} md={6}>
           <Card size="small">
-            <Statistic title={t("数据块总数")} value={health.totalChunks} />
+            <Statistic title={t("元数据分区数")} value={health.shards} />
           </Card>
         </Col>
         <Col xs={24} sm={12} md={6}>
           <Card size="small">
             <Statistic
-              title={t("缺副本块数")}
+              title={t("缺副本分区数")}
               value={health.underReplicated}
               valueStyle={health.underReplicated > 0 ? { color: "#d48806" } : undefined}
             />
@@ -218,7 +218,7 @@ const Nodes: React.FC = () => {
         <Col xs={24} sm={12} md={6}>
           <Card size="small">
             <Statistic
-              title={t("不可用块数")}
+              title={t("不可用分区数")}
               value={health.unavailable}
               valueStyle={health.unavailable > 0 ? { color: "#cf1322" } : undefined}
             />

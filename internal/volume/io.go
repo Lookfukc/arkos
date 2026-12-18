@@ -1,6 +1,7 @@
 package volume
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -33,12 +34,32 @@ func (e *staleErr) Error() string {
 
 func (e *staleErr) Unwrap() error { return ErrStale }
 
-// push 把一条记录推给一个副本。
-func (s *Store) push(ctx context.Context, addr, vol string, seq uint64, data []byte) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/v1/vol/"+vol+"/append?n="+strconv.FormatUint(seq, 10), bytes.NewReader(data))
+// countingReader 数一下从请求体里读出了多少字节、读的时候出没出错。
+type countingReader struct {
+	r   io.Reader
+	n   int64
+	err error
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	if err != nil && c.err == nil {
+		c.err = err
+	}
+	return n, err
+}
+
+// pushStream 把一串记录（记录头 + 数据，一条接一条）整个推给一个副本，一次请求。
+// body 读出来正好 length 个字节。副本回 409 说明它比这一串的头一条少了几条。
+func (s *Store) pushStream(ctx context.Context, addr, vol string, body io.Reader, length int64) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/v1/vol/"+vol+"/append", nil)
 	if err != nil {
 		return err
 	}
+	count := &countingReader{r: body}
+	req.Body = io.NopCloser(count)
+	req.ContentLength = length
 	req.Header.Set("Content-Type", "application/octet-stream")
 	if s.sign != nil {
 		s.sign(req)
@@ -48,19 +69,74 @@ func (s *Store) push(ctx context.Context, addr, vol string, seq uint64, data []b
 		return err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode != http.StatusConflict && count.n != length {
+			s.log.Warn("推给副本的字节不够", "vol", vol, "node", addr, "应有", length, "读了", count.n, "读出错", count.err)
+		}
 		if resp.StatusCode == http.StatusConflict {
 			var reply struct {
 				At uint64 `json:"at"`
 			}
-			_ = json.Unmarshal(body, &reply)
+			_ = json.Unmarshal(b, &reply)
 			return &staleErr{at: reply.At, addr: addr}
 		}
-		return fmt.Errorf("副本 %s 回 %d: %s", addr, resp.StatusCode, strings.TrimSpace(string(body)))
+		return fmt.Errorf("副本 %s 回 %d: %s", addr, resp.StatusCode, strings.TrimSpace(string(b)))
 	}
 	return nil
 }
+
+// fill 把卷里第 from 条起、第 to 条之前（不含）的记录连成一串推给 addr。它们在文件里是连着的一段，
+// 所以直接按文件里的那一段推。to 是本机现在的条数时，一直推到文件末尾（之后新写的推不到，下一次会补）。
+// 要补的几条可能还没公布（见 finish）：等它公布了再推。
+func (s *Store) fill(ctx context.Context, addr, vol string, from, to uint64) error {
+	v, ok := s.get(vol)
+	if !ok {
+		return ErrGone
+	}
+	var a, b int64
+	for {
+		v.mu.Lock()
+		last := uint64(len(v.starts))
+		if from >= to || (to > last && !v.flusher && len(v.queue) == 0 && len(v.syncQ) == 0) {
+			// 要补的那几条本机没有，也没有哪一批落完之后会有。
+			v.mu.Unlock()
+			return ErrGone
+		}
+		if to <= last {
+			a = v.starts[from]
+			b = v.n
+			if to < last {
+				b = v.starts[to]
+			}
+			v.mu.Unlock()
+			break
+		}
+		v.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Millisecond):
+		}
+	}
+	return s.pushStream(ctx, addr, vol, io.NewSectionReader(v.f, a, b-a), b-a)
+}
+
+// catchUp 把卷里第 from 条起、到现在的记录推给 addr（整卷重新拷完之后把差的这一截补上）。
+func (s *Store) catchUp(ctx context.Context, addr, vol string, from uint64) error {
+	v, ok := s.get(vol)
+	if !ok {
+		return ErrGone
+	}
+	cur := v.nextSeq()
+	if from >= cur {
+		return nil
+	}
+	return s.fill(ctx, addr, vol, from, cur)
+}
+
+// maxFill 是一次最多给副本补多少条。缺得更多就不补了：让这个副本整卷重新拷更划算。
+const maxFill = 8192
 
 // Read 取一段数据：本机有就读本机，没有就从给出地址的节点里找一个读。读出来核对校验值。
 func (s *Store) Read(ctx context.Context, run model.Run, others []string) ([]byte, error) {
@@ -106,9 +182,11 @@ func (s *Store) Read(ctx context.Context, run model.Run, others []string) ([]byt
 
 // Read 取卷里的一条记录并核对校验值。
 func (v *Vol) Read(off, l int64) ([]byte, error) {
+	// 只在看边界的时候拿锁：读文件的时候不拿着，落盘的期间读不被挡住。
 	v.mu.Lock()
-	defer v.mu.Unlock()
-	if off < HeaderSize || l <= 0 || off+l > v.n {
+	n := v.n
+	v.mu.Unlock()
+	if off < HeaderSize || l <= 0 || off+l > n {
 		return nil, ErrGone
 	}
 	var h [HeaderSize]byte
@@ -327,25 +405,16 @@ func (s *Store) Bytes() int64 {
 
 // ---- 别的节点来访问本机这一份 ----
 
-const maxBody = MaxBlock + 1
+// maxBatch 是一次推给副本的请求体最多多大。
+const maxBatch = 1 << 30
 
-// HandleAppend：POST /v1/vol/{id}/append?n=序号，请求体是这条记录的数据。
-// 序号比本机期望的大：本机少了一条，回 409（主副本会不再给本机推）。
-// 序号比期望的小：这条早写过了，回 200。
+// HandleAppend：POST /v1/vol/{id}/append，请求体是一串记录（记录头 + 数据，一条接一条），接在本机这一份的后面。
+// 推来的第一条比本机等着的那条靠后：本机中间缺了，回 409 并说出本机到第几条了（主副本会把缺的补来）。
+// 开头几条本机早有了（重发的）：跳过，不算错。
 func (s *Store) HandleAppend(w http.ResponseWriter, r *http.Request) {
 	vol := pathVol(r)
-	seq, err := strconv.ParseUint(r.URL.Query().Get("n"), 10, 64)
-	if err != nil || vol == "" {
-		writeErr(w, http.StatusBadRequest, errors.New("卷号或序号不对"))
-		return
-	}
-	data, err := io.ReadAll(io.LimitReader(r.Body, maxBody))
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
-		return
-	}
-	if len(data) == 0 || len(data) > MaxBlock {
-		writeErr(w, http.StatusBadRequest, errors.New("一条记录的长度要在 1 到 8 MiB 之间"))
+	if vol == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("卷号没给"))
 		return
 	}
 	v, err := s.open(vol)
@@ -353,11 +422,50 @@ func (s *Store) HandleAppend(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	off, err := v.AppendLocal(seq, data)
+	deadline := time.Now().Add(turnWait)
+	// 整批收完才落一次盘；写的时候占着 wmu，落盘在 wmu 外面：上一批还在落的时候，下一批就可以先写进来。
+	// 落完了才回话，所以对方收到回话时这一批一定在盘上（见 smu：落盘一次来一个，后一次把前面的也带下去）。
+	// 次序由主副本保证（一批接一批推，前面的先发）；前后两批同时在路上时后一批可能先到，那就先等一等（见 waitForTurn）。
+	br := bufio.NewReaderSize(http.MaxBytesReader(w, r.Body, maxBatch), 64<<10)
+	pos, err := firstPos(br)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	stale := false
+	for {
+		v.wmu.Lock()
+		if pos <= v.length() {
+			break
+		}
+		v.wmu.Unlock()
+		// 轮到本机等着的那一条才写。还没轮到：排在前面那一批多半还在路上，等它写完。
+		if time.Now().After(deadline) {
+			stale = true
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if stale {
+		// 等到头还没来，是真的中间缺了：之后推来的都会对不上。记下来（等控制循环整卷重新拷），
+		// 同时告诉对方本机到第几条了：对方是主副本的话，它会把缺的补推过来。
+		s.markBehind(vol)
+		s.log.Warn("副本缺了一段", "vol", vol, "from", r.RemoteAddr, "have", v.length(), "want", pos, "seq", v.nextSeq())
+		writeJSON(w, http.StatusConflict, map[string]any{"error": ErrStale.Error(), "at": v.nextSeq()})
+		return
+	}
+	n, err := v.appendStream(br)
+	v.wmu.Unlock()
+	if err == nil {
+		v.smu.Lock()
+		err = v.SyncFile()
+		v.smu.Unlock()
+	}
+	if err != nil && !errors.Is(err, ErrStale) {
+		s.log.Warn("收下推来的记录没成", "vol", vol, "err", err, "from", r.RemoteAddr, "seq", v.nextSeq())
+	}
 	if err != nil {
 		if errors.Is(err, ErrStale) {
-			// 中间缺了一条：之后推来的都会对不上。记下来（等控制循环整卷重新拷），
-			// 同时告诉对方本机到第几条了：对方是主副本的话，它会把缺的补推过来。
 			s.markBehind(vol)
 			writeJSON(w, http.StatusConflict, map[string]any{"error": ErrStale.Error(), "at": v.nextSeq()})
 			return
@@ -365,15 +473,28 @@ func (s *Store) HandleAppend(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, statusOf(err), err)
 		return
 	}
-	// 这条接上了：本机之前缺的那一段已经被补上了。
+	// 接上了：本机之前缺的那一段已经被补上了。
 	s.clearBehind(vol)
-	writeJSON(w, http.StatusOK, map[string]any{"off": off, "seq": v.nextSeq()})
+	writeJSON(w, http.StatusOK, map[string]any{"count": n, "seq": v.nextSeq()})
 }
 
-func (v *Vol) nextSeq() uint64 {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return v.seq
+// turnWait 是副本等「排在前面那一批」最多等多久。
+const turnWait = 2 * time.Second
+
+// firstPos 看请求体里头一条记录的记录头，算出它的记录头在文件里的位置。请求体是空的回 io.EOF；
+// 记录头认不出来回 -1（不挡着往下走，由 appendStream 报错）。
+func firstPos(br *bufio.Reader) (int64, error) {
+	h, err := br.Peek(HeaderSize)
+	if err != nil {
+		if errors.Is(err, io.EOF) && len(h) == 0 {
+			return 0, io.EOF
+		}
+		return 0, err
+	}
+	if h[0] != 'A' || h[1] != 'R' {
+		return -1, nil
+	}
+	return int64(binary.BigEndian.Uint64(h[8:16])) - HeaderSize, nil
 }
 
 // HandleRead：GET /v1/vol/{id}/read?off=&len=
@@ -604,75 +725,6 @@ func (s *Store) HandleCaught(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-// catchUp 把卷里第 from 条起（含）到现在的记录依次推给 addr。期间不让别的记录插进来，
-// 这样推完的时候副本和本机是齐的。
-func (s *Store) catchUp(ctx context.Context, addr, vol string, from uint64) error {
-	v, ok := s.get(vol)
-	if !ok {
-		return ErrGone
-	}
-	v.wmu.Lock()
-	defer v.wmu.Unlock()
-	cur := v.nextSeq()
-	if from >= cur {
-		return nil
-	}
-	return s.fill(ctx, addr, vol, from, cur)
-}
-
-// maxFill 是一次最多给副本补多少条。缺得更多就不补了：让这个副本整卷重新拷更划算。
-const maxFill = 256
-
-// fill 把卷里第 from 条起、第 to 条之前（不含）的记录依次推给 addr。
-// 调用的时候要拿着这个卷的写锁（Append 和 catchUp 里都是），这样补的期间文件尾不会再长。
-func (s *Store) fill(ctx context.Context, addr, vol string, from, to uint64) error {
-	v, ok := s.get(vol)
-	if !ok {
-		return ErrGone
-	}
-	off := int64(0)
-	// 先数到第 from 条记录的位置：一条接一条，每条的长度写在它自己的记录头里。
-	for seq := uint64(1); seq < from; seq++ {
-		l, err := v.recordLen(off)
-		if err != nil {
-			return err
-		}
-		off += HeaderSize + l
-	}
-	for seq := from; seq < to; seq++ {
-		l, err := v.recordLen(off)
-		if err != nil {
-			return err
-		}
-		data, err := v.Read(off+HeaderSize, l)
-		if err != nil {
-			return err
-		}
-		if err := s.push(ctx, addr, vol, seq, data); err != nil {
-			return err
-		}
-		off += HeaderSize + l
-	}
-	return nil
-}
-
-// recordLen 读出 off 这个位置上记录头里写的长度。
-func (v *Vol) recordLen(off int64) (int64, error) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if off+HeaderSize > v.n {
-		return 0, ErrGone
-	}
-	var h [HeaderSize]byte
-	if _, err := v.f.ReadAt(h[:], off); err != nil {
-		return 0, err
-	}
-	if h[0] != 'A' || h[1] != 'R' || int64(binary.BigEndian.Uint64(h[8:16])) != off+HeaderSize {
-		return 0, ErrCorrupt
-	}
-	return int64(binary.BigEndian.Uint64(h[16:24])), nil
 }
 
 // Register 把卷的几个接口挂到内部端口上。

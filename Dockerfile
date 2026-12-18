@@ -47,7 +47,7 @@ LABEL org.opencontainers.image.title="arkos" \
 COPY --from=build /out/arkos /arkos
 # 数据目录预先建好并交给运行账号；挂载卷进来时沿用这个属主
 COPY --from=build --chown=1000:1000 /out/data /data
-# SQLite 排序量大、整理库时会写临时文件。镜像里没有 /tmp，这里建一个给运行账号，并告诉 SQLite 临时文件放这儿
+# Raft 日志库是 SQLite，回填时会写临时文件。镜像里没有 /tmp，这里建一个给运行账号，并告诉 SQLite 临时文件放这儿
 COPY --from=build --chown=1000:1000 /out/tmp /tmp
 USER 1000:1000
 # 运行时能设的环境变量见 README 的「配置」。下面三个是镜像里的默认值，都可以在启动容器时覆盖。

@@ -193,9 +193,6 @@ func (s *Store) open(id string) (*Vol, error) {
 		return nil, err
 	}
 	v := &Vol{id: id, f: f, void: map[int64]int64{}, bad: map[string]bool{}}
-	v.idle.L = &v.mu
-	v.order.L = &v.mu
-	v.arrive.L = &v.mu
 	if err := v.load(); err != nil {
 		f.Close()
 		return nil, err
@@ -227,10 +224,15 @@ type Vol struct {
 	id string
 	f  *os.File
 
-	// wmu 让副本这一头一次只收一批（见 appendStream）；主副本那一头一批一批往外写靠 flushing。
+	// wmu 让这个文件上同一时刻只有一个在写：主副本那一头写一批（见 writeBatch）、
+	// 副本那一头收一批（见 appendStream），都要先拿到它。写是按次序一个接一个的，
+	// 所以落在文件里的记录永远是连着的、不留洞。
 	wmu sync.Mutex
+	// smu 让落盘一次来一个：副本那一头前后两批挨着写进来时，后一批的落盘等前一批落完再发
+	// （前一次落盘常常已经把后一批的数据一并带下去了，后一次很快）。
+	smu sync.Mutex
 	mu  sync.Mutex
-	n   int64           // 文件里完好记录的总长度
+	n   int64           // 文件里完好记录的总长度（主副本那一头：公布了的，见 finish）
 	seq uint64          // 下一条记录的序号（第几条），也就是已经有了几条
 	bad map[string]bool // 主副本用：哪些副本跟不上了，不再给它们推
 	// void 是作废清单：偏移 → 长度。只在本机内存里，启动时从 <卷号>.void 读回来。
@@ -238,19 +240,23 @@ type Vol struct {
 	// starts 是每条记录的记录头在文件里的位置：给缺了的副本补记录时按序号找位置用。
 	starts []int64
 
-	// 攒批（主副本那一头）。同时来的写入先排队，由第一个到的协程合成一批写出本机、推给副本，
-	// 一批只落一次盘。排队期间位置已经定好了（见 enqueue），落的顺序就是排队的顺序。
-	// 排队的 + 正在落的那一批里的，位置都不许撞：enqueue 按下面的仨数顺下来。
-	queue    []*pending
-	queued   int64 // 还在排队里的记录一共占多少字节（含记录头）
-	pend     int64 // 已经拿去落、还没公布的那几批占多少字节（含记录头）
-	pendN    int   // 那几批里有几条记录
-	dead     error // 本机写坏了：这个卷不再收写入，换一个卷
-	flusher  bool  // 有协程在负责从队里拿批次
-	inflight int   // 正在落的批数（不超过 maxInFlight）
-	// idle：有一批落完了，叫等着的取批协程再看一眼。order：前面那批公布了，叫后面的按次序公布。
-	// arrive：又有记录排进队了，叫正在攒批的那一个再看一眼。
-	idle, order, arrive sync.Cond
+	// 攒批（主副本那一头）。同时来的写入先排队，由第一个到的协程合成一批写出本机、推给副本。
+	// 排队期间位置已经定好了（见 enqueue）：排在「已经公布的 + 拿出去还没公布的 + 排在前面的」后面。
+	queue   []*pending
+	queued  int64 // 还在排队里的记录一共占多少字节（含记录头）
+	pend    int64 // 已经拿出去、还没公布的那几批一共占多少字节（含记录头）
+	pendN   int   // 那几批里有几条记录
+	dead    error // 本机写坏了：这个卷不再收写入，换一个卷
+	flusher bool  // 有协程在负责从队里拿批次
+	// syncQ 是已经写出本机、等着落盘公布的批次，按次序排着；syncing 说明 syncLoop 正在跑（见 handOff）。
+	syncQ   []*flushItem
+	syncing bool
+	// pushQ 是已经写出本机、等着推给某个副本的批次（每个副本一队，按次序排着）；pushing 说明那个副本的 pushLoop 正在跑。
+	pushQ   map[string][]*flushItem
+	pushing map[string]bool
+
+	pre   int64 // 已经在盘上占好位置的那一段的末尾（不改变文件长度）；写的时候不用现分块
+	noPre bool  // 这块盘不支持预先占位置，别一次次白试
 }
 
 // pending 是一条排着队等落盘的记录。done 关闭时 err、failed 已经填好。
@@ -379,6 +385,7 @@ func (v *Vol) AppendLocal(seq uint64, data []byte) (off int64, err error) {
 		return 0, ErrStale
 	}
 	off = v.n + HeaderSize
+	v.reserve(v.n + HeaderSize + int64(len(data)))
 	var h [HeaderSize]byte
 	putHeader(h[:], off, int64(len(data)), Crc(data))
 	if _, err = v.f.WriteAt(h[:], v.n); err != nil {
@@ -393,7 +400,21 @@ func (v *Vol) AppendLocal(seq uint64, data []byte) (off int64, err error) {
 }
 
 // SyncFile 把本机这一份里已经写进去的落到盘上。
-func (v *Vol) SyncFile() error { return v.f.Sync() }
+func (v *Vol) SyncFile() error { return syncData(v.f) }
+
+// reserve 保证从文件开头到 end 这一段在盘上占好了位置，一次多占一段，免得每回落盘都要现分块。
+// 占位置不改变文件长度：没写过的那一段读出来是零，打开时照样按记录头一段一段地认，不会当成数据。
+// 调用的一方持着 wmu（主副本那一头）或 v.mu（副本那一头）。
+func (v *Vol) reserve(end int64) {
+	if v.noPre || end <= v.pre {
+		return
+	}
+	if err := keepSize(v.f, end+prealloc); err != nil {
+		v.noPre = true // 这块盘不支持就算了，照常写、照常落盘，只是慢一些
+		return
+	}
+	v.pre = end + prealloc
+}
 
 // Get 给出本机的一个卷；本机没有时 ok 为假。
 func (s *Store) Get(id string) (*Vol, bool) { return s.get(id) }
@@ -404,12 +425,21 @@ var volTrace = os.Getenv("ARKOS_TRACE") != ""
 // pushTimeout 是一批记录推给副本最多等多久（含对方落盘）。
 const pushTimeout = 2 * time.Minute
 
+const (
+	// batchCap 是一批最多带多少数据（至少带一条）。排着的再多也分几批走：一批推给副本是一个请求，
+	// 太大了后面排进来的要等它整个推完。
+	batchCap = 64 << 20
+	// prealloc：一次在盘上占好 64 MiB，够写好几批。
+	prealloc = 64 << 20
+)
+
 // Append 往卷里写一条数据（不超过 MaxBlock），返回它在卷里的位置。
 // replicas 是其余副本的内部地址（不含本机）。全部副本都落了盘才算写进去；
 // 有副本没写成的，返回时一并说出是哪些（这些数据在其余副本上已经有了，位置是有效的）。
 //
-// 同时来的写入是攒成批落的：先排队的先写，第一个到的协程把当时排着的这一批一起写出本机、
-// 只落一次盘，并且整批推给每个副本（副本那边也只落一次盘）。所以同时来的写入越多，每次落盘摊到的写入越多。
+// 同时来的写入是攒成批落的：先排队的先写，排着的一批一起写出本机；落盘和推给副本在后面按次序做，
+// 排在那儿的几批一次落盘、并成一个请求推给每个副本（副本那边一个请求也只落一次盘）。
+// 落盘跟不上的时候写入不会停下来干等：下一批照常往外写（见 flushAll）。
 // 一直等到这条记录落完才回，ctx 取消了也等：data 在这之前不能让调用方拿回去改。
 func (s *Store) Append(_ context.Context, vol string, replicas []string, data []byte) (model.Run, []string, error) {
 	if len(data) == 0 || len(data) > MaxBlock {
@@ -420,7 +450,7 @@ func (s *Store) Append(_ context.Context, vol string, replicas []string, data []
 		return model.Run{}, nil, fmt.Errorf("%w: 卷 %s 不在本机", ErrGone, vol)
 	}
 	p := v.enqueue(data)
-	// 第一个到的负责落盘，其余的只等结果。
+	// 第一个到的负责往外写，其余的只等结果。
 	if v.takeFlush() {
 		s.flushAll(v, replicas)
 	}
@@ -431,8 +461,8 @@ func (s *Store) Append(_ context.Context, vol string, replicas []string, data []
 	return model.Run{Vol: vol, Off: p.off, Len: int64(len(p.data)), Crc: Crc(p.data)}, p.failed, nil
 }
 
-// enqueue 把一条记录排进队，定下它的序号和位置：接在「已经落下的 + 正在落的那一批 + 排在前面的」后面。
-// 落盘的顺序就是排队的顺序，所以推给每个副本的次序和本机写进去的次序一样。
+// enqueue 把一条记录排进队，定下它的序号和位置：接在「已经公布的 + 拿出去还没公布的 + 排在前面的」后面。
+// 往外写的顺序就是排队的顺序，所以本机写进去的次序、推给每个副本的次序都是这个次序。
 func (v *Vol) enqueue(data []byte) *pending {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -447,7 +477,6 @@ func (v *Vol) enqueue(data []byte) *pending {
 	}
 	v.queue = append(v.queue, p)
 	v.queued += HeaderSize + int64(len(data))
-	v.arrive.Signal()
 	return p
 }
 
@@ -457,7 +486,9 @@ var closedCh = func() chan struct{} {
 	return c
 }()
 
-// takeFlush 试着当「落盘的那一个」：已经有协程在落就返回假（它落完手上这批，会把后来排进来的接着落）。
+var errNoPrealloc = errors.New("这块盘不支持预先占位置")
+
+// takeFlush 试着当「往外写的那一个」：已经有协程在写就返回假（它写完手上这批，会把后来排进来的接着写）。
 func (v *Vol) takeFlush() bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -468,18 +499,20 @@ func (v *Vol) takeFlush() bool {
 	return true
 }
 
-// flushAll 一批一批地落，最多同时落 maxInFlight 批：把排着的这批拿去落（另起协程），再看有没有新排进来的，
-// 直到队空。同时落着的到了上限就先等，这时候排进来的攒在队里，留给下一批。
-// 前面已经有几批在落的时候，新拿的这批不够大就稍微等一下（最多 gatherWait），把正在路上的攒进同一批：
-// 一次落盘摊到的数据越多越好（这台机器上落一次盘要二十来毫秒，一批 1 MiB 和一批 6 MiB 花的时间差不多）。
-// 前面没有在落的就不等，来一条落一条。
+// flushAll 把排着的记录一批一批写出去：取一批、写出本机，马上交给落盘和推送（见 handOff），自己接着取下一批。
+// 落盘和推送各自在后面按次序做，写下一批不用等它们。
+//
+// 同时来的写入照样攒成批，而且是在后面攒：一次落盘要几十毫秒，这期间写出去的批次在 syncQ 里排着，
+// syncLoop 一并收走、只落一次盘；推给副本也是排着的几批并成一个请求（见 pushLoop），副本那头也只落一次。
+//
+// 次序不能乱：记录在文件里的位置是排队时定下的，本机一个接一个按次序写（writeBatch 占着 wmu），
+// 落盘、推送、公布都按同一个次序（见 step）。一批公布之前，它自己的落盘已经发出，而且排在它前面的都写进了文件、
+// 它前面每一批的落盘也都发出过（落盘是一次来一个），所以一批公布了，它前面的在盘上一定是全的。
+//
 // 有一批本机没写成：这个卷就不能再写了，后面排着的都回错（它们的位置排在没写成的那一批后面，已经对不上）。
 func (s *Store) flushAll(v *Vol, replicas []string) {
 	for {
 		v.mu.Lock()
-		for v.inflight >= maxInFlight {
-			v.idle.Wait()
-		}
 		if len(v.queue) == 0 {
 			v.flusher = false
 			v.mu.Unlock()
@@ -492,48 +525,53 @@ func (s *Store) flushAll(v *Vol, replicas []string) {
 			failAll(batch, v.dead)
 			continue
 		}
-		if v.inflight > 0 && v.queued < targetBatch {
-			timer := time.AfterFunc(gatherWait, func() {
-				v.mu.Lock()
-				v.arrive.Broadcast()
-				v.mu.Unlock()
-			})
-			for v.inflight > 0 && v.queued < targetBatch && v.dead == nil && len(timer.C) == 0 {
-				v.arrive.Wait()
-			}
-			timer.Stop()
-			if v.dead != nil {
-				batch := v.queue
-				v.queue, v.queued = nil, 0
-				v.mu.Unlock()
-				failAll(batch, v.dead)
-				continue
-			}
-		}
-		batch := v.queue
-		v.queue, v.queued = nil, 0
-		bytes := v.pendAdd(batch)
-		var healthy []string
+		batch, bytes := v.takeBatch()
+		healthy := make([]string, 0, len(replicas))
 		for _, a := range replicas {
 			if !v.bad[a] {
 				healthy = append(healthy, a)
 			}
 		}
+		it := &flushItem{batch: batch, bytes: bytes, healthy: healthy, start: time.Now(), pushMs: map[string]int64{}}
 		v.mu.Unlock()
-		go s.flushOne(v, batch, bytes, healthy)
+		it.wrote, it.local = v.writeBatch(batch)
+		v.mu.Lock()
+		if it.local != nil {
+			// 本机没写进去：这个卷不能再写了。这一批还没推过，直接回错。
+			if v.dead == nil {
+				v.dead = it.local
+			}
+			it.left = 1
+			s.stepLocked(v, it)
+			v.mu.Unlock()
+			s.log.Error("卷写不进去", "vol", v.id, "records", len(batch), "err", it.local)
+			continue
+		}
+		it.left = 1 + len(healthy) // 落盘一步，每个副本一步
+		s.handOff(v, it)
+		v.mu.Unlock()
 	}
 }
 
-// pendAdd 把一批记成「拿去落了」：占的位置从此算在 pend 里，后面排进来的接在它后面。
-func (v *Vol) pendAdd(batch []*pending) int64 {
+// takeBatch 从队首取一批（调用时持着 v.mu）：最多 batchCap 字节，至少一条。取走的记进 pend：
+// 它们占的位置从此算在「拿出去还没公布的」里，后面排进来的接在它们后面。
+func (v *Vol) takeBatch() ([]*pending, int64) {
 	var bytes int64
-	for _, p := range batch {
-		bytes += HeaderSize + int64(len(p.data))
+	n := 0
+	for n < len(v.queue) {
+		size := HeaderSize + int64(len(v.queue[n].data))
+		if n > 0 && bytes+size > batchCap {
+			break
+		}
+		bytes += size
+		n++
 	}
+	batch := v.queue[:n]
+	v.queue = v.queue[n:]
+	v.queued -= bytes
 	v.pend += bytes
-	v.pendN += len(batch)
-	v.inflight++
-	return bytes
+	v.pendN += n
+	return batch, bytes
 }
 
 func failAll(batch []*pending, err error) {
@@ -543,115 +581,214 @@ func failAll(batch []*pending, err error) {
 	}
 }
 
-// maxInFlight 是一个卷同时最多有几批在落。留几批并行，是为了一批在落盘的时候，后面排进来的能接着写，
-// 不用干等它落完；到了上限就先等，这时候排进来的攒在队里，留给下一批。
-const maxInFlight = 4
+// flushItem 是拿出去写的一批：写出本机之后，落盘一步、推给每个副本各一步，都走完了才公布（见 step）。
+// 建好之后的各个字段都归 v.mu 管。
+type flushItem struct {
+	batch   []*pending
+	bytes   int64
+	healthy []string // 这一批发给了哪些副本
+	start   time.Time
+	wrote   time.Duration    // 本机写了多久
+	local   error            // 本机没写成的原因
+	left    int              // 还差几步
+	syncErr error            // 落盘的结果
+	syncMs  time.Duration    // 那一次落盘用了多久（可能一并带下去好几批）
+	failed  []string         // 没推成的副本
+	pushMs  map[string]int64 // 推给每个副本各用了多久（查性能用）
+}
 
-// targetBatch 是攒批的目标大小：前面已经有几批在落的时候，队里攒到这么多就立刻拿去落。
-// gatherWait 是这时候最多等多久：落一次盘的时间是毫秒到二十几毫秒，等一小会儿就能把正在路上的几条并进同一次落盘。
-const (
-	targetBatch = 8 << 20
-	gatherWait  = 8 * time.Millisecond
-)
+// handOff 把写出去的一批交下去：排进落盘的队，再给每个副本的推送队各排一份（调用时持着 v.mu）。
+// 哪一队原来没人管，就起一个来管；它们把队里排着的都做完就退出，之后又排进来的会把它重新叫起来。
+func (s *Store) handOff(v *Vol, it *flushItem) {
+	v.syncQ = append(v.syncQ, it)
+	if !v.syncing {
+		v.syncing = true
+		go s.syncLoop(v)
+	}
+	if v.pushQ == nil {
+		v.pushQ, v.pushing = map[string][]*flushItem{}, map[string]bool{}
+	}
+	for _, a := range it.healthy {
+		v.pushQ[a] = append(v.pushQ[a], it)
+		if !v.pushing[a] {
+			v.pushing[a] = true
+			go s.pushLoop(v, a)
+		}
+	}
+}
 
-// flushOne 把一批记录写出本机、推给各个副本，都回来了再公布新的长度、叫醒等结果的。
-// 几批是并行落的，公布按排队的次序来：前面那批没写成，后面这批也不算（它的位置排在后面，已经对不上）。
-func (s *Store) flushOne(v *Vol, batch []*pending, bytes int64, healthy []string) {
+// syncLoop 一个卷只有一个：把排着的批次全都收走、落一次盘，再回来看队里有没有新排进来的；空了就退出。
+// 收走好几批也只落一次盘：它们在文件里是连着的，一次落盘把它们全带下去。
+func (s *Store) syncLoop(v *Vol) {
+	for {
+		v.mu.Lock()
+		if len(v.syncQ) == 0 {
+			v.syncQ, v.syncing = nil, false
+			v.mu.Unlock()
+			return
+		}
+		group := v.syncQ
+		v.syncQ = nil
+		v.mu.Unlock()
+		records := 0
+		for _, it := range group {
+			records += len(it.batch)
+		}
+		t0 := time.Now()
+		err := syncData(v.f)
+		took := time.Since(t0)
+		if err != nil {
+			s.log.Error("卷落不了盘", "vol", v.id, "records", records, "err", err)
+		}
+		v.mu.Lock()
+		var marked []string
+		for _, it := range group {
+			it.syncErr, it.syncMs = err, took
+			marked = append(marked, s.stepLocked(v, it)...)
+		}
+		v.mu.Unlock()
+		s.noteBad(v.id, marked)
+	}
+}
+
+// pushLoop 每个副本一个：把排着要推给它的批次全都收走、并成一个请求推过去，再回来看队里；空了就退出。
+// 一个请求里带着几批，副本那头就只落一次盘。
+func (s *Store) pushLoop(v *Vol, addr string) {
+	for {
+		v.mu.Lock()
+		items := v.pushQ[addr]
+		if len(items) == 0 {
+			delete(v.pushQ, addr)
+			v.pushing[addr] = false
+			v.mu.Unlock()
+			return
+		}
+		v.pushQ[addr] = nil
+		skip := v.bad[addr]
+		v.mu.Unlock()
+		if skip {
+			// 上一次推给它没成，已经记成跟不上了：排着的这些不再推，都记成没推成。
+			s.settleAll(v, addr, items, true, 0)
+			continue
+		}
+		s.pushItems(v, addr, items)
+	}
+}
+
+// pushItems 把连着的几批并成一个请求推给副本，推完给每一批记上结果。
+// 副本回「我少了几条」：前面推给它的时候没送到，就会这样。把它缺的那一段补上，再推一遍。
+func (s *Store) pushItems(v *Vol, addr string, items []*flushItem) {
 	ctx, cancel := context.WithTimeout(context.Background(), pushTimeout)
 	defer cancel()
-	t0 := time.Now()
-	errs := make(chan string, len(healthy)+1)
-	var wg sync.WaitGroup
-	var localErr error
-	var wrote, synced time.Duration
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		tw, ts, err := v.writeLocal(batch)
-		wrote, synced = tw, ts
-		if err != nil {
-			s.log.Error("卷写不进去", "vol", v.id, "records", len(batch), "err", err)
-			localErr = err
-			errs <- s.node
+	start := time.Now()
+	stream := newRecordStream(items)
+	records := 0
+	for _, it := range items {
+		records += len(it.batch)
+	}
+	err := s.pushStream(ctx, addr, v.id, stream, stream.size())
+	if err != nil {
+		var st *staleErr
+		first := items[0].batch[0].seq
+		if errors.As(err, &st) && first > st.at && first-st.at <= maxFill {
+			if ferr := s.fill(ctx, addr, v.id, st.at, first); ferr == nil {
+				err = s.pushStream(ctx, addr, v.id, stream.clone(), stream.size())
+			} else {
+				err = ferr
+			}
 		}
-	}()
-	stream := newRecordStream(batch)
-	pushMs := make([]int64, len(healthy))
-	for i, addr := range healthy {
-		wg.Add(1)
-		go func(i int, addr string) {
-			defer wg.Done()
-			start := time.Now()
-			err := s.pushStream(ctx, addr, v.id, stream.clone(), stream.size())
-			if err != nil {
-				// 副本回「我少了几条」：上一批推给它的时候没送到，就会这样。把它缺的那一段补上，再推这一批。
-				var st *staleErr
-				if errors.As(err, &st) && batch[0].seq > st.at && batch[0].seq-st.at <= maxFill {
-					if ferr := s.fill(ctx, addr, v.id, st.at, batch[0].seq); ferr == nil {
-						err = s.pushStream(ctx, addr, v.id, stream.clone(), stream.size())
-					} else {
-						err = ferr
-					}
-				}
-			}
-			pushMs[i] = time.Since(start).Milliseconds()
-			if err == nil {
-				return
-			}
-			s.log.Warn("推给副本没成功", "vol", v.id, "node", addr, "records", len(batch), "err", err)
-			v.markBad(addr)
-			if s.bad != nil {
-				s.bad(v.id, addr)
-			}
-			errs <- addr
-		}(i, addr)
 	}
-	wg.Wait()
-	close(errs)
-	var failed []string
-	for a := range errs {
-		failed = append(failed, a)
+	ms := time.Since(start).Milliseconds()
+	if err != nil {
+		s.log.Warn("推给副本没成功", "vol", v.id, "node", addr, "records", records, "err", err)
+		v.markBad(addr)
+		s.noteBad(v.id, []string{addr})
 	}
-	sort.Strings(failed)
-	last := batch[len(batch)-1]
+	s.settleAll(v, addr, items, err != nil, ms)
+}
+
+// settleAll 给推给副本 addr 的这几批记上结果（没推成时 failed 为真），几步都走完的当场公布。
+func (s *Store) settleAll(v *Vol, addr string, items []*flushItem, failed bool, ms int64) {
 	v.mu.Lock()
-	for localErr == nil && v.dead == nil && batch[0].seq != v.seq {
-		v.order.Wait()
+	var marked []string
+	for _, it := range items {
+		it.pushMs[addr] = ms
+		if failed {
+			it.failed = append(it.failed, addr)
+		}
+		marked = append(marked, s.stepLocked(v, it)...)
 	}
-	v.pend -= bytes
-	v.pendN -= len(batch)
-	if localErr == nil && v.dead == nil {
-		for _, p := range batch {
+	v.mu.Unlock()
+	s.noteBad(v.id, marked)
+}
+
+func (s *Store) stepLocked(v *Vol, it *flushItem) []string {
+	it.left--
+	if it.left > 0 {
+		return nil
+	}
+	return s.publish(v, it)
+}
+
+// noteBad 把刚标成跟不上的副本告诉上层（上层据此记下这个卷有副本要重新同步）。
+func (s *Store) noteBad(vol string, marked []string) {
+	if s.bad == nil {
+		return
+	}
+	for _, a := range marked {
+		s.bad(vol, a)
+	}
+}
+
+// publish 公布一批（调用时持着 v.mu）：成了，文件里完好的长度、记录条数往前走，等结果的带着位置回去；
+// 坏了（本机没写成、落盘出错，或者它前面已经有坏掉的），一律回错。回来的是这次要新标成跟不上的副本。
+//
+// 一批只有两种结果。成了：本机写进去了、落盘了，副本那边能推的都落了（没推成的那几个另行报给调用方）。
+// 坏了：从这一批起这个卷不再收写入。
+func (s *Store) publish(v *Vol, it *flushItem) []string {
+	err := it.local
+	if err == nil {
+		err = it.syncErr
+	}
+	if err == nil && v.dead != nil {
+		// 前面有一批坏了：这一批的位置排在它后面，文件里对不上，不能认。
+		err = v.dead
+	}
+	sort.Strings(it.failed)
+	v.pend -= it.bytes
+	v.pendN -= len(it.batch)
+	var marked []string
+	if err == nil {
+		for _, p := range it.batch {
 			v.starts = append(v.starts, p.off-HeaderSize)
 		}
+		last := it.batch[len(it.batch)-1]
 		v.n = last.off + int64(len(last.data))
 		v.seq = last.seq + 1
 	} else {
-		if localErr == nil {
-			localErr = v.dead
+		if v.dead == nil {
+			v.dead = err
 		}
-		// 本机没写进去：这个卷不能再写了（副本上可能已经有了这一批，把它们都标成跟不上了，之后整卷重新同步）。
-		v.dead = localErr
-		if v.bad == nil {
-			v.bad = map[string]bool{}
-		}
-		for _, a := range healthy {
-			v.bad[a] = true
+		if it.local == nil {
+			// 副本上可能已经有了这一批，而本机这份不完整：把它们都标成跟不上了，之后整卷重新同步。
+			for _, a := range it.healthy {
+				if !v.bad[a] {
+					v.bad[a] = true
+					marked = append(marked, a)
+				}
+			}
 		}
 	}
-	v.inflight--
-	v.idle.Signal()
-	v.order.Broadcast()
-	v.arrive.Broadcast()
-	v.mu.Unlock()
-	for _, p := range batch {
-		p.err, p.failed = localErr, failed
+	failed := it.failed
+	for _, p := range it.batch {
+		p.err, p.failed = err, failed
 		close(p.done)
 	}
 	if volTrace {
-		s.log.Info("一批落盘", "卷", v.id, "条数", len(batch), "MiB", bytes>>20, "本机写毫秒", wrote.Milliseconds(),
-			"本机落盘毫秒", synced.Milliseconds(), "推副本毫秒", pushMs, "一共毫秒", time.Since(t0).Milliseconds())
+		s.log.Info("一批落盘", "卷", v.id, "条数", len(it.batch), "MiB", it.bytes>>20, "本机写毫秒", it.wrote.Milliseconds(),
+			"本机落盘毫秒", it.syncMs.Milliseconds(), "推副本毫秒", it.pushMs, "一共毫秒", time.Since(it.start).Milliseconds())
 	}
+	return marked
 }
 
 func (v *Vol) markBad(addr string) {
@@ -663,42 +800,50 @@ func (v *Vol) markBad(addr string) {
 	v.mu.Unlock()
 }
 
-// writeLocal 把一批记录按各自定好的位置写进本机文件，落一次盘。返回写用了多久、落盘用了多久。
+// writeBatch 把一批记录按各自定好的位置写进本机文件（只写，不落盘：落盘在后面按次序做，见 finish）。
+// 整个过程占着 wmu：这个文件上同一时刻只有这一处在写，所以记录是按次序一个接一个写进去的。
 // 没写完就出错不回退：这个卷从此不再写（见 flushOne），文件尾部留下的东西下次打开时当残尾截掉。
-func (v *Vol) writeLocal(batch []*pending) (wrote, synced time.Duration, err error) {
+func (v *Vol) writeBatch(batch []*pending) (time.Duration, error) {
+	v.wmu.Lock()
+	defer v.wmu.Unlock()
 	t0 := time.Now()
+	var end int64
+	for _, p := range batch {
+		end = p.off + int64(len(p.data))
+	}
+	v.reserve(end)
 	var h [HeaderSize]byte
 	for _, p := range batch {
 		putHeader(h[:], p.off, int64(len(p.data)), Crc(p.data))
 		if _, err := v.f.WriteAt(h[:], p.off-HeaderSize); err != nil {
-			return time.Since(t0), 0, err
+			return time.Since(t0), err
 		}
 		if _, err := v.f.WriteAt(p.data, p.off); err != nil {
-			return time.Since(t0), 0, err
+			return time.Since(t0), err
 		}
 	}
-	// 这里不按这一批的末尾截文件：几批是并行写的，后面那批可能已经写到了更后面，截了会把它抹掉。
-	// 上一次没写成留下的残尾只在打开的时候截（见 open）。
-	wrote = time.Since(t0)
-	t1 := time.Now()
-	err = v.f.Sync() // 先落盘、再算用了多久（不能写进 return 的参数表里：那样算的是落盘之前的时间）
-	return wrote, time.Since(t1), err
+	// 这里不截文件：没写成的残尾下次打开时当残尾截掉（见 open）。
+	return time.Since(t0), nil
 }
 
-// recordStream 把一批记录变成一串字节（记录头 + 数据，一条接一条），推给副本时当请求体，不另拷一份。
+// recordStream 把几批记录变成一串字节（记录头 + 数据，一条接一条），推给副本时当请求体，不另拷一份。
 type recordStream struct {
-	batch []*pending
-	i     int // 读到第几条
+	batch [][]*pending
+	i     int // 读到第几批
+	j     int // 这一批里读到第几条
 	sent  int // 这一条已经交出去多少字节（含记录头）
 	hdr   [HeaderSize]byte
 	hdrOn bool
 	total int64
 }
 
-func newRecordStream(batch []*pending) *recordStream {
-	r := &recordStream{batch: batch}
-	for _, p := range batch {
-		r.total += HeaderSize + int64(len(p.data))
+func newRecordStream(items []*flushItem) *recordStream {
+	r := &recordStream{}
+	for _, it := range items {
+		r.batch = append(r.batch, it.batch)
+		for _, p := range it.batch {
+			r.total += HeaderSize + int64(len(p.data))
+		}
 	}
 	return r
 }
@@ -706,7 +851,7 @@ func newRecordStream(batch []*pending) *recordStream {
 // clone 复制一个从头读的。
 func (r *recordStream) clone() *recordStream {
 	c := *r
-	c.i, c.sent, c.hdrOn = 0, 0, false
+	c.i, c.j, c.sent, c.hdrOn = 0, 0, 0, false
 	return &c
 }
 
@@ -717,7 +862,7 @@ func (r *recordStream) Read(p []byte) (int, error) {
 		return 0, nil
 	}
 	for r.i < len(r.batch) {
-		cur := r.batch[r.i]
+		cur := r.batch[r.i][r.j]
 		if !r.hdrOn {
 			putHeader(r.hdr[:], cur.off, int64(len(cur.data)), Crc(cur.data))
 			r.hdrOn = true
@@ -730,8 +875,10 @@ func (r *recordStream) Read(p []byte) (int, error) {
 		}
 		r.sent += n
 		if r.sent == HeaderSize+len(cur.data) {
-			r.i++
 			r.sent, r.hdrOn = 0, false
+			if r.j++; r.j == len(r.batch[r.i]) {
+				r.i, r.j = r.i+1, 0
+			}
 		}
 		return n, nil
 	}
@@ -847,7 +994,7 @@ func (v *Vol) appendStream(body io.Reader) (int, error) {
 	if err := v.f.Truncate(have); err != nil {
 		return 0, err
 	}
-	// 这里不落盘：整批收完由调用方落一次，落盘的时候不占着 wmu（见 HandleAppend）。
+	// 这里不落盘：整批收完由调用方落一次（还在 wmu 里，见 HandleAppend）。
 	v.mu.Lock()
 	v.starts = append(v.starts, starts...)
 	v.n = have
@@ -861,4 +1008,11 @@ func (v *Vol) nextSeq() uint64 {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.seq
+}
+
+// length 是这一份里已经写进去的记录一共多长（含记录头）。副本那一头收完一批就变了，不等落盘。
+func (v *Vol) length() int64 {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.n
 }
