@@ -1,6 +1,6 @@
 # 集群版压测报告
 
-> 这份报告量的是旧版（v1：全集群一个 Raft 组、SQLite 状态机、一个对象一个块文件），那一版的代码已经删除，现行设计见 [design-cluster-v2.md](design-cluster-v2.md)。数字留着当新版的基线，新版量完后并进新的报告。
+> 这份报告量的是旧版（v1：全集群一个 Raft 组、SQLite 状态机、一个对象一个块文件），那一版的代码已经删除，现行设计见 [design-cluster-v2.md](design-cluster-v2.md)。数字留着当历史：新版（v2）的数字在 [bench-cluster-v2.md](bench-cluster-v2.md)，那边是在同一轮里新旧交替跑出来的对比，以那边的表为准。
 
 - 时间：2026-12-14 ～ 2026-12-15
 - 分支：`cluster`（提交 `0aa3f64` 是这一轮的调优，`fc3818a` 是压测工具）
