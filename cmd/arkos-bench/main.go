@@ -13,7 +13,9 @@ package main
 
 import (
 	"context"
+	"crypto/md5"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -54,20 +56,22 @@ type counters struct {
 	bytes [opCount]atomic.Int64
 }
 
-// keyPool 放已经上传成功的对象名，下载和查元信息从这里取。
+// keyPool 放已经上传成功的对象名和上传时拿到的校验值，下载和查元信息从这里取。
 type keyPool struct {
-	mu   sync.Mutex
-	keys []string
-	max  int
+	mu    sync.Mutex
+	keys  []string
+	etags []string // 和 keys 一一对应
+	max   int
 }
 
-func (p *keyPool) add(key string) bool {
+func (p *keyPool) add(key, etag string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.max > 0 && len(p.keys) >= p.max {
 		return false
 	}
 	p.keys = append(p.keys, key)
+	p.etags = append(p.etags, etag)
 	return true
 }
 
@@ -93,6 +97,20 @@ func (p *keyPool) snapshot() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return append([]string(nil), p.keys...)
+}
+
+// manifest 是上传成功的对象清单：一行一个「对象名、校验值」，给之后的 -verify 用。
+func (p *keyPool) manifest() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var b strings.Builder
+	for i, k := range p.keys {
+		b.WriteString(k)
+		b.WriteByte('\t')
+		b.WriteString(p.etags[i])
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 // errorLog 记每种错误出现了多少次，最多记 20 种，多的并进「其它」。
@@ -233,6 +251,8 @@ type config struct {
 	reqTimeout  time.Duration
 	runID       string
 	purgeOnly   bool
+	verifyFile  string // -verify：只按这份清单核对
+	saveList    string // -save-list：结束后把对象清单写到这儿
 }
 
 // benchKey 认历次压测留下的对象名：时间戳/协程编号/序号。
@@ -297,6 +317,8 @@ func main() {
 		keepKey     = flag.Bool("keep-key", false, "结束后不删除临时建的密钥")
 		jsonPath    = flag.String("json", "", "把结果写成 JSON 到这个文件")
 		reqTimeout  = flag.Duration("timeout", 2*time.Minute, "单个请求的超时")
+		verifyList  = flag.String("verify", "", "只做核对：按这个文件里的清单把每个对象下载回来比对内容，之后退出")
+		saveList    = flag.String("save-list", "", "压测结束后把上传成功的对象名和校验值写进这个文件（要配 -keep），之后用 -verify 核对")
 		purge       = flag.Bool("purge", false, "只做清理：删掉测试桶里历次压测留下的对象（对象名是 时间戳/… 的）后退出")
 	)
 	flag.Parse()
@@ -307,8 +329,9 @@ func main() {
 		bucket: *bucket, duration: *duration, concurrency: *concurrency,
 		multipart: *multipart, maxObjects: *maxObjects, reportEvery: *reportEvery,
 		keep: *keep, keepKey: *keepKey, jsonPath: *jsonPath, reqTimeout: *reqTimeout,
-		purgeOnly: *purge,
-		runID:     time.Now().Format("20060102-150405"),
+		purgeOnly:  *purge,
+		verifyFile: *verifyList, saveList: *saveList,
+		runID: time.Now().Format("20060102-150405"),
 	}
 	var err error
 	for _, ep := range strings.Split(*endpointS, ",") {
@@ -420,6 +443,9 @@ func (cfg *config) run() error {
 	if cfg.purgeOnly {
 		return cfg.purge(ctx, clients[0])
 	}
+	if cfg.verifyFile != "" {
+		return cfg.verify(ctx, clients, cfg.verifyFile)
+	}
 
 	pool := &keyPool{max: cfg.maxObjects}
 	elog := &errorLog{}
@@ -501,6 +527,11 @@ func (cfg *config) run() error {
 			return fmt.Errorf("写结果文件失败: %w", err)
 		}
 	}
+	if cfg.saveList != "" {
+		if err := os.WriteFile(cfg.saveList, []byte(pool.manifest()), 0o644); err != nil {
+			return fmt.Errorf("写对象清单失败: %w", err)
+		}
+	}
 
 	if !cfg.keep && len(keys) > 0 {
 		fmt.Printf("正在清理 %d 个测试对象…\n", len(keys))
@@ -514,6 +545,81 @@ func (cfg *config) run() error {
 			}
 		}
 		ccancel()
+	}
+	return nil
+}
+
+// verify 按 -save-list 写下的清单把每个对象下载回来，比大小、比内容：上传时拿到的校验值就是内容的
+// MD5（分片上传的校验值带「-」，只比大小）。几个协程一起做，轮着用各个节点。
+func (cfg *config) verify(ctx context.Context, clients []*arkos.Client, file string) error {
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		return fmt.Errorf("读对象清单失败: %w", err)
+	}
+	type entry struct{ key, etag string }
+	var list []entry
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if key, etag, ok := strings.Cut(line, "\t"); ok && key != "" {
+			list = append(list, entry{key, strings.Trim(etag, `"`)})
+		}
+	}
+	if len(list) == 0 {
+		return errors.New("对象清单是空的")
+	}
+	var bad, checked atomic.Int64
+	var mu sync.Mutex
+	var samples []string
+	work := make(chan entry)
+	par := min(cfg.concurrency, 16)
+	var wg sync.WaitGroup
+	for i := 0; i < par; i++ {
+		wg.Add(1)
+		go func(c *arkos.Client) {
+			defer wg.Done()
+			buf := make([]byte, 64<<10)
+			for e := range work {
+				opCtx, cancel := context.WithTimeout(ctx, cfg.reqTimeout)
+				body, info, err := c.Get(opCtx, cfg.bucket, e.key)
+				var why string
+				if err != nil {
+					why = err.Error()
+				} else {
+					h := md5.New()
+					n, rerr := io.CopyBuffer(h, body, buf)
+					body.Close()
+					switch {
+					case rerr != nil:
+						why = rerr.Error()
+					case n != info.Size:
+						why = fmt.Sprintf("读到 %d 字节，应该是 %d 字节", n, info.Size)
+					case !strings.Contains(e.etag, "-") && hex.EncodeToString(h.Sum(nil)) != e.etag:
+						why = fmt.Sprintf("内容对不上（校验值 %s，读出来是 %x）", e.etag, h.Sum(nil))
+					}
+				}
+				cancel()
+				checked.Add(1)
+				if why != "" {
+					bad.Add(1)
+					mu.Lock()
+					if len(samples) < 20 {
+						samples = append(samples, e.key+"："+why)
+					}
+					mu.Unlock()
+				}
+			}
+		}(clients[i%len(clients)])
+	}
+	for i := range list {
+		work <- list[i]
+	}
+	close(work)
+	wg.Wait()
+	for _, s := range samples {
+		fmt.Println("不对：", s)
+	}
+	fmt.Printf("核对 %d 个对象：一致 %d，不对 %d\n", len(list), len(list)-int(bad.Load()), bad.Load())
+	if bad.Load() > 0 {
+		return fmt.Errorf("%d 个对象核对不过", bad.Load())
 	}
 	return nil
 }
@@ -572,10 +678,11 @@ func (w *worker) nextKey() string {
 
 func (w *worker) put(ctx context.Context) error {
 	key := w.nextKey()
-	if _, err := w.c.Put(ctx, w.cfg.bucket, key, w.buf); err != nil {
+	info, err := w.c.Put(ctx, w.cfg.bucket, key, w.buf)
+	if err != nil {
 		return err
 	}
-	w.pool.add(key)
+	w.pool.add(key, info.ETag)
 	return nil
 }
 
@@ -586,10 +693,11 @@ func (w *worker) do(ctx context.Context, kind opKind) (n int64, skipped bool, er
 	switch kind {
 	case opPut:
 		key := w.nextKey()
-		if _, err := w.c.Put(opCtx, w.cfg.bucket, key, w.buf); err != nil {
+		info, err := w.c.Put(opCtx, w.cfg.bucket, key, w.buf)
+		if err != nil {
 			return 0, false, err
 		}
-		w.pool.add(key)
+		w.pool.add(key, info.ETag)
 		return int64(len(w.buf)), false, nil
 	case opGet:
 		key, ok := w.pool.pick(w.r)
