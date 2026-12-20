@@ -27,6 +27,7 @@ var enMessages = map[string]string{
 	"服务内部错误":      "Internal server error",
 	"请求体太大":       "Request body too large",
 	"请求参数有误":      "Invalid request body",
+	"令牌签名密钥没有存进去": "The token signing key could not be stored",
 	// 登录与密码
 	"用户名或密码错误":          "Incorrect username or password",
 	"失败次数过多，请 15 分钟后再试": "Too many failed attempts. Try again in 15 minutes.",

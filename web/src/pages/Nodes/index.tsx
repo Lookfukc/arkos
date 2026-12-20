@@ -11,20 +11,34 @@ import {
   Statistic,
   Switch,
   Table,
+  Tabs,
   Tag,
   Typography,
   message,
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { DeleteOutlined, ReloadOutlined } from "@ant-design/icons";
-import clusterService, { type ClusterInfo, type ClusterNode } from "@/api/service/clusterService";
+import clusterService, {
+  type ClusterInfo,
+  type ClusterNode,
+  type ClusterShard,
+  type ClusterVolume,
+} from "@/api/service/clusterService";
 import { useI18n } from "@/contexts/I18nContext";
 import { formatSize } from "@/utils/formatSize";
 import { formatTime } from "@/utils/time";
 
+// 一张表没取到（比如服务端比控制台旧、没有这个接口）不影响别的表：失败的那张就当是空的。
+const soft = <T,>(p: Promise<T>) => p.then(
+  (v) => v,
+  () => undefined,
+);
+
 const Nodes: React.FC = () => {
   const { t } = useI18n();
   const [info, setInfo] = useState<ClusterInfo | null>(null);
+  const [shards, setShards] = useState<ClusterShard[]>([]);
+  const [volumes, setVolumes] = useState<ClusterVolume[]>([]);
   const [loading, setLoading] = useState(false);
   const [savingReplicas, setSavingReplicas] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -32,8 +46,14 @@ const Nodes: React.FC = () => {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await clusterService.get();
-      if (res?.data) setInfo(res.data);
+      const [infoRes, shardRes, volumeRes] = await Promise.all([
+        soft(clusterService.get()),
+        soft(clusterService.shards()),
+        soft(clusterService.volumes()),
+      ]);
+      if (infoRes?.data) setInfo(infoRes.data);
+      setShards(shardRes?.data?.shards ?? []);
+      setVolumes(volumeRes?.data?.volumes ?? []);
     } finally {
       setLoading(false);
     }
@@ -78,12 +98,31 @@ const Nodes: React.FC = () => {
 
   const nodes = info?.nodes ?? [];
   const onlineCount = nodes.filter((n) => n.status === "online").length;
-  const health = info?.health ?? { shards: 0, volumes: 0, underReplicated: 0, unavailable: 0 };
+  const health = info?.health ?? {
+    shards: 0, volumes: 0, underReplicated: 0, unavailable: 0,
+    volumesUnderReplicated: 0, volumesUnavailable: 0, volumesBehind: 0,
+  };
+  const warn = (n: number) => (n > 0 ? { color: "#d48806" } : undefined);
+  const danger = (n: number) => (n > 0 ? { color: "#cf1322" } : undefined);
 
   const statusTag = (status: string) => {
     if (status === "online") return <Tag color="success">{t("在线")}</Tag>;
     if (status === "removing") return <Tag color="warning">{t("移除中")}</Tag>;
     return <Tag color="error">{t("离线")}</Tag>;
+  };
+
+  const shardStateTag = (state: string) => {
+    if (state === "ready") return <Tag color="success">{t("就绪")}</Tag>;
+    if (state === "splitting") return <Tag color="warning">{t("切分中")}</Tag>;
+    return <Tag color="processing">{t("建立中")}</Tag>;
+  };
+
+  const volumeStateTag = (state: string) => {
+    if (state === "open") return <Tag color="processing">{t("在写")}</Tag>;
+    if (state === "sealed") return <Tag>{t("已封口")}</Tag>;
+    if (state === "compacting") return <Tag color="warning">{t("压实中")}</Tag>;
+    if (state === "retiring") return <Tag color="error">{t("待删除")}</Tag>;
+    return <Tag>{state}</Tag>;
   };
 
   const columns: ColumnsType<ClusterNode> = [
@@ -134,6 +173,12 @@ const Nodes: React.FC = () => {
       render: (bytes: number) => formatSize(bytes || 0),
     },
     {
+      title: t("落后的卷数"),
+      dataIndex: "behind",
+      key: "behind",
+      render: (n: number) => (n > 0 ? <Tag color="warning">{n}</Tag> : "-"),
+    },
+    {
       title: t("磁盘剩余 / 总量"),
       key: "disk",
       render: (_, record) =>
@@ -179,6 +224,137 @@ const Nodes: React.FC = () => {
     },
   ];
 
+  // 主节点、落后多少，都是被问到的这台节点当时看到的，别台看到的可能不一样
+  const shardColumns: ColumnsType<ClusterShard> = [
+    {
+      title: t("编号"),
+      dataIndex: "id",
+      key: "id",
+      render: (id: string) => <Typography.Text strong>{id}</Typography.Text>,
+    },
+    {
+      title: t("种类"),
+      dataIndex: "kind",
+      key: "kind",
+      render: (kind: string) =>
+        kind === "root" ? <Tag color="gold">{t("根分区")}</Tag> : <Tag>{t("对象分区")}</Tag>,
+    },
+    {
+      title: t("状态"),
+      dataIndex: "state",
+      key: "state",
+      width: 100,
+      render: (state: string) => shardStateTag(state),
+    },
+    {
+      title: t("主节点"),
+      dataIndex: "leader",
+      key: "leader",
+      render: (leader: string) =>
+        leader ? (
+          <Space size={6} wrap>
+            <Typography.Text>{leader}</Typography.Text>
+            {leader === info?.nodeId && <Tag>{t("当前节点")}</Tag>}
+          </Space>
+        ) : (
+          <Tag color="warning">{t("选择中")}</Tag>
+        ),
+    },
+    {
+      title: t("副本（有投票权的在前）"),
+      dataIndex: "replicas",
+      key: "replicas",
+      render: (list: string[], record) => (
+        <Space size={[4, 4]} wrap>
+          {list.map((n, i) => (
+            <Tag key={n} color={i < record.voters ? "blue" : undefined}>
+              {n}
+            </Tag>
+          ))}
+        </Space>
+      ),
+    },
+    {
+      title: t("对象数"),
+      dataIndex: "objects",
+      key: "objects",
+      render: (n: number) => (n || 0).toLocaleString(),
+    },
+    {
+      title: t("元数据大小"),
+      dataIndex: "bytes",
+      key: "bytes",
+      render: (n: number) => formatSize(n || 0),
+    },
+    {
+      title: t("本机这份"),
+      key: "local",
+      render: (_, record) => {
+        if (!record.here) return "-";
+        const lag = record.last - record.applied;
+        return lag > 0 ? t("本机落后 {n} 条", { n: lag }) : t("已追上");
+      },
+    },
+  ];
+
+  // 没封口的卷大小服务端还不知道，这台节点上有这一份就显示这一份的长度
+  const volumeColumns: ColumnsType<ClusterVolume> = [
+    {
+      title: t("编号"),
+      dataIndex: "id",
+      key: "id",
+      render: (id: string) => <Typography.Text style={{ wordBreak: "break-all" }}>{id}</Typography.Text>,
+    },
+    {
+      title: t("状态"),
+      dataIndex: "state",
+      key: "state",
+      width: 100,
+      render: (state: string) => volumeStateTag(state),
+    },
+    {
+      title: t("主副本"),
+      dataIndex: "primary",
+      key: "primary",
+      render: (v: string) => v || "-",
+    },
+    {
+      title: t("副本"),
+      dataIndex: "replicas",
+      key: "replicas",
+      render: (list: string[]) => list.join(", "),
+    },
+    {
+      title: t("大小"),
+      key: "size",
+      render: (_, record) =>
+        record.size > 0 ? formatSize(record.size) : record.here ? formatSize(record.length) : "-",
+    },
+    {
+      title: t("活数据"),
+      dataIndex: "live",
+      key: "live",
+      render: (n: number) => formatSize(n || 0),
+    },
+    {
+      title: t("本机这份"),
+      key: "local",
+      render: (_, record) => (record.here ? formatSize(record.length) : t("没有")),
+    },
+    {
+      title: t("创建时间"),
+      dataIndex: "createTime",
+      key: "createTime",
+      render: (v: string) => formatTime(v),
+    },
+    {
+      title: t("封口时间"),
+      dataIndex: "sealedAt",
+      key: "sealedAt",
+      render: (v?: string) => (v ? formatTime(v) : "-"),
+    },
+  ];
+
   return (
     <Space direction="vertical" size={16} style={{ width: "100%" }}>
       {health.unavailable > 0 && (
@@ -187,6 +363,15 @@ const Nodes: React.FC = () => {
           showIcon
           message={t("当前有 {n} 个分区没有任何在线副本，这些分区里的对象暂时读写不了", {
             n: health.unavailable,
+          })}
+        />
+      )}
+      {health.volumesUnavailable > 0 && (
+        <Alert
+          type="error"
+          showIcon
+          message={t("当前有 {n} 个卷没有任何在线副本，卷里的数据暂时读不了", {
+            n: health.volumesUnavailable,
           })}
         />
       )}
@@ -211,7 +396,7 @@ const Nodes: React.FC = () => {
             <Statistic
               title={t("缺副本分区数")}
               value={health.underReplicated}
-              valueStyle={health.underReplicated > 0 ? { color: "#d48806" } : undefined}
+              valueStyle={warn(health.underReplicated)}
             />
           </Card>
         </Col>
@@ -220,7 +405,39 @@ const Nodes: React.FC = () => {
             <Statistic
               title={t("不可用分区数")}
               value={health.unavailable}
-              valueStyle={health.unavailable > 0 ? { color: "#cf1322" } : undefined}
+              valueStyle={danger(health.unavailable)}
+            />
+          </Card>
+        </Col>
+        <Col xs={24} sm={12} md={6}>
+          <Card size="small">
+            <Statistic title={t("卷数")} value={health.volumes} />
+          </Card>
+        </Col>
+        <Col xs={24} sm={12} md={6}>
+          <Card size="small">
+            <Statistic
+              title={t("缺副本卷数")}
+              value={health.volumesUnderReplicated}
+              valueStyle={warn(health.volumesUnderReplicated)}
+            />
+          </Card>
+        </Col>
+        <Col xs={24} sm={12} md={6}>
+          <Card size="small">
+            <Statistic
+              title={t("落后的卷数")}
+              value={health.volumesBehind}
+              valueStyle={warn(health.volumesBehind)}
+            />
+          </Card>
+        </Col>
+        <Col xs={24} sm={12} md={6}>
+          <Card size="small">
+            <Statistic
+              title={t("不可用卷数")}
+              value={health.volumesUnavailable}
+              valueStyle={danger(health.volumesUnavailable)}
             />
           </Card>
         </Col>
@@ -249,13 +466,52 @@ const Nodes: React.FC = () => {
           </Space>
         }
       >
-        <Table<ClusterNode>
-          rowKey="id"
-          loading={loading}
-          columns={columns}
-          dataSource={nodes}
-          pagination={false}
-          scroll={{ x: 960 }}
+        <Tabs
+          defaultActiveKey="nodes"
+          items={[
+            {
+              key: "nodes",
+              label: `${t("节点")} (${nodes.length})`,
+              children: (
+                <Table<ClusterNode>
+                  rowKey="id"
+                  loading={loading}
+                  columns={columns}
+                  dataSource={nodes}
+                  pagination={false}
+                  scroll={{ x: 1100 }}
+                />
+              ),
+            },
+            {
+              key: "shards",
+              label: `${t("分区")} (${shards.length})`,
+              children: (
+                <Table<ClusterShard>
+                  rowKey="id"
+                  loading={loading}
+                  columns={shardColumns}
+                  dataSource={shards}
+                  pagination={false}
+                  scroll={{ x: 900 }}
+                />
+              ),
+            },
+            {
+              key: "volumes",
+              label: `${t("卷")} (${volumes.length})`,
+              children: (
+                <Table<ClusterVolume>
+                  rowKey="id"
+                  loading={loading}
+                  columns={volumeColumns}
+                  dataSource={volumes}
+                  pagination={{ pageSize: 20, hideOnSinglePage: true }}
+                  scroll={{ x: 1000 }}
+                />
+              ),
+            },
+          ]}
         />
       </Card>
     </Space>

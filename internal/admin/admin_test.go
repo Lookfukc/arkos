@@ -1747,3 +1747,42 @@ func TestPresignKeyStaysOutOfLogs(t *testing.T) {
 		}
 	}
 }
+
+// 控制台「分区」「卷」两个页签读的就是这两个接口：分区第一行是根分区，卷表里要有本机这一份的长度。
+func TestClusterShardAndVolumeTables(t *testing.T) {
+	en := newEnv(t)
+	tok := en.signIn()
+	en.do(http.MethodPost, "/api/v1/buckets", tok, map[string]any{"name": "tabs"}).want(t, http.StatusOK, nil)
+	en.upload(tok, "tabs", "big.bin", "big.bin", []byte(strings.Repeat("x", 200<<10)), "application/octet-stream").want(t, http.StatusOK, nil)
+
+	var shards struct {
+		Shards []store.ShardView `json:"shards"`
+	}
+	en.do(http.MethodGet, "/api/v1/cluster/shards", tok, nil).want(t, http.StatusOK, &shards)
+	if len(shards.Shards) != 2 {
+		t.Fatalf("应该有根分区和一个对象分区：%+v", shards.Shards)
+	}
+	root, obj := shards.Shards[0], shards.Shards[1]
+	if root.ID != "root" || root.Kind != "root" || !root.Here || root.Leader != en.e.NodeID() ||
+		len(root.Replicas) != 1 || root.Voters != 1 || root.Applied == 0 {
+		t.Fatalf("根分区那一行不对：%+v", root)
+	}
+	if obj.Kind != "object" || !obj.Here || obj.Leader != en.e.NodeID() || len(obj.Replicas) != 1 {
+		t.Fatalf("对象分区那一行不对：%+v", obj)
+	}
+
+	var volumes struct {
+		Volumes []store.VolumeView `json:"volumes"`
+	}
+	en.do(http.MethodGet, "/api/v1/cluster/volumes", tok, nil).want(t, http.StatusOK, &volumes)
+	if len(volumes.Volumes) != 1 {
+		t.Fatalf("应该有一个卷：%+v", volumes.Volumes)
+	}
+	if v := volumes.Volumes[0]; !v.Here || v.Length <= 64<<10 || v.Primary != en.e.NodeID() || v.State != "open" || len(v.Replicas) != 1 {
+		t.Fatalf("卷那一行不对：%+v", v)
+	}
+
+	// 两个接口都只给超级管理员
+	en.do(http.MethodGet, "/api/v1/cluster/shards", "not-a-token", nil).want(t, http.StatusUnauthorized, nil)
+	en.do(http.MethodGet, "/api/v1/cluster/volumes", "not-a-token", nil).want(t, http.StatusUnauthorized, nil)
+}

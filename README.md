@@ -409,6 +409,7 @@ internal/config         环境变量
 web/                    控制台前端（React 19、Vite、Ant Design 6）
 sdk/                    官方多语言 SDK（Go、TypeScript、NestJS、Python、Java）
 cmd/arkos-bench         压测客户端；配套脚本在 bench/，压测结论在 docs/bench-cluster-v2.md（旧版的数字在 docs/bench-cluster.md）
+cmd/arkos-smoke         功能冒烟：对着跑起来的集群把常用功能过一遍、核对以前写的数据还在不在；配套脚本 bench/smoke-cluster.ps1
 ```
 
 上层（S3 数据口、管理接口）只认 `internal/store` 里的 `Engine` 和 `Meta` 接口，不碰分区和卷；内部怎么分、怎么存见 [design-cluster-v2.md](docs/design-cluster-v2.md)。

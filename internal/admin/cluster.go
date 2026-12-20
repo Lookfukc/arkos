@@ -47,6 +47,26 @@ func (s *Server) clusterInfo(c *gin.Context) {
 	})
 }
 
+// clusterShards 给控制台「分区」页签：分区表，加上这台节点此刻看到的主节点和它自己的进度。
+func (s *Server) clusterShards(c *gin.Context) {
+	list, err := s.e.Meta.ShardTable(c.Request.Context())
+	if err != nil {
+		s.fail(c, err)
+		return
+	}
+	httpx.OK(c, gin.H{"shards": list})
+}
+
+// clusterVolumes 给控制台「卷」页签：卷表，加上这台节点上每一份的情况。
+func (s *Server) clusterVolumes(c *gin.Context) {
+	list, err := s.e.Meta.VolumeTable(c.Request.Context())
+	if err != nil {
+		s.fail(c, err)
+		return
+	}
+	httpx.OK(c, gin.H{"volumes": list})
+}
+
 func (s *Server) setClusterReplicas(c *gin.Context) {
 	var req struct {
 		Replicas int `json:"replicas"`

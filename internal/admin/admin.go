@@ -148,6 +148,8 @@ func (s *Server) Routes(console http.Handler) http.Handler {
 
 	// 集群节点管理（仅超级管理员）
 	a.GET("/cluster", s.requireSuperAdmin, s.clusterInfo)
+	a.GET("/cluster/shards", s.requireSuperAdmin, s.clusterShards)
+	a.GET("/cluster/volumes", s.requireSuperAdmin, s.clusterVolumes)
 	a.PUT("/cluster/replicas", s.requireSuperAdmin, s.setClusterReplicas)
 	a.PUT("/cluster/nodes/:id/voter", s.requireSuperAdmin, s.setNodeVoter)
 	a.DELETE("/cluster/nodes/:id", s.requireSuperAdmin, s.removeClusterNode)

@@ -76,6 +76,7 @@ type Node struct {
 	DiskTotal int64     `json:"diskTotal"`
 	DiskFree  int64     `json:"diskFree"`
 	VolBytes  int64     `json:"volBytes"` // 本机数据目录里卷占的字节数
+	Behind    int       `json:"behind"`   // 本机当副本、却比主副本短的卷数（见 store 的 checkTail）
 }
 
 // Usage 是一个桶的用量。
