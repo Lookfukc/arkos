@@ -123,8 +123,9 @@ function GetVolumes([int]$Node) {
     return @($r.data.volumes)
   } catch { return $null }
 }
-# Measure reads the data directory of a node with a throwaway busybox container (the arkos image has no shell).
-function Measure([string]$Node) {
+# MeasureNode reads the data directory of a node with a throwaway busybox container (the arkos image has no shell).
+# (Not "Measure": in Windows PowerShell that name is a built-in alias of Measure-Object, and an alias wins over a function.)
+function MeasureNode([string]$Node) {
   $o = @(docker run --rm -v "arkos-disk-${Node}:/data:ro" -v "${shPath}:/u.sh:ro" busybox sh /u.sh /data 2>&1 | ForEach-Object { "$_" })
   $m = [ordered]@{ Total = [int64]0; Files = 0; VolCount = 0; VolBytes = [int64]0; Dirs = @(); Raw = @() }
   foreach ($l in $o) {
@@ -143,7 +144,7 @@ function Report([string]$Title) {
   $rows = @()
   $all = $true
   foreach ($n in 1..$Nodes) {
-    $d = Measure $names[$n - 1]
+    $d = MeasureNode $names[$n - 1]
     $vols = GetVolumes $n
     $api = [int64]0
     $mine = 0
@@ -172,6 +173,12 @@ function Report([string]$Title) {
 function Results([string]$Title, [string[]]$Lines) {
   Say "--- $Title"
   $Lines | Where-Object { $_ -match '==|^\s*(put|get|head|multipart)\s|^\S*\s*\[?\s*\d+s\]?\s' } | Select-Object -Last 30 | ForEach-Object { Say "  $($_.Trim())" }
+}
+# VolumeBytesOnDisk adds up the size of the volume files on every node. It prints nothing, so it can be polled.
+function VolumeBytesOnDisk {
+  [int64]$sum = 0
+  foreach ($n in $names) { $sum += (MeasureNode $n).VolBytes }
+  return $sum
 }
 function WaitHealthy {
   $deadline = (Get-Date).AddSeconds(90)
@@ -252,12 +259,24 @@ $del = @(docker run --rm --network $net -v arkos-bench-out:/out $ClientImage -en
 Say '--- delete'
 $del | Select-Object -Last 6 | ForEach-Object { Say "  $($_.Trim())" }
 $justGone = Report 'right after the delete'
+
+# The volumes are not full, so nothing seals them right away. A volume that has not grown for five minutes is sealed
+# once at least 30 percent of it is garbage, and a sealed volume is compacted a minute later: the space should come
+# back within about ten minutes. Watch for it instead of sleeping a fixed time.
 $t0 = Get-Date
-Start-Sleep -Seconds $WatchSeconds
+$floor = [math]::Max(64MB, [int64]($full.Sum * 0.02))
+$back = $false
+while (((Get-Date) - $t0).TotalSeconds -lt $WatchSeconds) {
+  Start-Sleep -Seconds 30
+  if ((VolumeBytesOnDisk) -le $floor) { $back = $true; break }
+}
+$waited = [int]((Get-Date) - $t0).TotalSeconds
 $settle = WaitSettled 60
-Say "cluster $WatchSeconds s after the delete: $(HealthLine $settle.Health)"
-$later = Report "$WatchSeconds s after the delete"
+Say "cluster $waited s after the delete: $(HealthLine $settle.Health)"
+$later = Report "$waited s after the delete"
 Say ("  space in volume files: {0} MiB after the upload, {1} MiB right after the delete, {2} MiB later: {3} MiB came back" -f (MiB ($full.Sum)), (MiB ($justGone.Sum)), (MiB ($later.Sum)), (MiB ($justGone.Sum - $later.Sum)))
+Say "the space taken by the deleted objects came back: $back"
+if (-not $back) { Say "  more than $([math]::Round($floor / 1MB, 1)) MiB of volume files were still on disk after $waited s" }
 
 foreach ($n in $names) {
   $log = @(docker logs --tail 3000 "arkos-$n" 2>&1 | ForEach-Object { "$_" })
@@ -268,8 +287,8 @@ foreach ($n in $names) {
   $log | Where-Object { $_ -match 'level=(ERROR|FATAL)|panic:' } | Select-Object -First 5 | ForEach-Object { Say "    $_" }
 }
 Say '=== verdict'
-$passed = ($upOk -and $readOk -and $empty.Agree -and $full.Agree -and $justGone.Agree -and $later.Agree -and $copiesOk)
-Say "checks: upload=$upOk read-back=$readOk disk-matches-cluster(empty=$($empty.Agree) full=$($full.Agree) after-delete=$($justGone.Agree) later=$($later.Agree)) copies-as-configured=$copiesOk"
+$passed = ($upOk -and $readOk -and $empty.Agree -and $full.Agree -and $justGone.Agree -and $later.Agree -and $copiesOk -and $back)
+Say "checks: upload=$upOk read-back=$readOk disk-matches-cluster(empty=$($empty.Agree) full=$($full.Agree) after-delete=$($justGone.Agree) later=$($later.Agree)) copies-as-configured=$copiesOk space-comes-back=$back"
 Say $(if ($passed) { 'DISK BENCH PASSED' } else { 'DISK BENCH FAILED' })
 if (-not $Keep) { Teardown }
 else { Say 'the cluster is left running: docker rm -f ' + ($containers -join ' ') + ' removes it' }
