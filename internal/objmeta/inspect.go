@@ -47,28 +47,47 @@ func RunsIn(scan ScanFunc, vol string, fn func(ref Ref, runs []model.Run) (bool,
 	})
 }
 
-// SplitPoint 给一个分区找切分点：从头数起、字节数到 target 之后的第一个「边界」键。
-// 边界是一个桶的第一条记录，或者一个对象自己的记录——对象名里没有 0，所以一个对象的记录在键的顺序上是连着的，
-// 从一个对象的记录前面切开，这个对象的东西才不会被分到两个分区里。
-// 这个分区里找不到这样的边界（数据太少、或者就是一个很大的对象）时返回 nil。
+// SplitPoint 给一个分区找切分点：从头数起、字节数到 target 之后的第一个桶的开头。
+//
+// 只在桶和桶之间切。一个桶整个待在一个分区里：外面找分区是按桶找的（一个桶的用量记录落在哪个分区，
+// 它的对象就都往哪个分区提交），列举和算用量也只问这一个分区。所以一个桶比自己那一半还大的时候，
+// 是在它后面的那个桶开头切；数完了还没到别的桶（最大的那个桶排在最后）：就在它前面切。
+// 前后都没有别的桶就不切（返回 nil）。
 func SplitPoint(r *shard.Reader, target int64) ([]byte, error) {
-	var at []byte
+	var (
+		at      []byte
+		last    []byte // 最后见到的那个桶的开头
+		buckets int    // 见到几个桶
+		crossed bool   // 已经数过 target 了，正在找下一个桶的开头
+		b       uint64 // 正在数的这个桶
+	)
 	err := r.Scan(nil, nil, func(k []byte, val func() []byte) (bool, error) {
-		if target > 0 {
-			target -= int64(len(k) + len(val()))
-			if target > 0 {
-				return true, nil
-			}
-		}
 		e, ok := parseKey(k)
-		if ok && (e.isUse || (e.upload == "" && e.part == 0)) {
-			at = append([]byte(nil), k...)
-			return false, nil
+		if !ok {
+			return true, nil
 		}
+		if e.bucket != b || buckets == 0 {
+			// 用量记录可能还没建，所以切分点自己拼：这个桶的第一条记录的键。
+			start := append([]byte(nil), UsageKey(e.bucket)...)
+			if crossed && buckets > 0 {
+				at = start
+				return false, nil
+			}
+			if buckets > 0 {
+				last = start
+			}
+			b, buckets = e.bucket, buckets+1
+		}
+		target -= int64(len(k) + len(val()))
+		crossed = target <= 0
 		return true, nil
 	})
 	if err != nil {
 		return nil, err
+	}
+	// 数完了还没到下一个桶的开头：最大的那个桶排在最后，就在它前面切（只有一个桶时 last 是空的，不切）。
+	if at == nil {
+		at = last
 	}
 	return at, nil
 }

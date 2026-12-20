@@ -51,6 +51,37 @@ func alignedRoot[T any](ctx context.Context, e *Engine, fn func(*shard.Reader) (
 	return v, err
 }
 
+// shardRow 读分区表里的一行：对齐之后读本机那一份，读到的不会比刚才提交的旧。found 说明这一行还在不在。
+func (e *Engine) shardRow(ctx context.Context, id uint64) (s model.Shard, found bool, err error) {
+	err = e.m.Read(ctx, shard.Root, func(r *shard.Reader) error {
+		x, ok, err := root.GetShard(r, id)
+		s, found = x, ok
+		return err
+	})
+	return s, found, err
+}
+
+// updateShard 改分区表里的一行：按根分区此刻的那一行来改（mutate 拿到的总是最新的），带上它的版本号提交；
+// 中间被别人改过（model.ErrStale）就重新读、重新改，所以 mutate 要能重复做。
+// 量大小的、补副本的、改状态的、切范围的各改各的字段，谁也不会把别人刚写的盖掉。
+// 这一行已经不在了返回 found=false。只登记新的一行不走这里（直接 OpPutShard，根分区不接受盖掉已有的行）。
+func (e *Engine) updateShard(ctx context.Context, id uint64, mutate func(s *model.Shard)) (found bool, err error) {
+	for range 3 {
+		var cur model.Shard
+		if cur, found, err = e.shardRow(ctx, id); err != nil || !found {
+			return found, err
+		}
+		mutate(&cur)
+		if err = proposeRoot(ctx, e, root.OpPutShard, root.ShardHead{ID: id, S: cur}, nil); err == nil {
+			return true, nil
+		}
+		if !errors.Is(err, model.ErrStale) {
+			return true, err
+		}
+	}
+	return true, err
+}
+
 // nodeTable 是名册：节点名 → 名册里那一行。本机那一份根分区一时读不了（刚起来还在恢复快照、主节点刚换人
 // 还没对齐上）就请别的节点代读，不让手上的请求白白失败。
 func (e *Engine) nodeTable(ctx context.Context) (map[string]model.Node, error) {

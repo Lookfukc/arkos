@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -27,6 +28,7 @@ import (
 	"arkos/internal/config"
 	"arkos/internal/console"
 	"arkos/internal/logging"
+	"arkos/internal/model"
 	"arkos/internal/s3"
 	"arkos/internal/store"
 )
@@ -55,6 +57,49 @@ func main() {
 	os.Exit(run())
 }
 
+// bootstrapAdmin 等到根分区能读了，再建首个管理员（attempt 就是「试一次」）。
+//
+// 整个集群一起重启的时候，头几十秒里根分区可能还没有主节点，或者本机还在回放日志、读超时。这不是配置错了，
+// 进程不该退出（三节点实机重启时见过一台因此「异常退出」）：两个口都还没开始监听，外面看到的只是「还没起来」，
+// 在这里等着就好。配置不合法这类错误照旧马上报出来。
+func bootstrapAdmin(ctx context.Context, log *slog.Logger, attempt func(context.Context) (string, error)) (string, error) {
+	const (
+		firstWait, maxWait = 250 * time.Millisecond, 2 * time.Second
+		reportEvery        = 10 * time.Second
+	)
+	wait, waited, reported := firstWait, time.Duration(0), time.Time{}
+	for {
+		password, err := attempt(ctx)
+		if err == nil {
+			if waited > 0 {
+				log.Info("根分区能读了，接着启动", "waited", waited.Round(time.Millisecond).String())
+			}
+			return password, nil
+		}
+		if ctx.Err() != nil || !stillStarting(err) {
+			return "", err
+		}
+		if time.Since(reported) >= reportEvery {
+			log.Warn("根分区现在读不了，等它选出主节点", "err", err, "waited", waited.Round(time.Second).String())
+			reported = time.Now()
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", err
+		case <-timer.C:
+		}
+		waited += wait
+		wait = min(2*wait, maxWait)
+	}
+}
+
+// stillStarting 说明这个错误是不是「集群还没起来」：没有主节点、主节点联系不上、等它等超时了。
+func stillStarting(err error) bool {
+	return errors.Is(err, model.ErrNotReady) || errors.Is(err, model.ErrUnavailable) || errors.Is(err, context.DeadlineExceeded)
+}
+
 // app 是装配好的 arkos：两个口各自的处理函数，加上启动时要知道的几件事。
 type app struct {
 	data         http.Handler    // S3 数据口：/healthz 加 S3 接口
@@ -76,14 +121,15 @@ func newApp(ctx context.Context, cfg *config.Config, version string, log *slog.L
 		peers = append(peers, store.Peer{ID: p.Name, Addr: p.Addr})
 	}
 	e, err := store.Open(cfg.DataDir, store.Options{
-		NodeID:    cfg.NodeID,
-		Listen:    cfg.InternalAddr,
-		Advertise: cfg.AdvertiseAddr,
-		Secret:    cfg.ClusterSecret,
-		Peers:     peers,
-		Join:      cfg.Join,
-		Replicas:  cfg.Replicas,
-		Version:   version,
+		NodeID:        cfg.NodeID,
+		Listen:        cfg.InternalAddr,
+		Advertise:     cfg.AdvertiseAddr,
+		Secret:        cfg.ClusterSecret,
+		Peers:         peers,
+		Join:          cfg.Join,
+		Replicas:      cfg.Replicas,
+		Version:       version,
+		MemTableBytes: int64(cfg.EngineMemTableMB) << 20,
 	}, log)
 	if err != nil {
 		return nil, fmt.Errorf("打开数据目录 %s 失败: %w", cfg.DataDir, err)
@@ -98,7 +144,10 @@ func newApp(ctx context.Context, cfg *config.Config, version string, log *slog.L
 	if err != nil {
 		return fail(fmt.Errorf("初始化管理口失败: %w", err))
 	}
-	password, _, err := adm.Bootstrap(ctx)
+	password, err := bootstrapAdmin(ctx, log, func(ctx context.Context) (string, error) {
+		password, _, err := adm.Bootstrap(ctx)
+		return password, err
+	})
 	if err != nil {
 		return fail(fmt.Errorf("创建首个管理员失败: %w", err))
 	}

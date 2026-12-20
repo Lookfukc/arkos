@@ -122,6 +122,7 @@ type Shard struct {
 	State    string   `json:"state"`   // opening | ready
 	Objects  int64    `json:"objects"` // 最近一次统计的对象数，控制台用
 	Bytes    int64    `json:"bytes"`   // 最近一次统计的元数据字节数
+	Rev      uint64   `json:"rev"`     // 这一行被改过几次：整行提交的时候带上读到它的那一刻的值，对不上会被拒绝
 }
 
 // 卷的状态。

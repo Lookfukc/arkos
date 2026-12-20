@@ -251,27 +251,26 @@ func proposeRoot(ctx context.Context, e *Engine, op uint32, head any, ret any) e
 	return out.Value(ret)
 }
 
-// objectOp 提交一条对象分区的命令。命令落在哪个分区由桶决定；刚分裂过、手里的分区表还是旧的，就重查一次再提交。
+// objectOp 提交一条对象分区的命令。命令落在哪个分区由桶决定。刚分裂过、手里的分区表还是旧的，
+// 状态机会回 ErrMoved：让缓存作废，等新的那一段转为可用，重新找分区再提交。
 func (e *Engine) objectOp(ctx context.Context, bid uint64, fn func(sid uint64) (model.Command, error)) (*model.Outcome, error) {
-	s, err := e.bucketShardWait(ctx, bid)
-	if err != nil {
-		return nil, err
-	}
-	cmd, err := fn(shardID(s))
-	if err != nil {
-		return nil, err
-	}
-	out, err := e.m.Propose(ctx, shardID(s), cmd)
-	if err != nil && errors.Is(err, model.ErrMoved) {
-		e.smu.Lock()
-		e.shardsAt = time.Time{}
-		e.smu.Unlock()
-		if s, err = e.bucketShardWait(ctx, bid); err == nil {
-			cmd, err = fn(shardID(s))
-			if err == nil {
-				out, err = e.m.Propose(ctx, shardID(s), cmd)
-			}
+	var (
+		out *model.Outcome
+		err error
+	)
+	for range 4 {
+		var s model.Shard
+		if s, err = e.bucketShardWait(ctx, bid); err != nil {
+			return nil, err
 		}
+		var cmd model.Command
+		if cmd, err = fn(shardID(s)); err != nil {
+			return nil, err
+		}
+		if out, err = e.m.Propose(ctx, shardID(s), cmd); !errors.Is(err, model.ErrMoved) {
+			return out, err
+		}
+		e.forgetShards()
 	}
 	return out, err
 }

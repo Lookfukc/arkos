@@ -22,7 +22,7 @@ type WireErr struct {
 type QuotaNum struct{ Used, Quota, Growth int64 }
 
 // plainSentinels 是状态机会返回的普通错误。带 HTTP 语义的那些不用列：它们按状态码和错误码传（见 EncodeErr）。
-var plainSentinels = []error{ErrNotFound, ErrNameTaken, ErrMoved, ErrSettingNotFound}
+var plainSentinels = []error{ErrNotFound, ErrNameTaken, ErrMoved, ErrSettingNotFound, ErrStale}
 
 // EncodeErr 把一个错误变成能上网、能还原的形式。
 func EncodeErr(err error) *WireErr {

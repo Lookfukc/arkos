@@ -15,6 +15,8 @@ var (
 	ErrNameTaken = errors.New("name already taken")
 	// ErrMoved 表示这个键已经归别的分区管了（刚分裂过、调用方手里的分区表还是旧的），重新查一下分区表再试。
 	ErrMoved = errors.New("the key belongs to another shard now; retry")
+	// ErrStale 表示要改的那一行在读出来之后被别人改过了（整行提交的时候版本号对不上）。重新读一遍再提交。
+	ErrStale = errors.New("the row changed since it was read; read again and retry")
 )
 
 // 集群暂时没法服务的错误：没有主节点，或者主节点联系不上。

@@ -30,21 +30,33 @@ var ErrNotReady = errors.New("shard is not ready on this node")
 // memberTimeout 是一次成员变更、一次转移主节点最多等多久。
 const memberTimeout = 30 * time.Second
 
+// slowOpen 是打开一个分区慢到要记一条日志的时长（日志多的分区回放起来慢，见 openGroup）。
+const slowOpen = time.Second
+
+type openingGroup struct {
+	done  chan struct{}
+	group *Group
+	err   error
+}
+
 // InitialPeer 是首次启动建群时的一个初始成员。
 type InitialPeer struct{ ID, Addr string }
 
 type Options struct {
-	ID     string        // 本机节点名
-	Listen string        // 内部端口的监听地址
-	Inner  string        // 内部端口的拨号地址（自己转给自己时用）；空则取 127.0.0.1 加监听到的端口
-	Advert string        // 告诉其它节点的内部地址 host:port；空则自动探测本机 IP
-	Token  string        // 内部接口的口令
-	Root   string        // 数据目录
-	Peers  []InitialPeer // 首次启动建群用的初始成员
-	Join   string        // 加入已有集群：任意一个节点的内部地址
-	Log    *slog.Logger
-	Halt   func(error)    // 状态机不可信时调；默认记日志后退出进程
-	Routes func(*Manager) // 在内部端口开始服务之前调用，用来往上面挂引擎自己的接口
+	ID     string // 本机节点名
+	Listen string // 内部端口的监听地址
+	Inner  string // 内部端口的拨号地址（自己转给自己时用）；空则取 127.0.0.1 加监听到的端口
+	Advert string // 告诉其它节点的内部地址 host:port；空则自动探测本机 IP
+	Token  string // 内部接口的口令
+	Root   string // 数据目录
+	// MemTableBytes 是元数据库内存表的大小（写进来的数据先攒在这里，满了才整份落盘）；0 用默认的 64 MiB。
+	// 要不要调见 docs/bench-cluster-v2.md 第 5 节；默认值在 memTableBytes。
+	MemTableBytes int64
+	Peers         []InitialPeer // 首次启动建群用的初始成员
+	Join          string        // 加入已有集群：任意一个节点的内部地址
+	Log           *slog.Logger
+	Halt          func(error)    // 状态机不可信时调；默认记日志后退出进程
+	Routes        func(*Manager) // 在内部端口开始服务之前调用，用来往上面挂引擎自己的接口
 	// ReplicasOf 查一个分区的副本名单（节点名）。本机不是这个分区的副本、要请别人转交命令时用。
 	ReplicasOf func(ctx context.Context, shard uint64) ([]string, error)
 	// ResolveNode 把节点名换成内部地址。Raft 拨号、找主节点都用它；由上层按名册实现。
@@ -82,6 +94,8 @@ type Manager struct {
 
 	mu     sync.RWMutex
 	groups map[uint64]*Group
+	// opening 是正在打开的分区：同一个分区别开两遍；Drop 碰上它就等它开完再关。
+	opening map[uint64]*openingGroup
 
 	// addrs 是名册里节点地址的缓存（ServerAddr）。
 	addrMu sync.Mutex
@@ -106,6 +120,7 @@ func Open(o Options) (m *Manager, err error) {
 		peerAddrs: make(map[string]string, len(o.Peers)),
 		appliers:  make(map[string]Applier),
 		groups:    make(map[uint64]*Group),
+		opening:   make(map[uint64]*openingGroup),
 		addrs:     make(map[string]addrEntry),
 	}
 	for _, p := range o.Peers {
@@ -126,7 +141,7 @@ func Open(o Options) (m *Manager, err error) {
 			_ = built.Close()
 		}
 	}()
-	if m.eng, err = OpenEngine(filepath.Join(m.root, "engine"), m.log); err != nil {
+	if m.eng, err = OpenEngine(filepath.Join(m.root, "engine"), m.log, o.MemTableBytes); err != nil {
 		return nil, err
 	}
 	if m.logs, err = openLogStore(filepath.Join(m.root, "raft.db")); err != nil {
@@ -138,6 +153,10 @@ func Open(o Options) (m *Manager, err error) {
 	}
 	m.logs.onFail = m.halt
 	m.logs.slow = func(n int, d time.Duration) {
+		if d >= verySlow {
+			m.log.Warn("Raft 日志落盘很慢", "entries", n, "ms", d.Milliseconds())
+			return
+		}
 		m.log.Debug("Raft 日志落盘很慢", "entries", n, "ms", d.Milliseconds())
 	}
 	if err = m.logs.startCheckpoints(m.log); err != nil {
@@ -255,31 +274,65 @@ func (m *Manager) RegisterApplier(kind string, a Applier) { m.appliers[kind] = a
 // Ensure 保证一个分区在本机有一个打开的组。keep 为假时先清掉引擎里这段范围的旧数据：
 // 本机以前是别的分区的副本、留下过同一段范围的键，那些不属于这个分区。
 // 已经打开的组原样保留：它的范围由它自己应用日志时调整，以根分区里登记的为准只是初值。
+//
+// 打开在锁外面做。打开一个日志多的分区要好几秒（Raft 启动时把上一份快照之后的日志逐条读一遍，见 openGroup），
+// 这段时间里本机别的分区照常干活：Group 不用等它。
 func (m *Manager) Ensure(rng Range, keep bool) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if g := m.groups[rng.ID]; g != nil {
+		m.mu.Unlock()
 		return nil
 	}
+	if w := m.opening[rng.ID]; w != nil {
+		m.mu.Unlock()
+		<-w.done
+		return w.err
+	}
+	w := &openingGroup{done: make(chan struct{})}
+	m.opening[rng.ID] = w
+	m.mu.Unlock()
+
+	var g *Group
+	var err error
 	if !keep {
-		if err := m.eng.Clear(rng); err != nil {
-			return err
+		err = m.eng.Clear(rng)
+	}
+	if err == nil {
+		started := time.Now()
+		if g, err = m.openGroup(rng); err == nil {
+			w.group = g
+		}
+		if d := time.Since(started); d >= slowOpen {
+			m.log.Warn("打开一个分区很慢", "shard", rng.ID, "took", d.Round(time.Millisecond).String(),
+				"logs", g.openLogs, "inRaft", g.openRaft.Round(time.Millisecond).String(), "err", err)
 		}
 	}
-	g, err := m.openGroup(rng)
-	if err != nil {
-		return err
+
+	m.mu.Lock()
+	delete(m.opening, rng.ID)
+	w.err = err
+	if err == nil && m.groups[rng.ID] == nil {
+		m.groups[rng.ID] = g
 	}
-	m.groups[rng.ID] = g
-	return nil
+	m.mu.Unlock()
+	close(w.done)
+	return err
 }
 
 // Drop 让本机不再当一个分区的副本：停掉它的组，删掉它的日志、快照和引擎里的数据。
+// 这个分区还在打开的话，等它开完再关。
 func (m *Manager) Drop(id uint64) error {
 	m.mu.Lock()
 	g := m.groups[id]
 	delete(m.groups, id)
+	w := m.opening[id]
 	m.mu.Unlock()
+	if w != nil {
+		<-w.done
+		if g == nil {
+			g = w.group
+		}
+	}
 	if g == nil {
 		return nil
 	}

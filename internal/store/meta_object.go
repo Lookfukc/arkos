@@ -52,23 +52,24 @@ func objReader[R any](op string, fn func(*shard.Reader, *BucketArgs) (R, bool, e
 	}
 }
 
-// queryObject 在管着这个桶的对象分区上读。分区表过期（ErrMoved）就重查一次再来。
+// queryObject 在管着这个桶的对象分区上读。分区表过期（ErrMoved）就重查再来，和写入那边一样。
 func queryObject[R any](ctx context.Context, e *Engine, bid uint64, op string, args *BucketArgs) (R, bool, error) {
 	var zero R
-	for range 2 {
-		s, err := e.bucketShardWait(ctx, bid)
-		if err != nil {
+	var v R
+	var ok bool
+	var err error
+	for range 4 {
+		var s model.Shard
+		if s, err = e.bucketShardWait(ctx, bid); err != nil {
 			return zero, false, err
 		}
-		v, ok, err := query[BucketArgs, R](ctx, e, shardID(s), op, args)
+		v, ok, err = query[BucketArgs, R](ctx, e, shardID(s), op, args)
 		if !errors.Is(err, model.ErrMoved) {
 			return v, ok, err
 		}
-		e.smu.Lock()
-		e.shardsAt = time.Time{}
-		e.smu.Unlock()
+		e.forgetShards()
 	}
-	return zero, false, model.ErrMoved
+	return zero, false, err
 }
 
 // bucketRef 是「一个桶在哪个对象分区上」，一次查好，后面读写都用它。

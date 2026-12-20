@@ -747,6 +747,19 @@ func (*Applier) Apply(tx *shard.Tx, _ uint64, cmd model.Command) (any, error) {
 			return nil, badHead(err)
 		}
 		h.S.ID = model.ShardID(h.ID)
+		// 整行提交要带上读到它的时候的版本号。量大小的、补副本的、改状态的、切范围的都会改这一行：
+		// 谁拿着旧行整行写回来，就把别人刚写的盖掉了（比如把刚补上的副本抹掉）。对不上就拒绝，让提交的人重读再提交。
+		cur, found, lerr := load[model.Shard](tx, shardKey(h.ID))
+		if lerr != nil {
+			return nil, lerr
+		}
+		if found && cur.Rev != h.S.Rev {
+			return nil, model.ErrStale
+		}
+		if !found && h.S.Rev != 0 {
+			return nil, model.ErrNotFound // 这一行已经不在了
+		}
+		h.S.Rev++
 		return nil, save(tx, shardKey(h.ID), h.S)
 
 	case OpPutVolume:

@@ -37,13 +37,14 @@ const (
 	beatBudget   = 5 * time.Second  // 一拍心跳最多花多久：发不出去就等下一拍
 	offlineAfter = 15 * time.Second // 名册里的节点多久没心跳算离线（心跳也是每 passEvery 一次）
 	removeAfter  = 10 * time.Minute // 节点离线多久才把它从分区、卷的名单里摘掉（早点回来就不用换人）
-	compactWait  = time.Minute      // 卷封口之后等多久才能压实：让当时还在传的对象先把元数据提交上去
 	maxVoters    = 3                // 一个分区最多几个有投票权的副本
 	// assembleWait 是刚起群时「等根分区的成员都上线再建第一个对象分区」最多等多久。
 	assembleWait = time.Minute
 	// shardRepairBudget 是一轮里补分区副本这件事总共最多花的时间，shardChangeBudget 是其中给一个分区的。
 	shardRepairBudget = 10 * time.Second
 	shardChangeBudget = 3 * time.Second
+	// slowStep 是后台整理的一步慢到要记一条日志的时长。节点刚起来那一阵「什么都不动」靠这条查。
+	slowStep = 2 * time.Second
 	// dropAfter 是卷的副本名单里去掉本机之后，本机这一份留多久再删（见 localDuties）。
 	dropAfter = 5 * time.Minute
 	// copyBudget 是后台拷一张卷最多花多久：几个 GiB 的卷在慢盘上也要拷得完。
@@ -92,10 +93,19 @@ func (e *Engine) pass(ctx context.Context) {
 		e.log.Warn("本机正在被移出集群：手上的数据挪到别的节点之后进程会退出")
 	}
 	e.noteNodeChanges()
-	e.reconcileShards(ctx)
-	e.localDuties(ctx)
+	e.step("reconcileShards", func() { e.reconcileShards(ctx) })
+	e.step("localDuties", func() { e.localDuties(ctx) })
 	if e.rootLeader() == e.id {
-		e.leaderDuties(ctx)
+		e.step("leaderDuties", func() { e.leaderDuties(ctx) })
+	}
+}
+
+// step 做后台整理的一步并计时，慢的记一条。
+func (e *Engine) step(name string, fn func()) {
+	started := time.Now()
+	fn()
+	if d := time.Since(started); d >= slowStep {
+		e.log.Warn("后台整理的一步很慢", "step", name, "took", d.Round(time.Millisecond).String())
 	}
 }
 
@@ -109,7 +119,11 @@ func (e *Engine) liveness(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		started := time.Now()
 		e.beat(ctx)
+		if d := time.Since(started); d >= slowStep {
+			e.log.Warn("一拍心跳很慢", "took", d.Round(time.Millisecond).String())
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -363,73 +377,85 @@ func (e *Engine) localDuties(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	for _, v := range vols {
-		mine := slices.Contains(v.Replicas, e.id)
-		have := e.vols.Has(v.ID)
-		if !mine || v.State == model.VolRetiring {
-			e.clearLag(v.ID)
-		}
-		if mine {
-			e.clearOffList(v.ID)
-		}
-		if v.Primary == e.id && have && v.State != model.VolRetiring {
-			// 本机是主副本：记录都从本机推出去，本机这一份不会比谁短。背上的「短了」「缺了一段」都去掉。
-			e.clearLag(v.ID)
-			e.vols.ClearBehind(v.ID)
-		}
-		if v.Primary != e.id && e.vols.Owns(v.ID) && v.State != model.VolRetiring {
-			// 卷表里写着别的节点才是主副本，本机却也在往这个卷里写：两边都当自己是主副本。以卷表为准——
-			// 本机停止往里写，这一份整个换成主副本那一份。两边各写各的还互相推，两边这份都会对不上。
-			e.log.Error("卷表里本机不是这个卷的主副本，本机却在往里写：停止写入，换成主副本那一份", "vol", v.ID, "primary", v.Primary)
-			e.vols.Relinquish(v.ID, fmt.Errorf("卷表里 %s 才是卷 %s 的主副本", v.Primary, v.ID))
-			if have {
-				e.resyncVolume(ctx, v, true)
+	e.step("volumes", func() {
+		for _, v := range vols {
+			mine := slices.Contains(v.Replicas, e.id)
+			have := e.vols.Has(v.ID)
+			if !mine || v.State == model.VolRetiring {
+				e.clearLag(v.ID)
 			}
-			continue
-		}
-		switch volumeDutyFor(v, e.id, have, e.leaving.Load(), e.vols.Behind(v.ID)) {
-		case dutyRetire:
-			e.retireVolume(ctx, v)
-		case dutyDrop:
-			e.dropVolume(v.ID)
-		case dutyResync:
-			e.resyncVolume(ctx, v, false)
-		case dutyCheckTail:
-			// 本机有这个卷：核对它是不是真的和主副本一样长（见 checkTail）。
-			e.checkTail(ctx, v)
-		case dutyDropLater:
-			// 名单里已经没有本机（副本换人了）：本机这一份删掉。先留一会儿再删——名单刚改的那一会儿新副本
-			// 多半还没拷完，本机要是被误判成离线了，名单还会改回来；这会儿就删，这个卷可能一份在线的都不剩了。
-			if v.Primary == e.id {
-				// 卷表里本机是主副本、名单里却没有本机：两处不一致，这一份不能删，等根分区的主节点把名单改对。
-				if e.every("stuck:"+v.ID, time.Hour) {
-					e.log.Warn("卷表里本机是主副本，名单里却没有本机：先不删本机这一份", "vol", v.ID)
+			if mine {
+				e.clearOffList(v.ID)
+			}
+			if v.Primary == e.id && have && v.State != model.VolRetiring {
+				// 本机是主副本：记录都从本机推出去，本机这一份不会比谁短。背上的「短了」「缺了一段」都去掉。
+				e.clearLag(v.ID)
+				e.vols.ClearBehind(v.ID)
+			}
+			if v.Primary != e.id && e.vols.Owns(v.ID) && v.State != model.VolRetiring {
+				// 卷表里写着别的节点才是主副本，本机却也在往这个卷里写：两边都当自己是主副本。以卷表为准——
+				// 本机停止往里写，这一份整个换成主副本那一份。两边各写各的还互相推，两边这份都会对不上。
+				e.log.Error("卷表里本机不是这个卷的主副本，本机却在往里写：停止写入，换成主副本那一份", "vol", v.ID, "primary", v.Primary)
+				e.vols.Relinquish(v.ID, fmt.Errorf("卷表里 %s 才是卷 %s 的主副本", v.Primary, v.ID))
+				if have {
+					e.resyncVolume(ctx, v, true)
 				}
 				continue
 			}
-			if time.Since(e.offListSince(v.ID)) >= dropAfter {
+			switch volumeDutyFor(v, e.id, have, e.leaving.Load(), e.vols.Behind(v.ID)) {
+			case dutyRetire:
+				e.retireVolume(ctx, v)
+			case dutyDrop:
 				e.dropVolume(v.ID)
-				e.clearOffList(v.ID)
+			case dutyResync:
+				e.resyncVolume(ctx, v, false)
+			case dutyCheckTail:
+				// 本机有这个卷：核对它是不是真的和主副本一样长（见 checkTail）。
+				e.checkTail(ctx, v)
+			case dutyDropLater:
+				// 名单里已经没有本机（副本换人了）：本机这一份删掉。先留一会儿再删——名单刚改的那一会儿新副本
+				// 多半还没拷完，本机要是被误判成离线了，名单还会改回来；这会儿就删，这个卷可能一份在线的都不剩了。
+				if v.Primary == e.id {
+					// 卷表里本机是主副本、名单里却没有本机：两处不一致，这一份不能删，等根分区的主节点把名单改对。
+					if e.every("stuck:"+v.ID, time.Hour) {
+						e.log.Warn("卷表里本机是主副本，名单里却没有本机：先不删本机这一份", "vol", v.ID)
+					}
+					continue
+				}
+				if time.Since(e.offListSince(v.ID)) >= dropAfter {
+					e.dropVolume(v.ID)
+					e.clearOffList(v.ID)
+				}
 			}
 		}
-	}
+	})
 	e.semu.Lock()
 	waiting := make([]string, 0, len(e.seals))
 	for id := range e.seals {
 		waiting = append(waiting, id)
 	}
 	e.semu.Unlock()
-	for _, id := range waiting {
-		e.sealVolume(ctx, id)
-	}
-	e.sweepVolumes(vols)
-	e.expireUploads(ctx)
+	e.step("seals", func() {
+		for _, id := range waiting {
+			e.sealVolume(ctx, id)
+		}
+	})
+	e.step("sweepVolumes", func() { e.sweepVolumes(vols) })
+	e.step("sealIdleVolumes", func() { e.sealIdleVolumes(ctx, vols) })
+	// 压实看的是「本机是不是这个卷的主副本」，和根分区谁是主节点没关系，所以每台都跑。卷的主副本是
+	// 建它的那台节点自己，只让根分区的主节点跑的话，别的节点建的卷封了口也永远没人压、地方一直占着。
+	e.step("compactVolumes", func() { e.compactVolumes(ctx) })
+	e.step("expireUploads", func() { e.expireUploads(ctx) })
 	e.bmu.Lock()
 	flagged := len(e.badv) > 0
 	e.bmu.Unlock()
 	if flagged {
-		e.repairVolumes(ctx, true)
+		e.step("repairVolumes(mine)", func() { e.repairVolumes(ctx, true) })
 	}
+	// 量大小、分裂按的是「本机是不是这个分区的主节点」，和根分区谁是主节点没关系，所以每台都跑。
+	// 放在根分区的主节点那里跑的话，两边的主节点不是同一台时（整群重启之后多半如此），刚分出来的
+	// 分区在表里就一直量不出大小。
+	e.step("splitShards", func() { e.splitShards(ctx) })
 }
 
 // sweepVolumes 删掉本机上卷表里已经没有的卷文件。正常情况下不会有（名单里少了本机的时候上面就删了），
@@ -697,21 +723,21 @@ func (e *Engine) expireUploads(ctx context.Context) {
 
 func (e *Engine) leaderDuties(ctx context.Context) {
 	nodes, _ := e.nodeTable(ctx)
-	for _, n := range nodes {
-		if n.Status == model.NodeOnline && time.Since(n.LastSeen) > offlineAfter {
-			_ = proposeRoot(ctx, e, root.OpSetNodeStatus, root.NodeStatusHead{ID: n.ID, Status: model.NodeOffline}, nil)
+	e.step("offline-sweep", func() {
+		for _, n := range nodes {
+			if n.Status == model.NodeOnline && time.Since(n.LastSeen) > offlineAfter {
+				_ = proposeRoot(ctx, e, root.OpSetNodeStatus, root.NodeStatusHead{ID: n.ID, Status: model.NodeOffline}, nil)
+			}
 		}
-	}
-	e.repairRootVoters(ctx)
-	e.ensureFirstShard(ctx)
-	e.probeOpening(ctx)
-	e.repairShards(ctx)
-	e.sealOrphanVolumes(ctx)
-	e.repairVolumes(ctx, false)
-	e.forgetNodes(ctx, nodes)
-	e.tidyRoot(ctx)
-	e.splitShards(ctx)
-	e.compactVolumes(ctx)
+	})
+	e.step("repairRootVoters", func() { e.repairRootVoters(ctx) })
+	e.step("ensureFirstShard", func() { e.ensureFirstShard(ctx) })
+	e.step("probeOpening", func() { e.probeOpening(ctx) })
+	e.step("repairShards", func() { e.repairShards(ctx) })
+	e.step("sealOrphanVolumes", func() { e.sealOrphanVolumes(ctx) })
+	e.step("repairVolumes", func() { e.repairVolumes(ctx, false) })
+	e.step("forgetNodes", func() { e.forgetNodes(ctx, nodes) })
+	e.step("tidyRoot", func() { e.tidyRoot(ctx) })
 }
 
 // repairRootVoters 让根分区凑够有投票权的节点。新节点入群时先加进根分区当不投票的副本（见 admit），
@@ -729,9 +755,9 @@ func (e *Engine) repairRootVoters(ctx context.Context) {
 	}
 	peers := g.Peers()
 	want, voters := min(e.shardCopies(len(online)), len(online)), 0
-	member := make(map[string]bool, len(peers))
+	member, voter := make(map[string]bool, len(peers)), make(map[string]bool, len(peers))
 	for _, p := range peers {
-		member[p.ID] = true
+		member[p.ID], voter[p.ID] = true, p.Voter
 		if p.Voter {
 			voters++
 		}
@@ -740,7 +766,9 @@ func (e *Engine) repairRootVoters(ctx context.Context) {
 		if voters >= want {
 			return
 		}
-		if n.ID == e.id || !member[n.ID] {
+		// 已经有投票权的不算。再给它加一次，Raft 库不拒绝、票数也不会真的多一张，这里却会以为够了，
+		// 排在它后面还没拿到投票权的节点就一直轮不到（第三台比第二台晚入群的时候就是这样）。
+		if n.ID == e.id || !member[n.ID] || voter[n.ID] {
 			continue
 		}
 		if err := e.m.ChangeMember(ctx, shard.Root, shard.MemberChange{Action: "add", ID: n.ID, Addr: n.Addr, Voter: true}); err != nil {
@@ -872,20 +900,22 @@ func (e *Engine) probeOpening(ctx context.Context) {
 		if s.State != model.ShardOpening && s.State != model.ShardSplitting {
 			continue
 		}
-		// 本机是它的副本、可组还没打开（名单是这一轮才定的）：先不试。试一次要等上好几秒，
-		// 会把控制循环卡住；组开起来了下一轮自然会试。
-		if g := e.m.Group(shardID(s)); g == nil && slices.Contains(s.Replicas, e.id) {
-			continue
-		}
 		if s.State == model.ShardSplitting {
+			// 先让左边那半切开。这一步不等右半的组：右半要等左边切开了才建得起来（见 reconcileShards），
+			// 顺序反了就谁也动不了。左边已经切开了的话，这条命令在状态机里什么都不做。
 			left, ok := leftOf(list, s)
 			if !ok {
 				continue
 			}
 			if _, err := proposeTo(ctx, e, left, objmeta.OpSplit, objmeta.SplitHead{NewID: shardID(s), At: s.Start}); err != nil {
-				e.log.Debug("让左边那半切开没办成", "shard", s.ID, "left", left, "err", err)
+				e.log.Warn("让左边那半切开没办成", "shard", s.ID, "left", left, "err", err)
 				continue
 			}
+		}
+		// 本机是它的副本、可组还没打开（名单是这一轮才定的）：先不试。试一次要等上好几秒，
+		// 会把控制循环卡住；组开起来了下一轮自然会试。
+		if g := e.m.Group(shardID(s)); g == nil && slices.Contains(s.Replicas, e.id) {
+			continue
 		}
 		probe, cancel := context.WithTimeout(ctx, 3*time.Second)
 		_, err := e.m.Propose(probe, shardID(s), model.Command{Op: model.OpNoop, At: now()})
@@ -893,8 +923,7 @@ func (e *Engine) probeOpening(ctx context.Context) {
 		if err != nil {
 			continue
 		}
-		s.State = model.ShardReady
-		if err := proposeRoot(ctx, e, root.OpPutShard, root.ShardHead{ID: shardID(s), S: s}, nil); err != nil {
+		if _, err := e.updateShard(ctx, shardID(s), func(x *model.Shard) { x.State = model.ShardReady }); err != nil {
 			e.log.Warn("分区改成可用没记上", "shard", s.ID, "err", err)
 		}
 	}
@@ -1070,7 +1099,8 @@ func (e *Engine) repairOneShard(ctx context.Context, s model.Shard, online []mod
 	}
 	s.Voters = voters
 	if changed {
-		if err := proposeRoot(ctx, e, root.OpPutShard, root.ShardHead{ID: id, S: s}, nil); err != nil {
+		// 只写名单。量大小、改状态的可能刚改过这一行，按最新的那一行改，不把它们盖掉。
+		if _, err := e.updateShard(ctx, id, func(x *model.Shard) { x.Replicas, x.Voters = s.Replicas, s.Voters }); err != nil {
 			e.log.Warn("改分区的名单没记上", "shard", id, "err", err)
 		}
 		e.poke()

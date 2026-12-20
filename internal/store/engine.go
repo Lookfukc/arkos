@@ -34,6 +34,8 @@ type Options struct {
 	Join      string // 要加入的集群里任意一个节点的内部地址
 	Replicas  int    // 目标副本数：分区和数据卷各存几份，1 到 3；0 表示 2
 	Version   string
+	// MemTableBytes 是元数据库内存表的大小；0 用默认的 64 MiB。要不要调见 docs/bench-cluster-v2.md 第 5 节。
+	MemTableBytes int64
 }
 
 // Peer 是第一次启动时一起建群的一个成员。
@@ -112,6 +114,9 @@ type Engine struct {
 	// measured 记着上一次量各个分区大小时它的 Churn 是多少：量一次要把整个分区读一遍，
 	// 得靠它知道「自上次量过之后又写进来了多少」，够多了才再量（见 splitShards）。归 cmu 管。
 	measured map[string]int64
+	// fresh 记着刚分裂出来的分区：表里它的大小还是切之前的（左半是整个分区的，右半是 0）。
+	// 等本机把它切开之后先量一遍，不看写入量也不到点（见 splitShards）。归 cmu 管。
+	fresh map[string]bool
 	// seen 是上一轮名册里各节点的状态（离线、回来要记日志，见 noteNodeChanges）。归 cmu 管。
 	seen map[string]string
 	// left 记着哪些卷的名单里已经没有本机、是从什么时候看到的（留一会儿再删本机那一份，见 localDuties）。
@@ -123,6 +128,9 @@ type Engine struct {
 	// compacting 是此刻正在被压实的卷（一个节点一次只压一个）。
 	compmu     sync.Mutex
 	compacting map[string]bool
+	// idle 记着每个还在写的卷上回看到本机这份是多长、从什么时候起就没再长过（见 sealIdleVolumes）。归 idmu 管。
+	idmu sync.Mutex
+	idle map[string]idleMark
 	// leaving 说明本机正在被移出集群（或者已经移出）：不再接新的写入。
 	leaving atomic.Bool
 	// joined 说明本机已经在名册里（入群之后才去读设置里的目标副本数）。beatMu 让两头来的心跳一拍一拍地来。
@@ -234,7 +242,7 @@ func Open(dir string, o Options, log *slog.Logger) (*Engine, error) {
 	}
 	e.m, err = shard.Open(shard.Options{
 		ID: e.id, Listen: o.Listen, Advert: o.Advertise, Token: o.Secret, Root: dir,
-		Peers: peers, Join: o.Join, Log: log,
+		Peers: peers, Join: o.Join, Log: log, MemTableBytes: o.MemTableBytes,
 		ReplicasOf:   e.replicasOf,
 		ResolveNode:  e.resolveNode,
 		UnknownShard: func() { e.poke() }, // 别的节点给本机还没打开的分区发来了连接：马上去看名单
@@ -377,18 +385,25 @@ func (e *Engine) loadShards(ctx context.Context) ([]model.Shard, error) {
 	return list, nil
 }
 
-// bucketShardWait 是给请求用的：集群刚建起来的时候第一个对象分区要几秒钟才建好，这期间进来的写请求
-// 等一等它（顺便把控制循环叫醒），别直接回「暂时不可用」。控制循环自己不用它（会把自己等死）。
+// bucketShardWait 是给请求用的，等到管着这个桶的对象分区可以用为止：
+//   - 集群刚建起来的时候第一个对象分区要几秒钟才建好；
+//   - 刚分裂过：桶归了新的那一段，而新的一段还没转为可用、手里的分区表也可能还是旧的。
+//
+// 这期间进来的请求等一等（顺手把控制循环叫醒），别直接回「暂时不可用」。控制循环自己不用它（会把自己等死）。
 func (e *Engine) bucketShardWait(ctx context.Context, id uint64) (model.Shard, error) {
 	deadline := time.Now().Add(waitShard)
 	for {
 		s, err := e.bucketShard(ctx, id)
-		if err == nil {
+		if err == nil && s.State == model.ShardReady {
 			return s, nil
 		}
-		if !errors.Is(err, model.ErrUnavailable) || time.Now().After(deadline) {
+		if err == nil {
+			err = fmt.Errorf("分区 %s 还没转为可用（%s）: %w", s.ID, s.State, model.ErrUnavailable)
+		}
+		if time.Now().After(deadline) || (err != nil && !errors.Is(err, model.ErrUnavailable)) {
 			return s, err
 		}
+		e.forgetShards() // 手里的分区表可能就是旧的：下一轮重新读
 		e.poke()
 		select {
 		case <-ctx.Done():
@@ -396,6 +411,13 @@ func (e *Engine) bucketShardWait(ctx context.Context, id uint64) (model.Shard, e
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
+}
+
+// forgetShards 让缓存的分区表作废，下一次读分区表重新去根分区拿。
+func (e *Engine) forgetShards() {
+	e.smu.Lock()
+	e.shardsAt = time.Time{}
+	e.smu.Unlock()
 }
 
 // shardOf 找出一个键归哪个对象分区管。

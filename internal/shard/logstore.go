@@ -61,12 +61,14 @@ type logStore struct {
 	// onFail 在日志落盘出错时调用：一个库坏了，所有分区都不可信，停掉整个节点。
 	onFail func(error)
 
-	qmu   sync.Mutex
-	q     []shardLogs              // 排着还没写的
-	count map[uint64]int           // 每个分区「排着 + 正在写」的日志条数
-	idle  map[uint64]chan struct{} // 某个分区还有日志没落完时，这里有一个开着的通道；写完了关掉
-	wake  chan struct{}            // 有活干了往里放一个信号（容量 1）
-	done  chan struct{}            // 后台协程退出了
+	qmu     sync.Mutex
+	q       []shardLogs              // 排着还没写的
+	jobs    []deleteJob              // 排着还没删的日志（见 shardLogStore.DeleteRange）
+	batches int                      // 上次删日志之后写了几批（见 next）
+	count   map[uint64]int           // 每个分区「排着 + 正在写」的日志条数
+	idle    map[uint64]chan struct{} // 某个分区还有日志没落完时，这里有一个开着的通道；写完了关掉
+	wake    chan struct{}            // 有活干了往里放一个信号（容量 1）
+	done    chan struct{}            // 后台协程退出了
 
 	// durable 是每个分区已经落盘的最大序号；它变了就关掉那个分区的 durableCh 再换一个新的。
 	// 落盘出了错记在 failErr 里，等的人都会拿到它。
@@ -88,6 +90,9 @@ type logStore struct {
 
 	// slow 一直有值：一批日志落盘超过 slowOp 才会被叫到。
 	slow func(n int, d time.Duration)
+
+	// afterChunk 每删完一段日志叫一次，只有测试用（看删日志有没有给新日志让路）。
+	afterChunk func()
 }
 
 // shardLogs 是排在一起的一批日志，它们属于同一个分区。
@@ -95,6 +100,24 @@ type shardLogs struct {
 	id   uint64
 	logs []*raft.Log
 }
+
+// deleteJob 是「把某个分区序号在 [min, max] 里的日志删掉」这件事，做完了把结果放进 done。
+type deleteJob struct {
+	id       uint64
+	min, max uint64
+	done     chan error
+}
+
+// deleteChunk 是删日志时一个事务最多删多少条。分区拍完快照要把成千上万条带数据的日志删掉，测过：
+// 两万条、每条 20 KiB，一口气删要占着库 1.1 秒（盘忙的时候好几秒）。这个库只有一条连接，占着的时候
+// 谁也写不了日志，整个节点的写入都停。所以拆成小段，写几批日志、删一段日志交替着做（见 next）。
+var deleteChunk uint64 = 250
+
+const (
+	maxBatchEntries = 512     // 写日志的一批最多多少条（至少写一整段）
+	maxBatchBytes   = 4 << 20 // 写日志的一批最多多少字节的负载
+	chunksEvery     = 4       // 写了几批日志之后，有排着的删除就让出一次
+)
 
 func openLogStore(path string) (*logStore, error) {
 	// 自动检查点关掉，改由后台定时做（见 startCheckpoints）：放在提交里做，就是某一批日志的落盘替所有人等。
@@ -192,6 +215,79 @@ func (s *logStore) Close() error {
 type shardLogStore struct {
 	s  *logStore
 	id uint64
+	// ahead 是顺序读日志时的预读缓冲，见 readAhead；测试里可以不带。
+	ahead *readAhead
+}
+
+// readAhead 是一个分区顺序读日志时的预读缓冲。Raft 启动时把上一份快照之后的日志逐条读一遍，
+// 从节点应用一批日志也是从头到尾一条条读：一条一次查询的话，一条要花零点一几毫秒，
+// 十几万条就是二十秒，重启之后落在它上面的请求都要等。顺序读的时候一次读出后面一串，再一条条交出去。
+//
+// 缓冲只在两次相邻的读之间有效：中间有写（StoreLogs）或删（DeleteRange）就丢掉，
+// 所以交出去的一定是库里现在这一条，不会是冲突之前被换掉的旧日志。
+type readAhead struct {
+	mu    sync.Mutex
+	buf   []raft.Log // 已经读出来、还没交出去的，序号连续
+	after uint64     // 上一次交出去的序号；下一次要的是它加一才算顺序读
+}
+
+const (
+	readAheadRows  = 256     // 一次最多读多少条
+	readAheadBytes = 4 << 20 // 攒到这么多字节的负载就不再往后读
+)
+
+// pop 取走序号为 index 的那一条。缓冲里没有就返回假，调用方自己去查。
+func (a *readAhead) pop(index uint64, log *raft.Log) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.buf) == 0 || a.buf[0].Index != index {
+		return false
+	}
+	// 交出去之后缓冲里不再留这份数据。
+	*log, a.buf[0] = a.buf[0], raft.Log{}
+	a.buf = a.buf[1:]
+	a.after = index
+	return true
+}
+
+// ordered 说这一次要的序号是不是紧挨着上一次取走的；记下这一次，供下一次判断。
+func (a *readAhead) ordered(index uint64) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	ok := index == a.after+1
+	a.after = index
+	return ok
+}
+
+// fill 从 from 起读出一串日志放进缓冲。读不了、或者一条都没有，缓冲就是空的。
+func (a *readAhead) fill(s *logStore, id, from uint64) {
+	rows, err := s.db.QueryContext(s.ctx, `SELECT idx, term, type, data, appended_at, extensions FROM logs
+		WHERE shard = ? AND idx >= ? AND idx < ? ORDER BY idx`, id, from, from+readAheadRows)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	buf, size := make([]raft.Log, 0, 64), 0
+	for rows.Next() && size < readAheadBytes {
+		var l raft.Log
+		var typ int
+		var appended string
+		if err = rows.Scan(&l.Index, &l.Term, &typ, &l.Data, &appended, &l.Extensions); err != nil {
+			break
+		}
+		l.Type, l.AppendedAt = raft.LogType(typ), parseTime(appended)
+		size += len(l.Data)
+		buf = append(buf, l)
+	}
+	a.mu.Lock()
+	a.buf, a.after = buf, from
+	a.mu.Unlock()
+}
+
+func (a *readAhead) reset() {
+	a.mu.Lock()
+	a.buf = nil
+	a.mu.Unlock()
 }
 
 // drop 删掉一个分区的全部日志和稳定存储。这个分区在本机已经不再是副本时调用。
@@ -268,7 +364,27 @@ func (v shardLogStore) edge(fn string) (uint64, error) {
 }
 
 func (v shardLogStore) GetLog(index uint64, log *raft.Log) error {
-	if err := v.s.drain(v.s.ctx, v.id); err != nil {
+	serve := func() {
+		if log.Type == raft.LogNoop {
+			v.s.noteNoop(v.id, index) // 重启之后库重放日志走的是这条路
+		}
+	}
+	if a := v.ahead; a != nil {
+		if a.pop(index, log) {
+			serve()
+			return nil
+		}
+		if err := v.s.drain(v.s.ctx, v.id); err != nil {
+			return err
+		}
+		if a.ordered(index) {
+			a.fill(v.s, v.id, index)
+			if a.pop(index, log) {
+				serve()
+				return nil
+			}
+		}
+	} else if err := v.s.drain(v.s.ctx, v.id); err != nil {
 		return err
 	}
 	var typ int
@@ -283,10 +399,8 @@ func (v shardLogStore) GetLog(index uint64, log *raft.Log) error {
 	}
 	log.Index = index
 	log.Type = raft.LogType(typ)
-	if log.Type == raft.LogNoop {
-		v.s.noteNoop(v.id, index) // 重启之后库重放日志走的是这条路
-	}
 	log.AppendedAt = parseTime(appended)
+	serve()
 	return nil
 }
 
@@ -296,6 +410,9 @@ func (v shardLogStore) StoreLog(log *raft.Log) error { return v.StoreLogs([]*raf
 func (v shardLogStore) StoreLogs(logs []*raft.Log) error {
 	if len(logs) == 0 {
 		return nil
+	}
+	if v.ahead != nil {
+		v.ahead.reset()
 	}
 	for _, l := range logs {
 		if l.Type == raft.LogNoop {
@@ -315,12 +432,32 @@ func (v shardLogStore) StoreLogs(logs []*raft.Log) error {
 	return err
 }
 
+// DeleteRange 删掉序号在 [min, max] 里的日志。做完才返回，所以之后写进来的同序号日志不会被误删。
+//
+// 它在写日志的那个协程里做，一段一段来（见 deleteChunk）：删的中间排队的日志先写，别的分区、
+// 乃至同一个分区序号更大的日志都不用等整段删完。Raft 拍完快照之后在它自己另起的协程里调这个，
+// 所以这里等着不碍事；发生冲突要砍掉末尾几条时 Raft 在主循环里同步调，和原来一样等到删完。
 func (v shardLogStore) DeleteRange(min, max uint64) error {
+	if v.ahead != nil {
+		v.ahead.reset()
+	}
 	if err := v.s.drain(v.s.ctx, v.id); err != nil {
 		return err
 	}
-	_, err := v.s.db.ExecContext(v.s.ctx, `DELETE FROM logs WHERE shard = ? AND idx >= ? AND idx <= ?`, v.id, min, max)
-	return err
+	job := deleteJob{id: v.id, min: min, max: max, done: make(chan error, 1)}
+	v.s.qmu.Lock()
+	v.s.jobs = append(v.s.jobs, job)
+	v.s.qmu.Unlock()
+	select {
+	case v.s.wake <- struct{}{}:
+	default:
+	}
+	select {
+	case err := <-job.done:
+		return err
+	case <-v.s.done:
+		return errors.New("Raft 日志库已经关了")
+	}
 }
 
 func (v shardLogStore) Set(key, b []byte) error {
@@ -381,17 +518,73 @@ func (s *logStore) writeLoop() {
 		case <-s.wake:
 		}
 		for {
-			s.qmu.Lock()
-			if len(s.q) == 0 {
-				s.qmu.Unlock()
+			batch, job := s.next()
+			if job.done != nil {
+				s.deleteChunk(job)
+				continue
+			}
+			if len(batch) == 0 {
 				break
 			}
-			batch := s.q
-			s.q = nil
-			s.qmu.Unlock()
 			s.store(batch)
 		}
 	}
+}
+
+// next 取下一件要做的事：轮到删日志了就先删一段（job.done 有值、batch 为空），否则写一批日志，都没有就都是空的。
+//
+// 有排着的删除时不能一直等队列空：负载不停的话队列永远不空，删日志永远轮不上，拍完快照日志也缩不下去。
+// 所以每写 chunksEvery 批就让出一次。
+func (s *logStore) next() ([]shardLogs, deleteJob) {
+	s.qmu.Lock()
+	defer s.qmu.Unlock()
+	var job deleteJob
+	if len(s.jobs) > 0 && (len(s.q) == 0 || s.batches >= chunksEvery) {
+		job, s.jobs = s.jobs[0], s.jobs[1:]
+		s.batches = 0
+		return nil, job
+	}
+	// 一批有上限，但至少写一整段：队列里攒多少写多少的话，盘一慢后面的越攒越多，一个事务能占到几十 MB。
+	var batch []shardLogs
+	entries, size := 0, 0
+	for len(s.q) > 0 && entries < maxBatchEntries && size < maxBatchBytes {
+		seg := s.q[0]
+		for _, l := range seg.logs {
+			entries++
+			size += len(l.Data)
+		}
+		batch = append(batch, seg)
+		s.q = s.q[1:]
+	}
+	s.batches++
+	return batch, job
+}
+
+// deleteChunk 删掉一个分区序号从 job.min 起、最多 deleteChunk 条日志；没删完的排回队头，等轮到下一次再删。
+func (s *logStore) deleteChunk(job deleteJob) {
+	upper := job.max
+	if job.max-job.min+1 > deleteChunk {
+		// 按序号数过去，找出这一段的最后一条
+		var n sql.NullInt64
+		err := s.db.QueryRowContext(s.ctx, `SELECT idx FROM logs WHERE shard = ? AND idx >= ? AND idx <= ? ORDER BY idx LIMIT 1 OFFSET ?`,
+			job.id, job.min, job.max, deleteChunk-1).Scan(&n)
+		if err == nil && n.Valid {
+			upper = uint64(n.Int64)
+		}
+	}
+	_, err := s.db.ExecContext(s.ctx, `DELETE FROM logs WHERE shard = ? AND idx >= ? AND idx <= ?`, job.id, job.min, upper)
+	if s.afterChunk != nil {
+		s.afterChunk()
+	}
+	if err != nil || upper >= job.max {
+		job.done <- err
+		return
+	}
+	rest := job
+	rest.min = upper + 1
+	s.qmu.Lock()
+	s.jobs = append([]deleteJob{rest}, s.jobs...)
+	s.qmu.Unlock()
 }
 
 // store 把一批日志写进一个事务。落了盘才算成功，才把这批里每个分区「落到哪了」往前推。

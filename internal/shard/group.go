@@ -51,6 +51,10 @@ const (
 	// 几毫秒到十几毫秒，超过它说明卡在盘上了。不到门槛的都不记，免得刷屏。
 	slowOp = 200 * time.Millisecond
 
+	// verySlow 是「卡住」的门槛：一次日志落盘或者应用一批日志到了一秒以上，外面是一批请求一起等着，
+	// 这种要记成警告（超过 slowOp 的只记在 Debug 里）。
+	verySlow = time.Second
+
 	// commitNotifyEvery 是主节点「兜底」通知从节点「提交到哪了」的间隔上限，见 openGroup 里的说明。
 	commitNotifyEvery = 5 * time.Millisecond
 
@@ -67,7 +71,7 @@ const (
 	snapshotCheckEvery = 15 * time.Second // 多久看一次「该不该拍」
 	snapshotMinEntries = 1 << 14          // 条数不到这个数不看字节数：刚起头几条大命令不急着拍
 	snapshotBytes      = 512 << 20        // 自上次快照以来日志攒到这么多就拍
-	snapshotMaxEntries = 1 << 20          // 条数到了也拍：重启回放日志的时间要有个上限
+	snapshotMaxEntries = 1 << 18          // 条数到了也拍：重启要把这些日志读一遍，时间要有个上限
 	// trailingLogs 是拍完快照之后还留在盘上的日志条数：落后不多的副本补日志靠它，不够的话要发整份快照。
 	trailingLogs = 10240
 )
@@ -161,6 +165,8 @@ type Group struct {
 
 	// restoring 为真时引擎里这段范围正在被快照整体替换，新的读请求先等一等。
 	restoring atomic.Bool
+	// dumping 为真时这个分区的快照正在导出（Persist 在跑）。
+	dumping atomic.Bool
 	// halting 为真时状态机已经停机（进程正在退出），之后的日志一律不再应用。
 	halting atomic.Bool
 
@@ -185,6 +191,10 @@ type Group struct {
 
 	// testHold 只给测试用：有值的时候应用线程每条日志都先停在这里，用来把「状态机还没跟上」摆出来。
 	testHold atomic.Pointer[chan struct{}]
+
+	// openLogs、openRaft 是这一次打开时 Raft 要从头读的日志条数和起 Raft 花的时间，只给「打开一个分区很慢」那条日志用。
+	openLogs int
+	openRaft time.Duration
 
 	// cq 是主节点上的提交队列（见 committer）。
 	cq committer
@@ -230,7 +240,7 @@ func (m *Manager) openGroup(rng Range) (g *Group, err error) {
 	}
 	g = &Group{m: m, applier: applier, dir: dir, appliedCh: make(chan struct{}), done: make(chan struct{}), log: m.log.With("shard", rng.ID)}
 	g.rng.Store(&rng)
-	g.rs = shardLogStore{s: m.logs, id: rng.ID}
+	g.rs = shardLogStore{s: m.logs, id: rng.ID, ahead: &readAhead{}}
 	defer func() {
 		if err != nil {
 			g.close()
@@ -241,6 +251,12 @@ func (m *Manager) openGroup(rng Range) (g *Group, err error) {
 	}
 	if err = g.reconcile(); err != nil {
 		return nil, err
+	}
+	// Raft 起来时要把上一份快照之后的日志从头读一遍；记下有多少条，打开得慢的时候日志里说得出原因。
+	if last, lerr := g.rs.LastIndex(); lerr == nil {
+		if since := g.snapIndex.Load(); last > since {
+			g.openLogs = int(last - since)
+		}
 	}
 	// 先在分流器上登记入口，再起传输层：这以后连进来的、带着这个分区编号的连接就都是给它的了。
 	m.mux.tap(rng.ID)
@@ -263,10 +279,12 @@ func (m *Manager) openGroup(rng Range) (g *Group, err error) {
 	conf.SnapshotInterval = time.Hour
 	conf.SnapshotThreshold = math.MaxUint64
 	conf.TrailingLogs = trailingLogs
+	started := time.Now()
 	if g.r, err = raft.NewRaft(conf, &groupFSM{g: g}, g.rs, g.rs, g.snaps, g.net); err != nil {
 		g.close()
 		return nil, err
 	}
+	g.openRaft = time.Since(started)
 	go g.snapshotLoop()
 	return g, nil
 }
@@ -624,7 +642,12 @@ func (f *groupFSM) Apply(l *raft.Log) interface{} {
 	res := g.applyLog(l.Index, &cmd)
 	g.setApplied(l.Index)
 	if d := time.Since(t0); d > slowOp {
-		g.log.Debug("应用一批日志很慢", "op", cmd.Op, "items", len(res), "ms", d.Milliseconds(),
+		// 到了秒级就在警告里也说一声：这时候外面是一批请求一起卡住，光看 Debug 里的记录找不到它。
+		lvl := slog.LevelDebug
+		if d >= verySlow {
+			lvl = slog.LevelWarn
+		}
+		g.log.Log(context.Background(), lvl, "应用一批日志很慢", "op", cmd.Op, "items", len(res), "ms", d.Milliseconds(),
 			"durableMs", g.waited.Milliseconds(), "txMs", (d - g.waited).Milliseconds())
 	}
 	if cmd.Op == model.OpBatch {
@@ -810,6 +833,8 @@ type groupSnapshot struct{ g *Group }
 // 内容新一点不会出错（之后的日志会被跳过）；反过来内容比序号旧才会丢日志，那种情况不会出现。
 func (s *groupSnapshot) Persist(sink raft.SnapshotSink) error {
 	g := s.g
+	g.dumping.Store(true)
+	defer g.dumping.Store(false)
 	t0 := time.Now()
 	// 先把引擎里记的位置落盘，并且保证它不早于这份快照的序号：收到快照的人要靠它跳过重放的日志。
 	// 这一次落盘同时把之前所有没落盘的提交都带下去了。
@@ -819,7 +844,8 @@ func (s *groupSnapshot) Persist(sink raft.SnapshotSink) error {
 		sink.Cancel()
 		return err
 	}
-	if err := g.m.eng.Dump(g.Range(), index, sink); err != nil {
+	// 限速写（见 pacer.go）：导出慢一点没关系，它在自己的协程里；日志落盘被它挤住才是事故。
+	if err := g.m.eng.Dump(g.Range(), index, &pacer{w: sink}); err != nil {
 		sink.Cancel()
 		return err
 	}
@@ -842,7 +868,7 @@ func (f *groupFSM) Restore(r io.ReadCloser) error {
 	defer r.Close()
 	g.restoring.Store(true)
 	defer g.restoring.Store(false)
-	// 本机的数据已经不比这份快照旧时，Restore 只把流读掉。
+	// 本机的数据已经不比这份快照旧时，Restore 只看文件头、不读剩下的内容。
 	_, now, err := g.m.eng.Restore(g.Range(), r)
 	if err != nil {
 		return fmt.Errorf("分区 %d 从快照恢复失败: %w", g.ID(), err)

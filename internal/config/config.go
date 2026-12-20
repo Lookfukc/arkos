@@ -35,6 +35,9 @@ type Config struct {
 	Join          string // 加入已有集群：填现有任意一个节点的内部地址
 	ClusterSecret string // 节点间口令；多节点必须设成同一个值
 	Replicas      int    // 每个数据块存几份，1–3；不填则多节点 2、单机 1。之后在控制台改
+	// EngineMemTableMB 是元数据库内存表的大小（MB）：写进来的数据先攒在这里，满了才整份落盘。0 是默认的 64。
+	// 盘慢的机器上可以试着自己调：这台开发机（虚拟盘）上设成 16 吞吐低了一成、尾延迟没变，见 docs/bench-cluster-v2.md 第 5 节。
+	EngineMemTableMB int
 
 	PprofAddr string // 性能分析接口（Go pprof）的监听地址，排查性能问题时临时打开；空则不开
 }
@@ -81,6 +84,9 @@ func Load() (*Config, error) {
 	if c.Replicas, err = envInt("ARKOS_REPLICAS", 0); err != nil {
 		return nil, err
 	}
+	if c.EngineMemTableMB, err = envInt("ARKOS_ENGINE_MEMTABLE_MB", 0); err != nil {
+		return nil, err
+	}
 	multi := len(c.Peers) > 1 || c.Join != ""
 	switch {
 	case c.Join != "" && len(c.Peers) > 0:
@@ -95,6 +101,8 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("ARKOS_NODE_ID 是 %q，但 ARKOS_PEERS 里只有 %q", c.NodeID, c.Peers[0].Name)
 	case c.Replicas < 0 || c.Replicas > 3:
 		return nil, errors.New("ARKOS_REPLICAS 取值范围是 1–3；不设则多节点 2 份、单机 1 份")
+	case c.EngineMemTableMB != 0 && (c.EngineMemTableMB < 8 || c.EngineMemTableMB > 2048):
+		return nil, errors.New("ARKOS_ENGINE_MEMTABLE_MB 取值范围是 8–2048；不设是 64")
 	}
 	if len(c.Peers) > 1 {
 		found := false

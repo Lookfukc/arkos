@@ -10,6 +10,7 @@ import (
 
 	"arkos/internal/model"
 	"arkos/internal/root"
+	"arkos/internal/shard"
 )
 
 func volumesOf(t *testing.T, e *Engine) []model.Volume {
@@ -103,7 +104,8 @@ func TestVolumeCopiesMoveWhenANodeIsGone(t *testing.T) {
 	c.e, c.stop, c.done = openTest(t, c.id, c.addr, c.dir, a.addr, 2)
 	c.stale = false
 	waitCluster(t, a, 3)
-	for deadline := time.Now().Add(60 * time.Second); time.Now().Before(deadline); {
+	// 盘慢的时候（整套测试一起跑）追上并补成有投票权的副本要一两分钟：这里等的是「迟早会补齐」，不是速度。
+	for deadline := time.Now().Add(120 * time.Second); time.Now().Before(deadline); {
 		if h, err := a.e.Meta.ClusterHealth(ctx); err == nil && h.UnderReplicated == 0 && h.VolumesUnderReplicated == 0 && h.VolumesBehind == 0 {
 			break
 		}
@@ -173,5 +175,48 @@ func TestAShardWithoutAVoterIsSkippedAtOnce(t *testing.T) {
 	a.e.repairOneShard(ctx, s, online, on, nodes, 3)
 	if took := time.Since(before); took > time.Second {
 		t.Fatalf("有投票权的副本都不在线的分区该马上跳过，却花了 %v", took)
+	}
+}
+
+func rootVoters(t *testing.T, e *Engine) int {
+	t.Helper()
+	g := e.m.Group(shard.Root)
+	if g == nil {
+		return 0
+	}
+	n := 0
+	for _, p := range g.Peers() {
+		if p.Voter {
+			n++
+		}
+	}
+	return n
+}
+
+// 第三台比第二台晚入群：第二台已经拿到投票权之后，第三台也必须拿到。
+// 以前 repairRootVoters 数票的时候，把「给已经有投票权的节点再加一次」也算成一票（Raft 库不拒绝这种请求，
+// 票数却不会真的多），数够了就收工，排在后面的第三台一直轮不到；停掉第一台就选不出新的主节点。
+// 三台一起来的时候碰不上（第二、第三台在同一轮里一起提上去），所以这个用例故意让第三台晚到。
+func TestALateThirdNodeGetsItsVoteOnTheRootShard(t *testing.T) {
+	if testing.Short() {
+		t.Skip("短模式不起三节点")
+	}
+	n1 := startNode(t, "n1", "", 2)
+	waitReady(t, n1)
+	n2 := startNode(t, "n2", n1.addr, 2)
+	waitReady(t, n2)
+	waitCluster(t, n1, 2)
+	waitRootVoters(t, n2.e, 2) // 第二台已经拿到了投票权
+
+	n3 := startNode(t, "n3", n1.addr, 2)
+	waitReady(t, n3)
+	waitCluster(t, n1, 3)
+	waitShardCopies(t, n3.e, 3)
+	deadline := time.Now().Add(30 * time.Second)
+	for rootVoters(t, n3.e) < 3 {
+		if time.Now().After(deadline) {
+			t.Fatalf("第三台晚入群之后根分区上还是只有 %d 个有投票权的节点", rootVoters(t, n3.e))
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }

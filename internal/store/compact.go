@@ -28,6 +28,15 @@ const (
 	compactGain  = 30                    // 卷里作废的不到这个百分比（三成）就不值得压
 )
 
+// 三个时间写成变量是让测试能缩短：按真实的时间等，一个测试要等好几分钟。
+var (
+	// compactWait 是卷封口之后等多久才能压实：让当时还在传的对象先把元数据提交上去。
+	compactWait = time.Minute
+	// idleSealAfter 是一个卷多久没再长过算闲置，idleRecheck 是闲置的卷隔多久再数一遍作废了多少。
+	idleSealAfter = 5 * time.Minute
+	idleRecheck   = 10 * time.Minute
+)
+
 // compactVolumes 每轮看一遍封了口的卷：等够了时候、本机该牵头的，就起一个后台任务去压。
 func (e *Engine) compactVolumes(ctx context.Context) {
 	vols, err := localRoot(e, root.ListVolumes)
@@ -86,6 +95,74 @@ func (e *Engine) endCompact(vol string) {
 	e.compmu.Lock()
 	delete(e.compacting, vol)
 	e.compmu.Unlock()
+}
+
+// ---- 闲置封口 ----
+//
+// 写满的卷自己会封口，可一个卷不到 4 GiB 就一直开着，压实只管封了口的。一批对象传完又全删了、卷还开着，
+// 那些地方就一直占着——「传完再删」是很常见的用法。所以主副本盯着自己手上开着的卷：很久没再长过了，就数一数
+// 里面作废的（删掉、覆盖、分片合并之后没有人再指着的）占了多少，到了 compactGain 就把它封掉，剩下的交给压实。
+// 封口之后新对象写进新的卷。数一遍要把元数据扫一遍，所以闲置满 idleSealAfter 才数第一遍，之后每 idleRecheck 数一遍。
+
+type idleMark struct {
+	length int64
+	since  time.Time
+}
+
+// idleFor 说明这个卷闲置够了没有：本机这份的长度和上回看到的一样、又已经这么久了才算。
+func (e *Engine) idleFor(id string, length int64) bool {
+	e.idmu.Lock()
+	defer e.idmu.Unlock()
+	if e.idle == nil {
+		e.idle = map[string]idleMark{}
+	}
+	m, ok := e.idle[id]
+	if !ok || m.length != length {
+		e.idle[id] = idleMark{length: length, since: time.Now()}
+		return false
+	}
+	return time.Since(m.since) >= idleSealAfter
+}
+
+// sealIdleVolumes 在卷表里找闲置的、作废的多了的卷，把它封口。只有主副本来做：本机这份有多长只有它说得准。
+func (e *Engine) sealIdleVolumes(ctx context.Context, vols []model.Volume) {
+	for _, v := range vols {
+		if v.State != model.VolOpen || v.Primary != e.id || e.leaving.Load() {
+			continue
+		}
+		local, ok := e.vols.Get(v.ID)
+		if !ok {
+			continue
+		}
+		length := local.Length()
+		if !e.idleFor(v.ID, length) || !e.every("idle "+v.ID, idleRecheck) {
+			continue
+		}
+		live, err := e.liveIn(ctx, v.ID)
+		if err != nil {
+			continue // 本机手上的分区数据还不全，数不出来，下回再数
+		}
+		total := max(length, v.Size)
+		if live*100 > total*(100-compactGain) {
+			continue
+		}
+		v.Size, v.Live, v.State, v.SealedAt = length, live, model.VolSealed, now()
+		if err := proposeRoot(ctx, e, root.OpPutVolume, root.VolumeHead{V: v}, nil); err != nil {
+			e.log.Warn("闲置的卷封口没记上", "vol", v.ID, "err", err)
+			continue
+		}
+		e.log.Info("卷很久没人写、作废的占了三成以上：封口，让压实把地方腾出来", "vol", v.ID, "live", live, "total", total)
+		e.idmu.Lock()
+		delete(e.idle, v.ID)
+		e.idmu.Unlock()
+		// 本机要是还拿着它当写的卷，放下：之后来的对象写进新的卷，这一卷才能放心交给压实。
+		e.wmu.Lock()
+		if e.wvol != nil && e.wvol.ID() == v.ID {
+			e.wvol, e.wreps = nil, nil
+		}
+		e.wmu.Unlock()
+		e.poke()
+	}
 }
 
 // compactVolume 压实一个封口的卷。

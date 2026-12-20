@@ -135,6 +135,7 @@ func raftLogLevel(level, msg string) slog.Level {
 			"failed to pipeline appendEntries", // 管道上的那条没送到：对方停机或者在重启
 			"failed to pipeline vote",
 			"failed to stop streaming",
+			"failed to flush response", // 回给对方的响应没发完，对方先断了：节点停机、重启的时候有
 		) {
 			return slog.LevelDebug
 		}
