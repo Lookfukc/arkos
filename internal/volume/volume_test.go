@@ -9,12 +9,32 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"arkos/internal/model"
 )
+
+// sameLength 等到两个节点上这个卷的记录一样长，或者超时。
+func sameLength(t *testing.T, a, b *peer, vol string) bool {
+	t.Helper()
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		pa, oka := a.s.StatsOf(vol)
+		pb, okb := b.s.StatsOf(vol)
+		if oka && okb && pa.Total == pb.Total && pa.Total > 0 {
+			return true
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	pa, oka := a.s.StatsOf(vol)
+	pb, okb := b.s.StatsOf(vol)
+	t.Fatalf("两个节点上的卷到超时都没一样长：a=%+v ok=%v，b=%+v ok=%v", pa, oka, pb, okb)
+	return false
+}
 
 type peer struct {
 	s    *Store
@@ -26,6 +46,12 @@ type peer struct {
 // mount 起一个节点：数据目录是 dir，卷的接口挂在一个测试用的 HTTP 服务上。
 func mount(t *testing.T, dir, name string, bad func(vol, addr string)) *peer {
 	t.Helper()
+	return mountWrapped(t, dir, name, bad, nil)
+}
+
+// mountWrapped 和 mount 一样，只是卷的接口外面再包一层 wrap（数一数收到了几个请求）。
+func mountWrapped(t *testing.T, dir, name string, bad func(vol, addr string), wrap func(http.Handler) http.Handler) *peer {
+	t.Helper()
 	var out io.Writer = io.Discard
 	if os.Getenv("ARKOS_TEST_LOG") != "" {
 		out = os.Stderr
@@ -36,7 +62,11 @@ func mount(t *testing.T, dir, name string, bad func(vol, addr string)) *peer {
 	}
 	mux := http.NewServeMux()
 	s.Register(func(pattern string, fn http.HandlerFunc) { mux.HandleFunc(pattern, fn) })
-	srv := httptest.NewServer(mux)
+	var h http.Handler = mux
+	if wrap != nil {
+		h = wrap(mux)
+	}
+	srv := httptest.NewServer(h)
 	p := &peer{s: s, srv: srv, addr: srv.Listener.Addr().String()}
 	s.SetSelf(p.addr)
 	t.Cleanup(p.shutdown)
@@ -145,6 +175,112 @@ func TestHoleInReplicaIsFilledByPrimary(t *testing.T) {
 	mu.Unlock()
 	if n != 0 {
 		t.Fatalf("补齐了的副本不该回调说它跟不上了，回调记录：%v", noted)
+	}
+}
+
+// 副本缺得多（几十 MiB，多过当场补的上限 inlineFill）的时候不当场补：放到后台一段一段地补，
+// 这一次写入照常成功、不等它；补的时候接着写的每一条也要到它那头。
+func TestBigGapIsCaughtUpInBackground(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	var noted []string
+	a, b, vol := pair(t, func(vol, addr string) {
+		mu.Lock()
+		defer mu.Unlock()
+		noted = append(noted, vol+"@"+addr)
+	})
+	type item struct {
+		run  model.Run
+		data []byte
+	}
+	var items []item
+	write := func(size int) {
+		t.Helper()
+		data := bytes.Repeat([]byte("z"), size)
+		run, failed, err := a.s.Append(ctx, vol, []string{b.addr}, data)
+		if err != nil || len(failed) != 0 {
+			t.Fatalf("写 %d 字节没写好：err=%v failed=%v", size, err, failed)
+		}
+		items = append(items, item{run, data})
+	}
+	// 先写 40 条、每条 1 MiB。
+	for n := 0; n < 40; n++ {
+		write(1 << 20)
+	}
+	sameLength(t, a, b, vol)
+
+	// 副本的文件从空卷重来：接下来的一条推过去，它说「我到第 0 条」。
+	if err := b.s.Remove(vol); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.s.Create(vol); err != nil {
+		t.Fatal(err)
+	}
+	write(1000)
+	if reps := a.s.BadReps(vol); len(reps) != 0 {
+		t.Fatalf("缺得多的副本在后台补，不该记成跟不上了：%v", reps)
+	}
+	for n := 0; n < 20; n++ {
+		write(64 << 10)
+	}
+	sameLength(t, a, b, vol)
+	for _, it := range items {
+		mustRead(t, b, it.run, it.data)
+	}
+	mu.Lock()
+	n := len(noted)
+	mu.Unlock()
+	if n != 0 {
+		t.Fatalf("补齐了的副本不该回调说它跟不上了，回调记录：%v", noted)
+	}
+}
+
+// 补记录是一个请求一段一段推的：每段不超过 fillChunk、切在记录的边界上；几段下来副本上的和主副本上的一样。
+func TestFillIsSentInChunksOnRecordBoundaries(t *testing.T) {
+	ctx := context.Background()
+	var appends atomic.Int64
+	b := mountWrapped(t, t.TempDir(), "b", nil, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/append") {
+				appends.Add(1)
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	a := mount(t, t.TempDir(), "a", nil)
+	vol := NewID("a")
+	if err := a.s.Create(vol); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.s.Create(vol); err != nil {
+		t.Fatal(err)
+	}
+	type item struct {
+		run  model.Run
+		data []byte
+	}
+	var items []item
+	for n := 0; n < 24; n++ {
+		data := bytes.Repeat([]byte{byte(n + 1)}, 1<<20)
+		run, _, err := a.s.Append(ctx, vol, nil, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		items = append(items, item{run, data})
+	}
+	// 每段最多 2.5 MiB：一条记录是 1 MiB 加 32 字节的记录头，一段装两条，24 条正好 12 个请求。
+	old := fillChunk
+	fillChunk = 2_621_440
+	defer func() { fillChunk = old }()
+	if err := b.s.CatchUp(ctx, a.addr, vol); err != nil {
+		t.Fatal(err)
+	}
+	sameLength(t, a, b, vol)
+	for _, it := range items {
+		mustRead(t, b, it.run, it.data)
+	}
+	if n := appends.Load(); n != 12 {
+		t.Fatalf("补 24 条记录该分成 12 个请求，实际 %d 个", n)
 	}
 }
 

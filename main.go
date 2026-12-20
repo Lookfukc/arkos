@@ -62,7 +62,10 @@ type app struct {
 	password     string          // 还没改掉的随机初始密码，要打到启动日志里；为空表示不用打（密码来自配置，或者已经改掉了）
 	consoleReady bool            // 控制台页面是否构建进了二进制
 	evicted      <-chan struct{} // 关上表示本机已经被移出集群，数据都在别的节点上了
+	listening    func()          // 两个口都开始监听之后调用一次；后台任务从这时才起步
 	stop         func()          // 停掉后台清理并关库
+	// housekeepingStarted 只给测试看：后台任务起步了没有。
+	housekeepingStarted func() bool
 }
 
 // newApp 打开数据目录，把两个口各自的处理函数装出来。
@@ -108,12 +111,22 @@ func newApp(ctx context.Context, cfg *config.Config, version string, log *slog.L
 	data.SetPublicURL(cfg.PublicURL, cfg.TrustProxy)
 
 	// 后台任务（心跳、补副本、清垃圾、过期的会话和旧日志）跟着 ctx 走；退出时先等它停下，再关库。
+	// 不在这儿起步：两个口都开始监听了才起步（见 listening）。
 	hctx, stopHousekeeping := context.WithCancel(ctx)
 	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		e.Run(hctx)
-	}()
+	launched := make(chan struct{})
+	startHousekeeping := func() {
+		select {
+		case <-launched:
+			return // 只起步一次
+		default:
+		}
+		close(launched)
+		go func() {
+			defer close(done)
+			e.Run(hctx)
+		}()
+	}
 
 	health := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
 	s3m := http.NewServeMux()
@@ -129,9 +142,24 @@ func newApp(ctx context.Context, cfg *config.Config, version string, log *slog.L
 		password:     password,
 		consoleReady: console.Ready(),
 		evicted:      e.Removed(),
+		// 心跳一发出去，别的节点就把这台当成在线、把请求转过来；口还没监听的话它们只会连不上。
+		// 所以后台任务等两个口都监听了才起步。
+		listening: startHousekeeping,
+		housekeepingStarted: func() bool {
+			select {
+			case <-launched:
+				return true
+			default:
+				return false
+			}
+		},
 		stop: func() {
 			stopHousekeeping()
-			<-done
+			select {
+			case <-launched:
+				<-done
+			default:
+			}
 			_ = e.Close()
 			// 被移出集群的节点：数据都挪到别的节点上了，退出的时候把本机的数据目录清掉。
 			select {
@@ -181,7 +209,7 @@ func run() int {
 	if cfg.PprofAddr != "" {
 		ls = append(ls, listener{name: "性能分析口", addr: cfg.PprofAddr, handler: http.DefaultServeMux})
 	}
-	if err := serve(log, a.evicted, ls...); err != nil {
+	if err := serve(log, a.evicted, a.listening, ls...); err != nil {
 		log.Error("arkos 异常退出", "err", err)
 		return 1
 	}
@@ -354,7 +382,8 @@ type listener struct {
 }
 
 // serve 启动全部监听，阻塞到收到 SIGINT / SIGTERM、或者本机被移出集群，再逐个优雅退出。
-func serve(log *slog.Logger, evicted <-chan struct{}, ls ...listener) error {
+// listening（可以为空）在所有口都绑定之后调用一次。
+func serve(log *slog.Logger, evicted <-chan struct{}, listening func(), ls ...listener) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -380,6 +409,10 @@ func serve(log *slog.Logger, evicted <-chan struct{}, ls ...listener) error {
 				errCh <- fmt.Errorf("%s服务异常退出: %w", l.name, err)
 			}
 		}()
+	}
+
+	if listening != nil {
+		listening()
 	}
 
 	select {

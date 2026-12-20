@@ -123,7 +123,7 @@ function Run-Stage([string]$Name, [string[]]$Data, [string[]]$Admin, [string[]]$
 
 function Log-Hits([string]$Stage) {
     $lines = & docker @compose logs --no-log-prefix 2>$null
-    # 每个阶段的完整日志留一份：出了错能回头看每个节点当时打了什么
+    # keep the full log of every stage: when something goes wrong, look back at what each node printed at that moment
     [System.IO.File]::WriteAllText((Join-Path $out "smoke-full-$Stage.txt"), (@($lines) -join "`n"), $utf8)
     $bad = @($lines | Where-Object { $_ -match 'level=ERROR|panic:|fatal error' })
     $warn = @($lines | Where-Object { $_ -match 'level=WARN' })
@@ -170,7 +170,7 @@ try {
     $restAdmin = @($allAdmin | Where-Object { $_ -ne $allAdmin[$down] })
     Write-Host "   root leader: $leader (service $service)"
     & docker @compose stop $service
-    # 不等名册把它判成离线：停了之后马上读写，考的是当场选出新的主节点
+    # do not wait for the roster to mark it offline: read and write right away, to test electing a new leader on the spot
     Start-Sleep -Seconds 3
     Run-Stage 'leader-down' $restData $restAdmin @()
     Log-Hits 'leader-down'
@@ -193,7 +193,7 @@ try {
 finally {
     $state = & docker @compose ps -a 2>$null
     [System.IO.File]::WriteAllText((Join-Path $out 'smoke-ps.txt'), (@($state) -join "`n"), $utf8)
-    if ($Keep) { Write-Host 'the cluster is left running: docker compose -f bench\out\smoke-cluster.yml -p arkos-smoke down -v removes it' }
+    if ($Keep) { Write-Host 'the cluster is left running: docker rm -f arkos-smoke1 arkos-smoke2 arkos-smoke3; docker volume rm arkos-smoke_arkos1-data arkos-smoke_arkos2-data arkos-smoke_arkos3-data' }
     else { & docker @compose down -v | Out-Null }
 }
 

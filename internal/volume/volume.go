@@ -13,6 +13,7 @@
 package volume
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -27,8 +28,10 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"arkos/internal/model"
@@ -81,6 +84,8 @@ type Store struct {
 	// unreachable 记着最近连不上的节点地址和时间：读数据时把它们排到最后，一台刚掉的节点不会拖慢每一次读。
 	umu         sync.Mutex
 	unreachable map[string]time.Time
+	// suspectAt 记着上一次报「这一份有位置的内容不对」是什么时候（按卷，见 noteSuspect）。
+	suspectAt map[string]time.Time
 }
 
 // SetSelf 记下本机内部端口的地址。
@@ -98,6 +103,9 @@ func (s *Store) markBehind(id string) {
 	s.behind[id] = true
 	s.bmu.Unlock()
 }
+
+// ClearBehind 把「本机这一份缺了一段」的记号去掉（比如发现本机其实是这个卷的主副本）。
+func (s *Store) ClearBehind(id string) { s.clearBehind(id) }
 
 func (s *Store) clearBehind(id string) {
 	s.bmu.Lock()
@@ -134,6 +142,27 @@ func (s *Store) ForgetBad(vol string, keep ...string) {
 		}
 	}
 	v.mu.Unlock()
+}
+
+// Owns 说明本机是不是往这个卷里写过，也就是把自己当它的主副本（见 HandleAppend）。
+func (s *Store) Owns(id string) bool {
+	v, ok := s.get(id)
+	return ok && v.owner.Load()
+}
+
+// Relinquish 让本机不再把这个卷当成自己主副本的：之后不再往里写（新写入换一个卷），别人推来的记录照收。
+// 卷表里写着别的节点才是主副本、本机却也在往里写的时候用（见 control.go 的 localDuties）。
+func (s *Store) Relinquish(id string, why error) {
+	v, ok := s.get(id)
+	if !ok {
+		return
+	}
+	v.mu.Lock()
+	if v.dead == nil {
+		v.dead = why
+	}
+	v.mu.Unlock()
+	v.owner.Store(false)
 }
 
 // MarkBad 把 addr 记成「跟不上了、不再给它推」（ForgetBad 的反面）。卷不是本机主副本写的就没有意义。
@@ -253,6 +282,9 @@ type Vol struct {
 	n   int64           // 文件里完好记录的总长度（主副本那一头：公布了的，见 finish）
 	seq uint64          // 下一条记录的序号（第几条），也就是已经有了几条
 	bad map[string]bool // 主副本用：哪些副本跟不上了，不再给它们推
+	// catching 是主副本正在后台给哪些副本补记录（见 catchUpLoop）：补完之前新写的批次不给它推，
+	// 免得它一边收补的、一边收新推的，两头都落在同一段上。
+	catching map[string]bool
 	// void 是作废清单：偏移 → 长度。只在本机内存里，启动时从 <卷号>.void 读回来。
 	void map[int64]int64
 	// starts 是每条记录的记录头在文件里的位置：给缺了的副本补记录时按序号找位置用。
@@ -275,6 +307,10 @@ type Vol struct {
 
 	pre   int64 // 已经在盘上占好位置的那一段的末尾（不改变文件长度）；写的时候不用现分块
 	noPre bool  // 这块盘不支持预先占位置，别一次次白试
+
+	// owner：本机往这个卷里写过，也就是它的主副本。是主副本就不收别处推来的记录（见 HandleAppend）：
+	// 两个节点各写各的、还互相推，两边这份都会对不上。
+	owner atomic.Bool
 }
 
 // pending 是一条排着队等落盘的记录。done 关闭时 err、failed 已经填好。
@@ -507,6 +543,7 @@ func (s *Store) Append(_ context.Context, vol string, replicas []string, data []
 	if !ok {
 		return model.Run{}, nil, fmt.Errorf("%w: 卷 %s 不在本机", ErrGone, vol)
 	}
+	v.owner.Store(true)
 	p := v.enqueue(data)
 	// 第一个到的负责往外写，其余的只等结果。
 	if v.takeFlush() {
@@ -584,9 +621,10 @@ func (s *Store) flushAll(v *Vol, replicas []string) {
 			continue
 		}
 		batch, bytes := v.takeBatch()
+		// 正在后台补记录的副本这一批先不推：补的那个循环会把这一批一起带到（见 catchUpLoop）。
 		healthy := make([]string, 0, len(replicas))
 		for _, a := range replicas {
-			if !v.bad[a] {
+			if !v.bad[a] && !v.catching[a] {
 				healthy = append(healthy, a)
 			}
 		}
@@ -722,11 +760,16 @@ func (s *Store) pushLoop(v *Vol, addr string) {
 			return
 		}
 		v.pushQ[addr] = nil
-		skip := v.bad[addr]
+		skip, catching := v.bad[addr], v.catching[addr]
 		v.mu.Unlock()
 		if skip {
 			// 上一次推给它没成，已经记成跟不上了：排着的这些不再推，都记成没推成。
 			s.settleAll(v, addr, items, true, 0)
+			continue
+		}
+		if catching {
+			// 它正在后台补记录：排着的这些会跟补的一起到它那头，不单独推，也不算没推成。
+			s.settleAll(v, addr, items, false, 0)
 			continue
 		}
 		s.pushItems(v, addr, items)
@@ -734,7 +777,8 @@ func (s *Store) pushLoop(v *Vol, addr string) {
 }
 
 // pushItems 把连着的几批并成一个请求推给副本，推完给每一批记上结果。
-// 副本回「我少了几条」：前面推给它的时候没送到，就会这样。把它缺的那一段补上，再推一遍。
+// 副本回「我少了几条」：前面推给它的时候没送到（它重启过、断过网，或者刚加进来），就会这样。
+// 缺得少当场补上再推一遍；缺得多就放到后台补（见 startCatchUp），这一批不推给它、也不记成败。
 func (s *Store) pushItems(v *Vol, addr string, items []*flushItem) {
 	ctx, cancel := context.WithTimeout(context.Background(), pushTimeout)
 	defer cancel()
@@ -746,23 +790,111 @@ func (s *Store) pushItems(v *Vol, addr string, items []*flushItem) {
 	}
 	err := s.pushStream(ctx, addr, v.id, stream, stream.size())
 	if err != nil {
+		if errors.Is(err, ErrNotPrimary) {
+			// 两边都当自己是这个卷的主副本。本机停止往它里面写（新写入换一个卷），已经公布过的记录不动；
+			// 名单由根分区的主节点按卷表改对。
+			v.mu.Lock()
+			if v.dead == nil {
+				v.dead = fmt.Errorf("%w：卷 %s 的副本 %s 说它才是主副本，本机不再往这个卷里写", ErrNotPrimary, v.id, addr)
+			}
+			v.mu.Unlock()
+			s.log.Error("两处都当自己是这个卷的主副本，本机停止往它里面写", "vol", v.id, "node", addr)
+		}
 		var st *staleErr
 		first := items[0].batch[0].seq
-		if errors.As(err, &st) && first > st.at && first-st.at <= maxFill {
-			if ferr := s.fill(ctx, addr, v.id, st.at, first); ferr == nil {
-				err = s.pushStream(ctx, addr, v.id, stream.clone(), stream.size())
+		if errors.As(err, &st) && first > st.at {
+			if gap := first - st.at; gap <= maxFill && s.gapBytes(v, st.at, first) <= inlineFill {
+				// 缺得不多：当场补上，再推一遍（等着这一批的写入只多等这一下）。
+				if ferr := s.fill(ctx, addr, v.id, st.at, first); ferr == nil {
+					err = s.pushStream(ctx, addr, v.id, stream.clone(), stream.size())
+				} else {
+					err = ferr
+				}
 			} else {
-				err = ferr
+				s.startCatchUp(v, addr, st.at, "副本比这一批的第一条少 "+strconv.FormatUint(gap, 10)+" 条")
+				err = nil
 			}
 		}
 	}
 	ms := time.Since(start).Milliseconds()
-	if err != nil {
+	// 对方说它才是主副本的时候不换副本（见上）：要改的是卷表，不是名单。
+	if err != nil && !errors.Is(err, ErrNotPrimary) {
 		s.log.Warn("推给副本没成功", "vol", v.id, "node", addr, "records", records, "err", err)
 		v.markBad(addr)
 		s.noteBad(v.id, []string{addr})
 	}
 	s.settleAll(v, addr, items, err != nil, ms)
+}
+
+// gapBytes 是第 from 条起、第 to 条之前的记录在文件里一共占多少字节（第 from 条要已经公布）。
+func (s *Store) gapBytes(v *Vol, from, to uint64) int64 {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	last := uint64(len(v.starts))
+	if from >= last {
+		return 0
+	}
+	if to < last {
+		return v.starts[to] - v.starts[from]
+	}
+	return v.n - v.starts[from]
+}
+
+// startCatchUp 让 addr 这个副本从第 from 条起在后台补记录（见 catchUpLoop）。它已经在补就不重复起。
+func (s *Store) startCatchUp(v *Vol, addr string, from uint64, why string) {
+	v.mu.Lock()
+	if v.catching == nil {
+		v.catching = map[string]bool{}
+	}
+	if v.catching[addr] {
+		v.mu.Unlock()
+		return
+	}
+	v.catching[addr] = true
+	delete(v.bad, addr)
+	v.mu.Unlock()
+	s.log.Info("副本缺得多，放到后台补", "vol", v.id, "replica", addr, "from", from, "why", why)
+	go s.catchUpLoop(v, addr, from)
+}
+
+// catchUpBudget 是后台给一个副本补记录最多花多久：几个 GiB 的卷在慢盘上也要补得完。
+const catchUpBudget = 2 * time.Hour
+
+// catchUpLoop 一段一段地把 addr 缺的记录推过去，一直推到本机已经公布的最后一条。
+// 补的这段时间新写的批次不给它推（见 flushAll 和 pushLoop）；推到头、而且这一会儿没有新公布的批次，才收工，
+// 之后的批次照常推。「收工」和「看一眼公布到哪儿了」在同一把锁里做，两头才接得上、也不会重。
+func (s *Store) catchUpLoop(v *Vol, addr string, from uint64) {
+	ctx, cancel := context.WithTimeout(context.Background(), catchUpBudget)
+	defer cancel()
+	pos := from
+	var err error
+	for {
+		v.mu.Lock()
+		cur := uint64(len(v.starts))
+		v.mu.Unlock()
+		if pos < cur {
+			if err = s.fill(ctx, addr, v.id, pos, cur); err != nil {
+				break
+			}
+			pos = cur
+		}
+		v.mu.Lock()
+		done := uint64(len(v.starts)) == cur
+		if done {
+			delete(v.catching, addr)
+		}
+		v.mu.Unlock()
+		if done {
+			s.log.Info("副本补齐了", "vol", v.id, "replica", addr, "records", pos)
+			return
+		}
+	}
+	s.log.Warn("后台给副本补记录没做完", "vol", v.id, "replica", addr, "records", pos, "err", err)
+	v.markBad(addr)
+	s.noteBad(v.id, []string{addr})
+	v.mu.Lock()
+	delete(v.catching, addr)
+	v.mu.Unlock()
 }
 
 // settleAll 给推给副本 addr 的这几批记上结果（没推成时 failed 为真），几步都走完的当场公布。
@@ -990,17 +1122,34 @@ func copyN(w *atWriter, r io.Reader, n int64) error {
 }
 
 // appendStream 收下一串记录（记录头 + 数据，一条接一条，见 recordStream），接在本机这一份的后面。
-// 开头几条本机已经有了的（重发的）跳过；收完把新的长度算数，落盘由调用方做（整批落一次）。
-// 传送中间断了、数据对不上：把文件退回原来的长度，什么都不留。
+// 开头几条本机已经有了的（重发的）先和本机文件里的比一遍，一样才跳过；不一样说明本机这一段的尾巴
+// 和主副本的对不上，就从这一条起把本机的尾巴截掉、以推来的为准（索引也从这里砍）。
+// 收完把新的长度算数，落盘由调用方做（整批落一次）。
+// 传送中间断了、数据对不上：把文件退回原来的样子（改写过尾巴的，退到开始改写的位置），不留一半。
 // 本机缺了中间的（推来的第一条不是本机等着的那一条）回 ErrStale，等主副本把缺的补来。
 func (v *Vol) appendStream(body io.Reader) (int, error) {
 	v.mu.Lock()
 	have := v.n
+	kept := len(v.starts) // 本机原有的记录里还作数的条数：尾巴改写过的话，从改写的地方起不算了
+	old := v.starts
 	v.mu.Unlock()
+	rewrote := false
 	ok := false
 	defer func() {
-		if !ok {
+		if ok {
+			return
+		}
+		if !rewrote {
 			_ = v.f.Truncate(have)
+			return
+		}
+		// 尾巴改写到一半断了：文件和索引都退到开始改写的那一条，之后主副本会从这里补。
+		if err := v.f.Truncate(have); err == nil {
+			v.mu.Lock()
+			v.starts = append([]int64(nil), v.starts[:kept]...)
+			v.n = have
+			v.seq = uint64(kept)
+			v.mu.Unlock()
 		}
 	}()
 	var h [HeaderSize]byte
@@ -1018,14 +1167,28 @@ func (v *Vol) appendStream(body io.Reader) (int, error) {
 			return 0, fmt.Errorf("%w: 推来的记录头对不上", ErrCorrupt)
 		}
 		pos := off - HeaderSize
+		var again []byte // 要重写进文件的那一条的数据（改写尾巴的时候才有）
 		switch {
 		case pos == have:
 		case pos+HeaderSize+l <= have:
-			// 这一条本机早有了（重发的）：把数据读掉，不写。
-			if _, err := io.CopyN(io.Discard, body, l); err != nil {
+			// 这一条本机早有了（重发的）：先和本机文件里的比一遍。
+			again = make([]byte, l)
+			if _, err := io.ReadFull(body, again); err != nil {
 				return 0, err
 			}
-			continue
+			same, err := v.sameRecord(pos, h[:], again)
+			if err != nil {
+				return 0, err
+			}
+			if same {
+				again = nil
+				continue
+			}
+			// 和本机的对不上：本机从这一条起的尾巴不是主副本的样子，以推来的为准。
+			v.mu.Lock()
+			kept = sort.Search(len(old), func(i int) bool { return old[i] >= pos })
+			v.mu.Unlock()
+			have, rewrote = pos, true
 		case pos > have:
 			return 0, ErrStale
 		default:
@@ -1034,12 +1197,18 @@ func (v *Vol) appendStream(body io.Reader) (int, error) {
 		if _, err := v.f.WriteAt(h[:], pos); err != nil {
 			return 0, err
 		}
-		w := &atWriter{f: v.f, off: off, sum: crc32.New(crcTable)}
-		if err := copyN(w, body, l); err != nil {
-			return 0, err
-		}
-		if w.sum.Sum32() != binary.BigEndian.Uint32(h[24:28]) {
-			return 0, fmt.Errorf("%w: 推来的数据校验值不对", ErrCorrupt)
+		if again != nil {
+			if _, err := v.f.WriteAt(again, off); err != nil {
+				return 0, err
+			}
+		} else {
+			w := &atWriter{f: v.f, off: off, sum: crc32.New(crcTable)}
+			if err := copyN(w, body, l); err != nil {
+				return 0, err
+			}
+			if w.sum.Sum32() != binary.BigEndian.Uint32(h[24:28]) {
+				return 0, fmt.Errorf("%w: 推来的数据校验值不对", ErrCorrupt)
+			}
 		}
 		have = off + l
 		starts = append(starts, pos)
@@ -1054,12 +1223,39 @@ func (v *Vol) appendStream(body io.Reader) (int, error) {
 	}
 	// 这里不落盘：整批收完由调用方落一次（还在 wmu 里，见 HandleAppend）。
 	v.mu.Lock()
-	v.starts = append(v.starts, starts...)
+	v.starts = append(v.starts[:kept:kept], starts...)
 	v.n = have
-	v.seq += uint64(len(starts))
+	v.seq = uint64(len(v.starts))
 	v.mu.Unlock()
 	ok = true
 	return len(starts), nil
+}
+
+// sameRecord 看本机文件里位置 pos 上的那一条是不是就是推来的这一条：记录头、数据都比。
+func (v *Vol) sameRecord(pos int64, h []byte, data []byte) (bool, error) {
+	var buf [HeaderSize]byte
+	if _, err := v.f.ReadAt(buf[:], pos); err != nil {
+		return false, err
+	}
+	if !bytes.Equal(buf[:], h) {
+		return false, nil
+	}
+	sp := copyPool.Get().(*[]byte)
+	disk := *sp
+	defer func() {
+		*sp = disk
+		copyPool.Put(sp)
+	}()
+	for at := int64(0); at < int64(len(data)); at += int64(len(disk)) {
+		end := min(at+int64(len(disk)), int64(len(data)))
+		if _, err := v.f.ReadAt(disk[:end-at], pos+HeaderSize+at); err != nil {
+			return false, err
+		}
+		if !bytes.Equal(disk[:end-at], data[at:end]) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (v *Vol) nextSeq() uint64 {

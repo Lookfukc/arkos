@@ -132,6 +132,9 @@ func raftLogLevel(level, msg string) slog.Level {
 			"failed to decode incoming command",
 			"failed to encode outgoing command",
 			"failed to send message",
+			"failed to pipeline appendEntries", // 管道上的那条没送到：对方停机或者在重启
+			"failed to pipeline vote",
+			"failed to stop streaming",
 		) {
 			return slog.LevelDebug
 		}

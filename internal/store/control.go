@@ -21,16 +21,20 @@ import (
 
 // ---- 控制循环 ----
 //
-// 每隔几秒跑一轮（有节点入群、有新分区、有卷要封口的时候会被叫醒），一轮里按顺序做四件事：
+// 两条循环各跑各的，都是每隔几秒一轮（有节点入群、有新分区、有卷要封口的时候会被叫醒）：
 //
-//	1. 入群   自己还没进名册就登记（加入已有集群的，向对方发请求）。
-//	2. 心跳   刷新名册里自己这一行（磁盘、卷占的空间、最近一次心跳的时间）。
-//	3. 开分区 根分区里登记了本机的分区，本机还没有组的就打开。
-//	4. 收拾   每个节点做自己那份的事（补拷卷、删不要的卷、封口、放弃过期的上传）；
-//	         根分区的主节点多做几件：判离线、建第一个分区、补分区和卷的副本、封掉没人写的卷、分裂、压实。
+//	心跳（liveness）  自己还没进名册就登记（加入已有集群的，向对方发请求）；刷新名册里自己这一行
+//	                  （磁盘、卷占的空间、最近一次心跳的时间）。这一条必须准时：别的节点超过
+//	                  offlineAfter 没听到本机的心跳，就把本机当成离线的了。
+//	收拾（pass）      开分区：根分区里登记了本机的分区，本机还没有组的就打开；然后每个节点做自己那份的事
+//	                  （补拷卷、删不要的卷、封口、放弃过期的上传）；根分区的主节点多做几件：判离线、
+//	                  建第一个分区、补分区和卷的副本、封掉没人写的卷、分裂、压实。
+//
+// 两条不合并成一条：收拾的事里有的很重（拷一个几个 GiB 的卷），挤在一起心跳就会迟到。
 
 const (
-	passEvery    = 5 * time.Second  // 控制循环多久跑一轮
+	passEvery    = 5 * time.Second  // 控制循环多久跑一轮、心跳多久发一次
+	beatBudget   = 5 * time.Second  // 一拍心跳最多花多久：发不出去就等下一拍
 	offlineAfter = 15 * time.Second // 名册里的节点多久没心跳算离线（心跳也是每 passEvery 一次）
 	removeAfter  = 10 * time.Minute // 节点离线多久才把它从分区、卷的名单里摘掉（早点回来就不用换人）
 	compactWait  = time.Minute      // 卷封口之后等多久才能压实：让当时还在传的对象先把元数据提交上去
@@ -40,6 +44,10 @@ const (
 	// shardRepairBudget 是一轮里补分区副本这件事总共最多花的时间，shardChangeBudget 是其中给一个分区的。
 	shardRepairBudget = 10 * time.Second
 	shardChangeBudget = 3 * time.Second
+	// dropAfter 是卷的副本名单里去掉本机之后，本机这一份留多久再删（见 localDuties）。
+	dropAfter = 5 * time.Minute
+	// copyBudget 是后台拷一张卷最多花多久：几个 GiB 的卷在慢盘上也要拷得完。
+	copyBudget = 2 * time.Hour
 )
 
 // shardCopies 是一个元数据分区要留在几台节点上。分区的多数派靠有投票权的副本来凑，两台凑不出容错：
@@ -70,28 +78,65 @@ func (e *Engine) housekeeping(ctx context.Context) {
 func (e *Engine) pass(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if err := e.ensureJoined(ctx); err != nil {
-		e.log.Debug("还没入群，下一轮再试", "err", err)
-		return
+	e.passes.Add(1)
+	// 入群和心跳在 liveness 里发。还没入群就先催一拍（测试会直接调 pass）；入不了群没什么可收拾的。
+	if !e.joined.Load() {
+		e.beat(ctx)
+		if !e.joined.Load() {
+			return
+		}
 	}
-	e.refreshDisk()
-	// 名册里本机是「已移出」：集群已经不要本机的数据了，收工（进程据此退出，见 topology.go 的 Removed）。
 	// 「正在移出」的时候照常干自己的活，别人还要从本机拷数据，只是不再接新的写入（见 PutObject）。
-	if e.selfStatus(ctx) == model.NodeRemoved {
-		e.noteRemoved()
-		return
-	}
+	// 名册里是「已移出」的情况在 beat 里收工（进程据此退出，见 topology.go 的 Removed）。
 	if e.leaving.Load() && e.every("leaving-note", time.Hour) {
 		e.log.Warn("本机正在被移出集群：手上的数据挪到别的节点之后进程会退出")
-	}
-	if err := e.heartbeat(ctx); err != nil {
-		e.log.Debug("心跳没记上", "err", err)
 	}
 	e.noteNodeChanges()
 	e.reconcileShards(ctx)
 	e.localDuties(ctx)
 	if e.rootLeader() == e.id {
 		e.leaderDuties(ctx)
+	}
+}
+
+// liveness 是心跳循环：每一拍入群、刷磁盘余量、发心跳。它和收拾的循环分开：收拾的事里有的很重
+// （拷一个几个 GiB 的卷），挤在同一个循环里心跳就会迟到，别的节点超过 offlineAfter 没听到心跳就把本机
+// 当成离线的了，把本机上的卷都挪走——活着的节点被当成死的，比修得慢糟糕得多。
+func (e *Engine) liveness(ctx context.Context) {
+	t := time.NewTicker(passEvery)
+	defer t.Stop()
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		e.beat(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// beat 发一拍心跳。一拍自己带限时，这一下发不出去就等下一拍，不占着不放。
+// 控制循环也会调它（见 pass），beatMu 让两头来的拍子一个一个来。
+func (e *Engine) beat(parent context.Context) {
+	e.beatMu.Lock()
+	defer e.beatMu.Unlock()
+	ctx, cancel := context.WithTimeout(parent, beatBudget)
+	defer cancel()
+	if err := e.ensureJoined(ctx); err != nil {
+		e.log.Debug("还没入群，下一拍再试", "err", err)
+		return
+	}
+	e.refreshDisk()
+	// 名册里本机是「已移出」：集群已经不要本机的数据了，收工（进程据此退出，见 topology.go 的 Removed）。
+	if e.selfStatus(ctx) == model.NodeRemoved {
+		e.noteRemoved()
+		return
+	}
+	if err := e.heartbeat(ctx); err != nil {
+		e.log.Debug("心跳没记上", "err", err)
 	}
 }
 
@@ -125,8 +170,8 @@ func (e *Engine) ensureJoined(ctx context.Context) error {
 		return ok, err
 	})
 	if err == nil && in {
-		if !e.joined {
-			e.joined = true
+		if !e.joined.Load() {
+			e.joined.Store(true)
 			e.loadReplicas(ctx) // 控制台改过的目标副本数记在设置里，以它为准
 		}
 		return nil
@@ -267,6 +312,52 @@ func (e *Engine) reconcileShards(ctx context.Context) {
 
 // ---- 4a. 每个节点自己做的事 ----
 
+// volumeDuty 是本机这一轮对一张卷要做的事。
+type volumeDuty int
+
+const (
+	dutyNone      volumeDuty = iota // 什么都不做
+	dutyRetire                      // 本机是它的副本：把还活着的数据搬走（见 retireVolume）
+	dutyDrop                        // 本机不是它的副本：把本机这一份删掉
+	dutyResync                      // 本机该有一份却没有，或者缺了一段：从别的副本拷
+	dutyCheckTail                   // 本机是副本、有这一份：核对是不是和主副本一样长
+	dutyDropLater                   // 名单里刚没有本机：留一会儿再删
+	dutyWaitCopy                    // 该有一份却没有，可它刚建、还在写：先等主副本推过来
+)
+
+// volumeDutyFor 按卷表里这张卷（v）、本机是不是它的副本（名单里有没有 self）、本机有没有这一份（have）、
+// 本机是不是正在被移出（leaving）、本机这一份是不是缺了一段（behind），说出本机该做什么。
+//
+// 本机是主副本的卷什么都不做：记录都从主副本推出去，主副本这一份不会比谁短。以前主副本也会被当成
+// 落后的副本去「补尾巴」「整卷重拷」，结果把自己的文件换成了副本那一份，还没推出去的尾巴跟着丢了。
+func volumeDutyFor(v model.Volume, self string, have, leaving, behind bool) volumeDuty {
+	mine := slices.Contains(v.Replicas, self)
+	switch {
+	case v.State == model.VolRetiring && mine:
+		return dutyRetire
+	case v.State == model.VolRetiring && have:
+		return dutyDrop
+	case v.Primary == self && have:
+		return dutyNone
+	case !mine:
+		if have {
+			return dutyDropLater
+		}
+		return dutyNone
+	case leaving:
+		// 本机正在被移出：不再往本机拷新的卷，只等着别人把本机现有的拷走。
+		return dutyNone
+	case !have && (v.State != model.VolOpen || time.Since(v.Created) > compactWait):
+		// 本机该有一份却没有。还在写的卷先等主副本推；等了一阵还没有（多半是建卷的时候本机正好不在），就整卷拷。
+		return dutyResync
+	case !have:
+		return dutyWaitCopy
+	case behind:
+		return dutyResync
+	}
+	return dutyCheckTail
+}
+
 func (e *Engine) localDuties(ctx context.Context) {
 	vols, err := localRoot(e, root.ListVolumes)
 	if err != nil {
@@ -278,26 +369,48 @@ func (e *Engine) localDuties(ctx context.Context) {
 		if !mine || v.State == model.VolRetiring {
 			e.clearLag(v.ID)
 		}
-		switch {
-		case v.State == model.VolRetiring:
-			if mine {
-				e.retireVolume(ctx, v)
-			} else if have {
-				e.dropVolume(v.ID)
+		if mine {
+			e.clearOffList(v.ID)
+		}
+		if v.Primary == e.id && have && v.State != model.VolRetiring {
+			// 本机是主副本：记录都从本机推出去，本机这一份不会比谁短。背上的「短了」「缺了一段」都去掉。
+			e.clearLag(v.ID)
+			e.vols.ClearBehind(v.ID)
+		}
+		if v.Primary != e.id && e.vols.Owns(v.ID) && v.State != model.VolRetiring {
+			// 卷表里写着别的节点才是主副本，本机却也在往这个卷里写：两边都当自己是主副本。以卷表为准——
+			// 本机停止往里写，这一份整个换成主副本那一份。两边各写各的还互相推，两边这份都会对不上。
+			e.log.Error("卷表里本机不是这个卷的主副本，本机却在往里写：停止写入，换成主副本那一份", "vol", v.ID, "primary", v.Primary)
+			e.vols.Relinquish(v.ID, fmt.Errorf("卷表里 %s 才是卷 %s 的主副本", v.Primary, v.ID))
+			if have {
+				e.resyncVolume(ctx, v, true)
 			}
-		case mine && e.leaving.Load():
-			// 本机正在被移出：不再往本机拷新的卷，只等着别人把本机现有的拷走。
-		case mine && !have && (v.State != model.VolOpen || time.Since(v.Created) > compactWait):
-			// 本机该有一份却没有。还在写的卷先等主副本推；等了一阵还没有（多半是建卷的时候本机正好不在），就整卷拷。
-			e.resyncVolume(ctx, v)
-		case mine && e.vols.Behind(v.ID):
-			e.resyncVolume(ctx, v)
-		case mine && have:
+			continue
+		}
+		switch volumeDutyFor(v, e.id, have, e.leaving.Load(), e.vols.Behind(v.ID)) {
+		case dutyRetire:
+			e.retireVolume(ctx, v)
+		case dutyDrop:
+			e.dropVolume(v.ID)
+		case dutyResync:
+			e.resyncVolume(ctx, v, false)
+		case dutyCheckTail:
 			// 本机有这个卷：核对它是不是真的和主副本一样长（见 checkTail）。
 			e.checkTail(ctx, v)
-		case !mine && have:
-			// 名单里已经没有本机（副本换人了）：本机这一份删掉。
-			e.dropVolume(v.ID)
+		case dutyDropLater:
+			// 名单里已经没有本机（副本换人了）：本机这一份删掉。先留一会儿再删——名单刚改的那一会儿新副本
+			// 多半还没拷完，本机要是被误判成离线了，名单还会改回来；这会儿就删，这个卷可能一份在线的都不剩了。
+			if v.Primary == e.id {
+				// 卷表里本机是主副本、名单里却没有本机：两处不一致，这一份不能删，等根分区的主节点把名单改对。
+				if e.every("stuck:"+v.ID, time.Hour) {
+					e.log.Warn("卷表里本机是主副本，名单里却没有本机：先不删本机这一份", "vol", v.ID)
+				}
+				continue
+			}
+			if time.Since(e.offListSince(v.ID)) >= dropAfter {
+				e.dropVolume(v.ID)
+				e.clearOffList(v.ID)
+			}
 		}
 	}
 	e.semu.Lock()
@@ -348,25 +461,85 @@ func (e *Engine) dropVolume(id string) {
 	}
 }
 
-// resyncVolume 把卷从别的副本整卷拷过来（本机该有一份却没有，或者中间缺了一段）。
-// 同一个卷一分钟最多试一次：拷一次要传完整个卷，失败了还一轮一轮地重试没有意义。
-func (e *Engine) resyncVolume(ctx context.Context, v model.Volume) {
-	if !e.every("resync:"+v.ID, time.Minute) {
+// offListSince 是卷的名单里上一回开始没有本机的时刻（归 cmu 管）。clearOffList 把它清掉。
+func (e *Engine) offListSince(vol string) time.Time {
+	e.cmu.Lock()
+	defer e.cmu.Unlock()
+	if t, ok := e.left[vol]; ok {
+		return t
+	}
+	if e.left == nil {
+		e.left = map[string]time.Time{}
+	}
+	e.left[vol] = time.Now()
+	return e.left[vol]
+}
+
+func (e *Engine) clearOffList(vol string) {
+	e.cmu.Lock()
+	delete(e.left, vol)
+	e.cmu.Unlock()
+}
+
+// beginCopy 记下「本机正在后台拷这张卷」，已经在拷就返回假；endCopy 结束这一回。
+func (e *Engine) beginCopy(vol string) bool {
+	e.cmu.Lock()
+	defer e.cmu.Unlock()
+	if e.copying == nil {
+		e.copying = map[string]bool{}
+	}
+	if e.copying[vol] {
+		return false
+	}
+	e.copying[vol] = true
+	return true
+}
+
+func (e *Engine) endCopy(vol string) {
+	e.cmu.Lock()
+	delete(e.copying, vol)
+	e.cmu.Unlock()
+}
+
+// resyncVolume 把卷从别的副本整卷拷过来：本机该有一份却没有，或者中间缺了一段（refit 为真是把本机这一份
+// 整个换掉）。在后台拷，不占控制循环的这一轮：拷一个几个 GiB 的卷要几十秒，挡在那一轮里心跳都发不出去。
+// 同一个卷一分钟最多起一次，没拷完不重复起：拷一次要传完整个卷，失败了还一轮一轮地重试没有意义。
+func (e *Engine) resyncVolume(ctx context.Context, v model.Volume, refit bool) {
+	if v.Primary == e.id && e.vols.Has(v.ID) {
+		// 本机是主副本：它的记录都是从本机推出去的，本机这一份就是基准，不能拿副本那一份来换。
+		e.log.Error("想拿别处的卷来换掉本机主副本的这一份，没有做", "vol", v.ID, "refit", refit)
+		return
+	}
+	if !e.every("resync:"+v.ID, time.Minute) || !e.beginCopy(v.ID) {
 		return
 	}
 	src := e.replicaAddr(ctx, v)
 	if src == "" {
+		e.endCopy(v.ID)
 		return
 	}
-	if err := e.vols.Sync(ctx, src, v.ID); err != nil {
-		if errors.Is(err, volume.ErrGone) {
+	go func() {
+		defer e.endCopy(v.ID)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), copyBudget)
+		defer cancel()
+		var err error
+		if refit {
+			err = e.vols.Refit(ctx, src, v.ID)
+		} else {
+			err = e.vols.Sync(ctx, src, v.ID)
+		}
+		switch {
+		case err == nil:
+			e.log.Info("补拷卷拷完了", "vol", v.ID, "from", src, "refit", refit)
+		case errors.Is(err, volume.ErrGone):
 			// 来源上已经没有这个卷（它那边刚清掉了一个退场的卷，或者本机的名册还没跟上）。
 			// 等下一轮：要么别的来源有，要么名单改了、本机不再需要它。
 			e.log.Info("要拷的卷在来源节点上已经没有了，稍后再试", "vol", v.ID, "from", src)
-			return
+		case errors.Is(err, context.Canceled):
+		default:
+			e.log.Warn("补拷卷没办成，下一轮再试", "vol", v.ID, "from", src, "refit", refit, "err", err)
 		}
-		e.log.Warn("补拷卷没办成，下一轮再试", "vol", v.ID, "from", src, "err", err)
-	}
+	}()
 }
 
 const (
@@ -384,6 +557,10 @@ const (
 // 正在写的卷每轮核对一次（一个小请求）；先让主副本把缺的推过来（只传差的那一截），
 // 过了几分钟还短就整卷重新拷。短着的卷数随心跳报上去（见 lagging），集群概况里看得见。
 func (e *Engine) checkTail(ctx context.Context, v model.Volume) {
+	if v.Primary == e.id {
+		e.noteLag(v.ID, 0) // 本机是主副本：不会比谁短
+		return
+	}
 	wait := tailWait
 	if v.State != model.VolOpen {
 		wait = 0 // 封了口的卷不会再长，短了就是真的短了
@@ -419,16 +596,14 @@ func (e *Engine) checkTail(ctx context.Context, v model.Volume) {
 	}
 	if time.Since(since) >= refitAfter && e.every("refit:"+v.ID, refitAfter) {
 		e.log.Warn("补尾巴没用，整卷重新拷", "vol", v.ID, "from", src, "missing", gap)
-		if err := e.vols.Refit(ctx, src, v.ID); err != nil {
-			e.log.Warn("整卷重新拷没办成", "vol", v.ID, "from", src, "err", err)
-		}
+		e.resyncVolume(ctx, v, true)
 	}
 }
 
 // noteLag 记下卷 v 这一份差了几条（0 就把记录去掉），返回「短了」是从什么时候看到的。
 func (e *Engine) noteLag(vol string, gap int) time.Time {
-	e.cmu.Lock()
-	defer e.cmu.Unlock()
+	e.lmu.Lock()
+	defer e.lmu.Unlock()
 	if gap == 0 {
 		delete(e.lag, vol)
 		return time.Time{}
@@ -443,15 +618,15 @@ func (e *Engine) noteLag(vol string, gap int) time.Time {
 }
 
 func (e *Engine) clearLag(vol string) {
-	e.cmu.Lock()
+	e.lmu.Lock()
 	delete(e.lag, vol)
-	e.cmu.Unlock()
+	e.lmu.Unlock()
 }
 
 // lagging 给出本机当副本、却比主副本短的卷有几个（连续短了一阵才算，见 tailWait）。
 func (e *Engine) lagging() int {
-	e.cmu.Lock()
-	defer e.cmu.Unlock()
+	e.lmu.Lock()
+	defer e.lmu.Unlock()
 	n := 0
 	for _, t := range e.lag {
 		if time.Since(t) >= tailWait {

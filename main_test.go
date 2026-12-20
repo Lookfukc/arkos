@@ -40,6 +40,8 @@ func newTestAppWith(t *testing.T, cfg *config.Config) *app {
 		t.Fatal(err)
 	}
 	t.Cleanup(a.stop)
+	// 真正启动时两个口都监听了才起步；测试不经过 serve，装配好就当监听好了。
+	a.listening()
 	return a
 }
 
@@ -129,6 +131,46 @@ func signInBy(t *testing.T, cli *http.Client, base, user, password string) strin
 }
 
 func sha256Hex(s string) string { sum := sha256.Sum256([]byte(s)); return hex.EncodeToString(sum[:]) }
+
+// 后台任务（心跳、补副本……）等每一个口都监听了才起步：心跳一发出去，别的节点就把这台当成在线、
+// 把请求转过来，口还没监听的话转过来的请求只会连不上。
+func TestBackgroundWorkWaitsUntilThePortsAreListening(t *testing.T) {
+	cfg := &config.Config{
+		DataDir: t.TempDir(), Address: "127.0.0.1:0", ConsoleAddress: "127.0.0.1:0",
+		Region: "us-east-1", AdminUser: "admin", AccessTTL: time.Hour, RefreshTTL: 24 * time.Hour,
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	a, err := newApp(context.Background(), cfg, "test", log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(a.stop)
+	time.Sleep(time.Second)
+	if a.housekeepingStarted() {
+		t.Fatal("口还没监听，后台任务就起步了")
+	}
+	a.listening()
+	if !a.housekeepingStarted() {
+		t.Fatal("口都监听了，后台任务却没起步")
+	}
+}
+
+// serve 是在所有口都绑定之后才叫 listening 的；有一个口绑不上，就不该起步后台任务。
+func TestServeCallsListeningOnlyAfterEveryPortIsBound(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	good := listener{name: "a", addr: "127.0.0.1:0", handler: http.NotFoundHandler()}
+	bad := listener{name: "b", addr: "not-an-address", handler: http.NotFoundHandler()}
+
+	called := 0
+	if err := serve(log, nil, func() { called++ }, good, bad); err == nil || called != 0 {
+		t.Fatalf("有一个口绑不上：err=%v，listening 被调了 %d 次（该出错、该 0 次）", err, called)
+	}
+
+	evicted := make(chan struct{})
+	if err := serve(log, evicted, func() { called++; close(evicted) }, good, good); err != nil || called != 1 {
+		t.Fatalf("两个口都绑上了：err=%v，listening 被调了 %d 次（该没错、该 1 次）", err, called)
+	}
+}
 
 // TestPortsAreSeparated 是这个项目存在的理由：从数据口的地址打不开控制台和管理接口，
 // 反过来管理口上也没有 S3 接口。用的是和 main 完全相同的装配，走真实的 HTTP。

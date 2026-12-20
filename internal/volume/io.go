@@ -77,6 +77,9 @@ func (e *staleErr) Error() string {
 
 func (e *staleErr) Unwrap() error { return ErrStale }
 
+// ErrNotPrimary：对方说它自己才是这个卷的主副本、不收本机推去的记录。两边都当自己是主副本的时候，本机停止往这个卷里写。
+var ErrNotPrimary = errors.New("the other copy says it is the primary of this volume")
+
 // countingReader 数一下从请求体里读出了多少字节、读的时候出没出错。
 type countingReader struct {
 	r   io.Reader
@@ -124,70 +127,101 @@ func (s *Store) pushStream(ctx context.Context, addr, vol string, body io.Reader
 			_ = json.Unmarshal(b, &reply)
 			return &staleErr{at: reply.At, addr: addr}
 		}
+		if resp.StatusCode == http.StatusLocked {
+			return fmt.Errorf("%w: %s", ErrNotPrimary, addr)
+		}
 		return fmt.Errorf("副本 %s 回 %d: %s", addr, resp.StatusCode, strings.TrimSpace(string(b)))
 	}
 	return nil
 }
 
-// fill 把卷里第 from 条起、第 to 条之前（不含）的记录连成一串推给 addr。它们在文件里是连着的一段，
-// 所以直接按文件里的那一段推。to 是本机现在的条数时，一直推到文件末尾（之后新写的推不到，下一次会补）。
-// 要补的几条可能还没公布（见 finish）：等它公布了再推。
+// fill 把卷里第 from 条起、第 to 条之前（不含）的记录推给 addr。它们在文件里是连着的一段，
+// 所以按文件里的那一段推。缺得多的时候一段一段地推（每段不超过 fillChunk，见 fillRange）：
+// 一个请求塞几个 GiB，副本那头收不下，网络抖一下也白传。to 是本机现在的条数时，一直推到文件末尾
+// （之后新写的推不到，下一次会补）。要补的几条可能还没公布（见 finish）：等它公布了再推。
 func (s *Store) fill(ctx context.Context, addr, vol string, from, to uint64) error {
 	v, ok := s.get(vol)
 	if !ok {
 		return ErrGone
 	}
-	var a, b int64
+	for from < to {
+		a, b, next, err := s.fillRange(ctx, v, from, to)
+		if err != nil {
+			return err
+		}
+		if err = s.pushStream(ctx, addr, vol, io.NewSectionReader(v.f, a, b-a), b-a); err != nil {
+			return err
+		}
+		from = next
+	}
+	return nil
+}
+
+// fillChunk 是补记录时一个请求最多带多少字节。是个变量：测试要把它调小了看分段对不对。
+var fillChunk int64 = 128 << 20
+
+// inlineFill 是推批次时副本回「缺了一段」，当场（等结果的写入还等着）最多补多少字节；再多就放到后台。
+const inlineFill = 32 << 20
+
+// maxFill 是一次最多给副本补多少条。缺得更多就放到后台慢慢补，不让等结果的写入跟着等。
+const maxFill = 8192
+
+// fillRange 定出从第 from 条起、到第 to 条之前要推的下一段在文件里的位置（a 到 b），以及推到第几条（next）。
+// 最多 fillChunk 字节，并且切在记录的边界上；至少带一条（一条记录不超过 64 MiB）。
+func (s *Store) fillRange(ctx context.Context, v *Vol, from, to uint64) (a, b int64, next uint64, err error) {
 	for {
 		v.mu.Lock()
 		last := uint64(len(v.starts))
 		if from >= to || (to > last && !v.flusher && len(v.queue) == 0 && len(v.syncQ) == 0) {
 			// 要补的那几条本机没有，也没有哪一批落完之后会有。
 			v.mu.Unlock()
-			return ErrGone
+			return 0, 0, 0, ErrGone
 		}
 		if to <= last {
 			a = v.starts[from]
-			b = v.n
+			b, next = v.n, to
 			if to < last {
 				b = v.starts[to]
 			}
+			if b-a > fillChunk {
+				// 装到装不下为止：在 from 之后找最后一条还装得下的记录
+				lo, hi := from+1, min(to, last-1)
+				for lo < hi {
+					mid := (lo + hi + 1) / 2
+					if v.starts[mid]-a <= fillChunk {
+						lo = mid
+					} else {
+						hi = mid - 1
+					}
+				}
+				next, b = lo, v.starts[lo]
+			}
 			v.mu.Unlock()
-			break
+			return a, b, next, nil
 		}
 		v.mu.Unlock()
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return 0, 0, 0, ctx.Err()
 		case <-time.After(2 * time.Millisecond):
 		}
 	}
-	return s.pushStream(ctx, addr, vol, io.NewSectionReader(v.f, a, b-a), b-a)
 }
 
-// catchUp 把卷里第 from 条起、到现在的记录推给 addr（整卷重新拷完之后把差的这一截补上）。
-func (s *Store) catchUp(ctx context.Context, addr, vol string, from uint64) error {
-	v, ok := s.get(vol)
-	if !ok {
-		return ErrGone
-	}
-	cur := v.nextSeq()
-	if from >= cur {
-		return nil
-	}
-	return s.fill(ctx, addr, vol, from, cur)
-}
-
-// maxFill 是一次最多给副本补多少条。缺得更多就不补了：让这个副本整卷重新拷更划算。
-const maxFill = 8192
-
-// Read 取一段数据：本机有就读本机，没有就从给出地址的节点里找一个读。读出来核对校验值。
+// Read 取一段数据：本机有就读本机，没有（或者本机那一份的这个位置上不是这条记录）就从给出地址的节点里
+// 找一个读。读出来都核对校验值：哪一份不对就换下一台，不对的那一份记一笔（每张卷十秒记一次）。
 func (s *Store) Read(ctx context.Context, run model.Run, others []string) ([]byte, error) {
 	var last error
 	if v, ok := s.get(run.Vol); ok {
-		if b, err := v.Read(run.Off, run.Len); err == nil {
+		b, err := v.Read(run.Off, run.Len)
+		switch {
+		case err == nil && run.Crc != 0 && Crc(b) != run.Crc:
+			// 位置上是一条完好的记录，可内容不是这一条：本机这一份的这个位置被别的记录占过。
+			last = fmt.Errorf("%w: 本机卷 %s 位置 %d 上的内容和元数据对不上", ErrCorrupt, run.Vol, run.Off)
+			s.noteSuspect(run.Vol, "本机", last)
+		case err == nil:
 			return b, nil
-		} else {
+		default:
 			last = err // 本机这份坏了或者缺了：记住原因，别的节点上也读不到时把它报出去
 		}
 	}
@@ -208,10 +242,12 @@ func (s *Store) Read(ctx context.Context, run model.Run, others []string) ([]byt
 		b, err := io.ReadAll(io.LimitReader(resp.Body, run.Len+1))
 		resp.Body.Close()
 		if err == nil && resp.StatusCode == http.StatusOK {
-			if int64(len(b)) != run.Len || (run.Crc != 0 && Crc(b) != run.Crc) {
-				return nil, ErrCorrupt
+			if int64(len(b)) == run.Len && (run.Crc == 0 || Crc(b) == run.Crc) {
+				return b, nil
 			}
-			return b, nil
+			last = fmt.Errorf("%w: %s 上卷 %s 位置 %d 上的内容和元数据对不上", ErrCorrupt, addr, run.Vol, run.Off)
+			s.noteSuspect(run.Vol, addr, last)
+			continue
 		}
 		if err == nil {
 			err = fmt.Errorf("读 %s 的卷回 %d", addr, resp.StatusCode)
@@ -222,6 +258,24 @@ func (s *Store) Read(ctx context.Context, run model.Run, others []string) ([]byt
 		last = fmt.Errorf("%w: 卷 %s 没有可读的副本", ErrGone, run.Vol)
 	}
 	return nil, last
+}
+
+// noteSuspect 记一笔「这一份的这个位置上内容不对」。同一张卷十秒以内只记一次。
+func (s *Store) noteSuspect(vol, where string, err error) {
+	if s.log == nil {
+		return
+	}
+	s.umu.Lock()
+	if s.suspectAt == nil {
+		s.suspectAt = map[string]time.Time{}
+	}
+	if time.Since(s.suspectAt[vol]) < 10*time.Second {
+		s.umu.Unlock()
+		return
+	}
+	s.suspectAt[vol] = time.Now()
+	s.umu.Unlock()
+	s.log.Warn("卷的这一份上有位置的内容和元数据对不上，这次读换了另一份", "vol", vol, "copy", where, "err", err)
 }
 
 // Read 取卷里的一条记录并核对校验值。
@@ -464,6 +518,12 @@ func (s *Store) HandleAppend(w http.ResponseWriter, r *http.Request) {
 	v, err := s.open(vol)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if v.owner.Load() {
+		// 本机是这个卷的主副本：记录只会从本机推出去。别处往这里推，说明两边的卷表不一致；
+		// 收下来两边这份都会对不上，所以不收。对方收到 423 会停止往这个卷里写（见 pushItems）。
+		writeJSON(w, http.StatusLocked, map[string]any{"error": "本机是这个卷的主副本，不收别处推来的记录", "primary": s.self})
 		return
 	}
 	deadline := time.Now().Add(turnWait)
@@ -835,24 +895,13 @@ func (s *Store) HandleCaught(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, errors.New("本机没有这个卷"))
 		return
 	}
-	v.mu.Lock()
-	delete(v.bad, who)
-	v.mu.Unlock()
 	n, err := strconv.ParseUint(r.URL.Query().Get("n"), 10, 64)
 	if err != nil {
 		n = 0 // 没说到第几条：从头补（第一条的序号就是 0）
 	}
-	// 副本是按某一刻的文件拷的，拷完之后主副本可能又写了几条：把差的这一截补推过去（在后台做，不挡着对方）。
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		defer cancel()
-		if err := s.catchUp(ctx, who, vol, n); err != nil {
-			s.log.Warn("给副本补推没做完", "vol", vol, "replica", who, "err", err)
-			v.mu.Lock()
-			v.bad[who] = true
-			v.mu.Unlock()
-		}
-	}()
+	// 副本是按某一刻的文件拷的，拷完之后主副本可能又写了几条：把差的这一截在后台补推过去（不挡着对方）。
+	// 补完之前新写的批次不给它推，补齐了才接着推，两头不会落在同一段上。
+	s.startCatchUp(v, who, n, "副本整卷重新拷完了")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
