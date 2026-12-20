@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"sort"
@@ -19,6 +20,48 @@ import (
 
 	"arkos/internal/model"
 )
+
+// unreachableFor 是一台连不上的节点被记多久。这段时间里读数据把它排到最后，过了再试一次。
+const unreachableFor = 5 * time.Second
+
+// readOrder 把最近连不上的地址挪到最后，读的时候先问连得上的。
+func (s *Store) readOrder(others []string) []string {
+	s.umu.Lock()
+	defer s.umu.Unlock()
+	now := time.Now()
+	for a, t := range s.unreachable {
+		if now.Sub(t) >= unreachableFor {
+			delete(s.unreachable, a)
+		}
+	}
+	var late []string
+	for _, a := range others {
+		if _, bad := s.unreachable[a]; bad {
+			late = append(late, a)
+		}
+	}
+	if len(late) == 0 {
+		return others
+	}
+	out := make([]string, 0, len(others))
+	for _, a := range others {
+		if _, bad := s.unreachable[a]; !bad {
+			out = append(out, a)
+		}
+	}
+	return append(out, late...)
+}
+
+// noteUnreachable 在一个地址连接不上时记下它。
+func (s *Store) noteUnreachable(addr string, err error) {
+	var op *net.OpError
+	if !errors.As(err, &op) || op.Op != "dial" {
+		return
+	}
+	s.umu.Lock()
+	s.unreachable[addr] = time.Now()
+	s.umu.Unlock()
+}
 
 // ---- 和副本来往 ----
 
@@ -148,7 +191,7 @@ func (s *Store) Read(ctx context.Context, run model.Run, others []string) ([]byt
 			last = err // 本机这份坏了或者缺了：记住原因，别的节点上也读不到时把它报出去
 		}
 	}
-	for _, addr := range others {
+	for _, addr := range s.readOrder(others) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/v1/vol/"+run.Vol+"/read?off="+strconv.FormatInt(run.Off, 10)+"&len="+strconv.FormatInt(run.Len, 10), nil)
 		if err != nil {
 			return nil, err
@@ -158,6 +201,7 @@ func (s *Store) Read(ctx context.Context, run model.Run, others []string) ([]byt
 		}
 		resp, err := s.client.Do(req)
 		if err != nil {
+			s.noteUnreachable(addr, err) // 连不上：这一会儿别再先问它
 			last = err
 			continue
 		}
@@ -608,6 +652,83 @@ func (s *Store) Sync(ctx context.Context, addr, vol string) error {
 	if s.Has(vol) && !s.Behind(vol) {
 		return nil
 	}
+	return s.copyWhole(ctx, addr, vol)
+}
+
+// Refit 不论本机有没有这一份，都用 addr 上的整个换掉本机的：本机那一份比主副本短、
+// 补尾巴（见 CatchUp）又没补上的时候用。
+func (s *Store) Refit(ctx context.Context, addr, vol string) error {
+	return s.copyWhole(ctx, addr, vol)
+}
+
+// Gap 是副本那一头用的：问 addr 上这个卷到第几条了，算出本机这一份差了几条。
+// 本机不比它短就是 0。
+func (s *Store) Gap(ctx context.Context, addr, vol string) (int, error) {
+	v, ok := s.get(vol)
+	if !ok {
+		return 0, ErrGone
+	}
+	far, err := s.stat(ctx, addr, vol)
+	if err != nil {
+		return 0, err
+	}
+	if far <= v.nextSeq() {
+		return 0, nil
+	}
+	return int(far - v.nextSeq()), nil
+}
+
+// CatchUp 让 addr 把本机缺的那一截记录推过来：告诉它「本机到第几条了」（见 HandleCaught），
+// 它从那一条起接着推。推是对方在后台做的，这里不等它推完。
+func (s *Store) CatchUp(ctx context.Context, addr, vol string) error {
+	v, ok := s.get(vol)
+	if !ok {
+		return ErrGone
+	}
+	return s.caught(ctx, addr, vol, v.nextSeq())
+}
+
+// stat 问 addr 上这个卷已经有了几条。
+func (s *Store) stat(ctx context.Context, addr, vol string) (uint64, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/v1/vol/"+vol+"/stat", nil)
+	if err != nil {
+		return 0, err
+	}
+	if s.sign != nil {
+		s.sign(req)
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("问 %s 上卷 %s 到第几条，对方回 %d", addr, vol, resp.StatusCode)
+	}
+	var reply struct {
+		Seq uint64 `json:"seq"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&reply); err != nil {
+		return 0, err
+	}
+	return reply.Seq, nil
+}
+
+// HandleStat：GET /v1/vol/{id}/stat，说出本机这一份已经有了几条（副本拿它核对自己是不是短了一截）。
+func (s *Store) HandleStat(w http.ResponseWriter, r *http.Request) {
+	vol := pathVol(r)
+	v, ok := s.get(vol)
+	if !ok {
+		writeErr(w, http.StatusNotFound, ErrGone)
+		return
+	}
+	v.mu.Lock()
+	n, seq := v.n, v.seq
+	v.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"seq": seq, "length": n})
+}
+
+func (s *Store) copyWhole(ctx context.Context, addr, vol string) error {
 	if s.self != "" {
 		defer func() {
 			// 拷完了告诉来源一声「我跟上了」：来源是主副本的话，它会把本机从「跟不上了」里去掉，接着推。
@@ -648,21 +769,29 @@ func (s *Store) Sync(ctx context.Context, addr, vol string) error {
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
+	closed := false
 	if err == nil {
+		// 本机原来那一份（缺了一段的、或者短了一截的）先收掉再换：Windows 上换不掉还开着的文件。
+		s.mu.Lock()
+		if old, ok := s.vols[vol]; ok {
+			old.f.Close()
+			delete(s.vols, vol)
+			closed = true
+		}
+		s.mu.Unlock()
 		err = os.Rename(tmp, s.path(vol))
 	}
 	if err != nil {
 		os.Remove(tmp)
+		if closed {
+			// 没换成：原来那一份还在原地，把它重新打开
+			if _, oerr := s.open(vol); oerr != nil {
+				return fmt.Errorf("换上新的一份没成（%v），原来那一份也打不开了：%w", err, oerr)
+			}
+		}
 		return err
 	}
 	s.clearBehind(vol)
-	// 本机原来那一份（缺了一段）先收掉，再按新文件打开。
-	s.mu.Lock()
-	if old, ok := s.vols[vol]; ok {
-		old.f.Close()
-		delete(s.vols, vol)
-	}
-	s.mu.Unlock()
 	v, err := s.open(vol)
 	if err != nil {
 		return err
@@ -729,6 +858,7 @@ func (s *Store) HandleCaught(w http.ResponseWriter, r *http.Request) {
 
 // Register 把卷的几个接口挂到内部端口上。
 func (s *Store) Register(h func(pattern string, fn http.HandlerFunc)) {
+	h("/v1/vol/{id}/stat", s.HandleStat)
 	h("/v1/vol/{id}/append", s.HandleAppend)
 	h("/v1/vol/{id}/read", s.HandleRead)
 	h("/v1/vol/{id}/copy", func(w http.ResponseWriter, r *http.Request) {

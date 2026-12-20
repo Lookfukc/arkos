@@ -51,6 +51,8 @@ const (
 	OpPutUploadIndex
 	OpDelUploadIndex
 	OpDeleteVolume // 卷里的数据全部搬走、文件也删了：记录一并删掉
+	// 没有才写：几个节点同时第一次启动时各带一个值来，留下最先到的那一个，后来的拿到库里已有的值
+	OpEnsureSetting
 )
 
 // ---- 命令头 ----
@@ -173,6 +175,7 @@ type HeartbeatHead struct {
 	DiskTotal int64  `json:"total"`
 	DiskFree  int64  `json:"free"`
 	VolBytes  int64  `json:"vol"`
+	Behind    int    `json:"behind"` // 本机当副本、却比主副本短的卷数
 }
 
 type NodeStatusHead struct {
@@ -622,6 +625,21 @@ func (*Applier) Apply(tx *shard.Tx, _ uint64, cmd model.Command) (any, error) {
 		}
 		return nil, tx.Put(settingKey(h.Name), []byte(h.Value))
 
+	case OpEnsureSetting:
+		h, err := head[SettingHead](cmd)
+		if err != nil {
+			return nil, badHead(err)
+		}
+		if v, ok, err := tx.Get(settingKey(h.Name)); err != nil {
+			return nil, err
+		} else if ok {
+			return string(v), nil
+		}
+		if err := tx.Put(settingKey(h.Name), []byte(h.Value)); err != nil {
+			return nil, err
+		}
+		return h.Value, nil
+
 	case OpDeleteSetting:
 		h, err := head[NameHead](cmd)
 		if err != nil {
@@ -681,7 +699,7 @@ func (*Applier) Apply(tx *shard.Tx, _ uint64, cmd model.Command) (any, error) {
 			return nil, err
 		}
 		n.LastSeen = cmd.At
-		n.DiskTotal, n.DiskFree, n.VolBytes = h.DiskTotal, h.DiskFree, h.VolBytes
+		n.DiskTotal, n.DiskFree, n.VolBytes, n.Behind = h.DiskTotal, h.DiskFree, h.VolBytes, h.Behind
 		if n.Status != model.NodeRemoving && n.Status != model.NodeRemoved {
 			n.Status = model.NodeOnline
 		}

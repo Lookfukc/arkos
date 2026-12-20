@@ -83,16 +83,39 @@ type Checksum struct {
 	SHA256 string // x-amz-content-sha256 头的明文十六进制（不是 UNSIGNED-PAYLOAD / STREAMING-*）
 }
 
-// ClusterHealth 是集群概况。UnderReplicated 是副本少于目标数的分区数，Unavailable 是一个在线副本都没有的分区数。
+// ClusterHealth 是集群概况。UnderReplicated / Unavailable 是分区里「副本少于目标数」和「一个在线副本都没有」的个数，
+// VolumesUnderReplicated / VolumesUnavailable 是卷里同样的两个数，
+// VolumesBehind 是「名单里写着有这份、实际却比主副本短」的卷数（按在线节点自己报上来的数加起来）。
 type ClusterHealth struct {
-	Total           int64  `json:"total"`
-	Online          int64  `json:"online"`
-	Leader          string `json:"leader"`
-	Replicas        int    `json:"replicas"`
-	Shards          int    `json:"shards"`
-	UnderReplicated int    `json:"underReplicated"`
-	Unavailable     int    `json:"unavailable"`
-	Volumes         int    `json:"volumes"`
+	Total                  int64  `json:"total"`
+	Online                 int64  `json:"online"`
+	Leader                 string `json:"leader"`
+	Replicas               int    `json:"replicas"`
+	Shards                 int    `json:"shards"`
+	UnderReplicated        int    `json:"underReplicated"`
+	Unavailable            int    `json:"unavailable"`
+	Volumes                int    `json:"volumes"`
+	VolumesUnderReplicated int    `json:"volumesUnderReplicated"`
+	VolumesUnavailable     int    `json:"volumesUnavailable"`
+	VolumesBehind          int    `json:"volumesBehind"`
+}
+
+// ShardView 是分区表里的一条，加上被问到的这台节点当时看到的情况：它认出的主节点（刚换人、还在选的时候是空）、
+// 它的状态机应用到了哪一条、它的日志最后一条是哪一条（两者的差是它还差多少条没应用）、它存不存这个分区。
+// 别的节点看到的可能不一样。
+type ShardView struct {
+	model.Shard
+	Leader  string `json:"leader"`
+	Applied uint64 `json:"applied"`
+	Last    uint64 `json:"last"`
+	Here    bool   `json:"here"`
+}
+
+// VolumeView 是卷表里的一条，加上被问到的这台节点上这一份的情况。
+type VolumeView struct {
+	model.Volume
+	Here   bool  `json:"here"`   // 这台节点上有这个卷的文件
+	Length int64 `json:"length"` // 这一份现在有多长
 }
 
 // Meta 是元数据的读写口。上层（S3 接口、管理接口）只认这个接口，不碰 Raft，也不碰卷。
@@ -159,6 +182,8 @@ type Meta interface {
 	PruneLogs(ctx context.Context, before time.Time) (int64, error)
 	GetSetting(ctx context.Context, key string) (string, error)
 	SetSetting(ctx context.Context, key, value string) error
+	// 没有这个设置才写入，返回库里最后留下的值
+	EnsureSetting(ctx context.Context, key, value string) (string, error)
 	DeleteSetting(ctx context.Context, key string) error
 	TouchKey(ctx context.Context, accessKey string, t time.Time) error
 	RecordTraffic(ctx context.Context, at time.Time, ingressBytes, egressBytes, requests int64) error
@@ -168,5 +193,7 @@ type Meta interface {
 	ListNodes(ctx context.Context) ([]Node, error)
 	Heartbeat(ctx context.Context, id string, diskTotal, diskFree, volBytes int64) error
 	ClusterHealth(ctx context.Context) (ClusterHealth, error)
+	ShardTable(ctx context.Context) ([]ShardView, error)
+	VolumeTable(ctx context.Context) ([]VolumeView, error)
 	Close() error
 }

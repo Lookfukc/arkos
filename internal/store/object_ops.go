@@ -237,9 +237,9 @@ func (e *Engine) CompleteMultipartUpload(ctx context.Context, uploadID string, n
 }
 
 // volumeReplicas 给出一个卷除本机以外的副本地址（读数据的时候本机没有就从这些节点读）。
-// 卷查不到就给空的。
+// 在线的排前面：刚掉线的节点可能还在名单里，先问它会白等一次连接超时。卷查不到就给空的。
 func (e *Engine) volumeReplicas(ctx context.Context, vol string) ([]string, error) {
-	nodes, err := e.nodeAddrs(ctx)
+	nodes, err := e.nodeTable(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -247,11 +247,17 @@ func (e *Engine) volumeReplicas(ctx context.Context, vol string) ([]string, erro
 	if err != nil || !ok {
 		return nil, err
 	}
-	var out []string
+	var out, late []string
 	for _, id := range v.Replicas {
-		if id != e.id && nodes[id] != "" {
-			out = append(out, nodes[id])
+		n, known := nodes[id]
+		if !known || id == e.id || n.Addr == "" {
+			continue
+		}
+		if alive(n) {
+			out = append(out, n.Addr)
+		} else {
+			late = append(late, n.Addr)
 		}
 	}
-	return out, nil
+	return append(out, late...), nil
 }

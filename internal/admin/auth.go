@@ -192,6 +192,8 @@ func (s *Server) dropInitialPassword(ctx context.Context, a store.Admin) {
 
 // loadSecret 取管理口的令牌签名密钥：优先用 ARKOS_SECRET_KEY，没配就读库里存的，都没有就生成一个落库。
 // 换了密钥，所有已登录的控制台都会掉线。
+// 几个节点同时第一次启动时每个都会生成一个：写的时候「没有才写」，最后所有节点用的是库里留下的同一个，
+// 不然在一台上登录的令牌到另一台就不认。
 func (s *Server) loadSecret(ctx context.Context) error {
 	if k := s.cfg.SecretKey; k != "" {
 		if len(k) < 16 {
@@ -205,9 +207,11 @@ func (s *Server) loadSecret(ctx context.Context) error {
 		return err
 	}
 	if len(v) < 32 {
-		v = randomHex(32)
-		if err := s.e.Meta.SetSetting(ctx, "secret_key", v); err != nil {
+		if v, err = s.e.Meta.EnsureSetting(ctx, "secret_key", randomHex(32)); err != nil {
 			return err
+		}
+		if len(v) < 32 {
+			return errors.New("令牌签名密钥没有存进去")
 		}
 	}
 	s.secret = []byte(v)

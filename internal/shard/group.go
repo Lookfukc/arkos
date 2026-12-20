@@ -29,6 +29,17 @@ const (
 
 	applyTimeout = 10 * time.Second
 	waitLeader   = 10 * time.Second
+	// passOnWait 是别人转来的命令最多等多久。发起的那台最多等 waitLeader，经手的每一手只等这么久，
+	// 问不到就回「现在不行」，由转它来的那台接着想办法。
+	passOnWait = 3 * time.Second
+	// askWait 是向一台节点问「提交到哪了」最多等多久。问不到就换下一台。
+	askWait = 600 * time.Millisecond
+	// barrierWait 是一个从节点上的读「等本机追上主节点」最多等多久。平时是一次内网往返的事；主节点刚没了
+	// 的时候要等新的主节点选出来（库默认一到两秒，磁盘慢的时候实测接近三秒），所以给到五秒：
+	// 等得到就读，等不到才回「暂时不可用」。
+	barrierWait = 5 * time.Second
+	// maxHops 是一条命令最多被节点转几手：发起的那台 → 加入地址 → 主节点，到顶就回「现在不行」。
+	maxHops = 3
 	// promoteWait 是等一个副本追上日志、再给它投票权的最长时间；没等到就报 ErrNotCaughtUp，下一轮再试。
 	promoteWait = 4 * time.Second
 	// 提交通道上同一时刻最多放在路上的批数，以及这些批的命令字节总数上限。满了就等最旧的一批，
@@ -42,6 +53,9 @@ const (
 
 	// commitNotifyEvery 是主节点「兜底」通知从节点「提交到哪了」的间隔上限，见 openGroup 里的说明。
 	commitNotifyEvery = 5 * time.Millisecond
+
+	// recheckEvery 是等对齐的请求「没人叫也自己再看一眼」的间隔，见 waitApplied。
+	recheckEvery = 100 * time.Millisecond
 
 	// 快照只在「日志攒多了」的时候拍，不按条数定时拍。
 	//
@@ -164,15 +178,43 @@ type Group struct {
 	// 做的过程中又来的要求并进去，见 notifyCommit。
 	notifyPending atomic.Bool
 
+	// barrierWarnAt 是上一次打「对齐等满超时」告警的时间，每个分区 10 秒最多打一条。
+	barrierWarnAt atomic.Int64
+	// unalignedWarnAt 是上一次打「没问到主节点」告警的时间，每个分区 1 秒最多打一条。
+	unalignedWarnAt atomic.Int64
+
+	// testHold 只给测试用：有值的时候应用线程每条日志都先停在这里，用来把「状态机还没跟上」摆出来。
+	testHold atomic.Pointer[chan struct{}]
+
 	// cq 是主节点上的提交队列（见 committer）。
 	cq committer
 }
 
-func (g *Group) ID() uint64      { return g.rng.Load().ID }
-func (g *Group) Range() Range    { return *g.rng.Load() }
-func (g *Group) Applied() uint64 { return g.applied.Load() }
+func (g *Group) ID() uint64   { return g.rng.Load().ID }
+func (g *Group) Range() Range { return *g.rng.Load() }
+
+// Applied 是本机应用到的日志序号。Raft 库自己记的那个更靠前时取它（见 caughtUp）。
+func (g *Group) Applied() uint64 {
+	n := g.applied.Load()
+	if g.r != nil {
+		if a := g.r.AppliedIndex(); a > n {
+			n = a
+		}
+	}
+	return n
+}
 
 func (g *Group) isLeader() bool { return g.r != nil && g.r.State() == raft.Leader }
+
+// Progress 是本机在这个分区上的进度：状态机真正应用到了哪一条、日志里最后一条是哪一条。
+// 给人看「还差多少条没应用」用这个，不用 Applied()：那个取的是和 Raft 库自己记的位置里靠后的一个。
+func (g *Group) Progress() (applied, last uint64) {
+	applied = g.applied.Load()
+	if g.r == nil {
+		return applied, applied
+	}
+	return applied, g.r.LastIndex()
+}
 
 // openGroup 起一个分区的 Raft 组。引擎里的数据要先和盘上的日志核对过（见 reconcile）。
 func (m *Manager) openGroup(rng Range) (g *Group, err error) {
@@ -309,7 +351,7 @@ func (g *Group) apply(ctx context.Context, raw []byte) (*model.Outcome, error) {
 			return res, err
 		}
 	}
-	return g.forward(ctx, raw, false)
+	return g.forward(ctx, raw, 0)
 }
 
 // applyLocal 把一条写命令交给本机的 Raft 提交，等到本机应用完才返回。命令先排进提交队列：同一时刻排着的命令
@@ -462,20 +504,30 @@ func unavailable(err error) error {
 	return err
 }
 
-// forward 把命令交给主节点。刚选举完或者本机刚启动时可能还不知道主节点是谁，那就先发给加入地址，
-// 由收到的人转交；转来转去都不行就等一会儿再试，最多等 waitLeader。
-// proxy 为 true 表示「这条命令是别的节点转来的」：只直接交给主节点，不再绕圈。
-func (g *Group) forward(ctx context.Context, raw []byte, proxy bool) (*model.Outcome, error) {
-	deadline := time.Now().Add(waitLeader)
+// forward 把命令交给主节点。刚选举完或者本机刚启动时可能还不知道主节点是谁：本机自己发起的命令
+// （hops 为 0）可以先发给加入地址、由收到的人转交；别的节点转来的只直接交给主节点，不再绕圈——
+// 不然主节点还没选出来的时候，两台会把它互相推来推去，每一手都是一条新的 TCP 连接。
+// 先问本机记着的主节点（不知道时问加入地址）；它不在了，再把各个副本、加入地址挨个问一遍，
+// 谁当上了主节点谁答。转来转去都不行就等一会儿再试，最多等 waitLeader（别人转来的只等 passOnWait）。
+func (g *Group) forward(ctx context.Context, raw []byte, hops int) (*model.Outcome, error) {
+	if hops >= maxHops {
+		return nil, model.ErrUnavailable
+	}
+	wait := waitLeader
+	if hops > 0 {
+		wait = passOnWait
+	}
+	deadline := time.Now().Add(wait)
 	path := fmt.Sprintf("/v1/shard/%d/apply", g.ID())
-	for {
-		addr, ok := g.leaderAddr()
-		if !ok && !proxy {
-			addr, ok = g.m.bootstrap, g.m.bootstrap != ""
+	for round := 0; ; round++ {
+		// 每一轮都重新看一眼主节点是谁：新的主节点选出来之后，下一轮就直接发给他。
+		addrs := g.firstTargets(hops == 0)
+		if round > 0 {
+			addrs = append(addrs, g.otherTargets(ctx, addrs)...)
 		}
-		if ok {
+		for _, addr := range addrs {
 			var res model.Outcome
-			st, err := g.m.post(ctx, addr, path, raw, proxy, &res)
+			st, err := g.m.post(ctx, addr, path, raw, hops+1, &res)
 			if err == nil {
 				return &res, nil
 			}
@@ -487,7 +539,7 @@ func (g *Group) forward(ctx context.Context, raw []byte, proxy bool) (*model.Out
 				return nil, err
 			}
 		}
-		if proxy || time.Now().After(deadline) {
+		if time.Now().After(deadline) {
 			return nil, model.ErrUnavailable
 		}
 		select {
@@ -496,6 +548,40 @@ func (g *Group) forward(ctx context.Context, raw []byte, proxy bool) (*model.Out
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
+}
+
+// firstTargets 是最先要问的地址：本机记着的主节点。主节点刚换人时这里记着的还是旧主节点，所以要留
+// 问不到的后路（见 otherTargets）。allowBootstrap 是「不知道主节点时先问加入地址」。
+func (g *Group) firstTargets(allowBootstrap bool) []string {
+	var out []string
+	if addr, ok := g.leaderAddr(); ok {
+		out = append(out, addr)
+	} else if allowBootstrap && g.m.bootstrap != "" {
+		out = append(out, g.m.bootstrap)
+	}
+	return out
+}
+
+// otherTargets 是先问的那些问不到时接着问的：这个分区的各个副本和加入地址，去掉问过的和本机。
+// 平时不走这一步，所以读路径上平时不多这一次查表。
+func (g *Group) otherTargets(ctx context.Context, tried []string) []string {
+	var out []string
+	for _, addr := range g.m.candidates(ctx, g.ID()) {
+		if addr == g.m.inner {
+			continue
+		}
+		dup := false
+		for _, t := range tried {
+			dup = dup || t == addr
+		}
+		for _, t := range out {
+			dup = dup || t == addr
+		}
+		if !dup {
+			out = append(out, addr)
+		}
+	}
+	return out
 }
 
 // ---- 状态机 ----
@@ -532,6 +618,9 @@ func (f *groupFSM) Apply(l *raft.Log) interface{} {
 		return halted
 	}
 	g.waited = time.Since(t0) // 只有应用协程会走到这里，直接记在组上
+	if h := g.testHold.Load(); h != nil {
+		<-*h
+	}
 	res := g.applyLog(l.Index, &cmd)
 	g.setApplied(l.Index)
 	if d := time.Since(t0); d > slowOp {
@@ -542,6 +631,27 @@ func (f *groupFSM) Apply(l *raft.Log) interface{} {
 		return model.OutcomeList(res)
 	}
 	return res[0]
+}
+
+// StoreConfiguration 是 Raft 库在成员变更的日志生效时调的——它对这类日志不调 Apply。这里同样要记
+// 「应用到了哪」：对齐时拿主节点的提交位置比，漏记一条，从节点上的读请求就一直白等到超时（见 Barrier）。
+func (f *groupFSM) StoreConfiguration(index uint64, _ raft.Configuration) {
+	f.g.setApplied(index)
+}
+
+// caughtUp 说的是本机是不是已经应用到了 index 或之后。只看本机状态机真正做到的位置。
+// Raft 库自己记的「应用到了哪」不能用：processLogs 把一批日志交给应用线程，转头就把那批的最后一条
+// 记成已应用（hashicorp/raft raft.go 的 processLogs 末尾），状态机这时可能还没动——信它，刚写到主节点的
+// 数据马上从别的节点读就会读到旧的。库不交给状态机的只有主节点一上台补的那条空日志：index 和它
+// 下面还没应用的几条都是空日志时，等到它也没有意义，就算到了。
+func (g *Group) caughtUp(index uint64) bool {
+	done := g.applied.Load()
+	for i := done + 1; i <= index; i++ {
+		if !g.m.logs.isNoop(g.ID(), i) {
+			return false // 这一条还没应用，库迟早把它交给状态机
+		}
+	}
+	return true
 }
 
 // applyLog 在一个批次里应用一条日志，记下「应用到了哪」。里面某条命令出了预期内的错误（找不到、重名、配额）
@@ -746,23 +856,122 @@ func (f *groupFSM) Restore(r io.ReadCloser) error {
 // ---- 读对齐 ----
 
 // Barrier 等本机追上主节点已经提交的日志，保证在从节点上读到的不会比客户端刚写完的旧。
-// 在主节点上什么都不用做；联系不上主节点就放行，调用方照常读本机已有的数据。
+// 在主节点上什么都不用做（写命令回包之前主节点自己已经应用了它）；从节点上问不到主节点提交到哪了、
+// 或者 barrierWait 之内没追上，就回错误——调用方不拿本机可能已有的旧数据回话，而是请别的节点读。
 func (g *Group) Barrier(ctx context.Context) error {
 	if g.isLeader() {
+		if traceReads {
+			g.log.Info("读在主节点上", "applied", g.applied.Load(), "commit", g.r.CommitIndex(), "last", g.r.LastIndex())
+		}
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	t0 := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, barrierWait)
 	defer cancel()
-	target, err := g.leaderCommit(ctx)
-	if err != nil {
+	// 这个分区只有本机一票时主节点只能是本机：刚重启那一小会儿还没当上，等它当上，不把读拒掉。
+	if g.soleVoter() {
+		err := g.awaitLeadership(ctx)
+		if traceReads {
+			g.log.Info("等本机当上主节点", "err", err, "us", time.Since(t0).Microseconds())
+		}
 		return err
 	}
-	return g.waitApplied(ctx, target)
+	target, err := g.leaderCommit(ctx)
+	if err != nil {
+		g.warnUnaligned(err)
+	}
+	if err == nil {
+		if err = g.waitApplied(ctx, target); err != nil && ctx.Err() != nil {
+			g.warnSlowBarrier(target)
+		}
+	}
+	if traceReads {
+		g.log.Info("读对齐", "target", target, "err", err, "applied", g.applied.Load(), "raftApplied", g.r.AppliedIndex(),
+			"last", g.r.LastIndex(), "leader", g.Leader(), "us", time.Since(t0).Microseconds())
+	}
+	return err
 }
 
-// setApplied 记下本机应用到了哪，并叫醒所有在等对齐的请求。
+// soleVoter 说的是这个分区的投票副本只有本机一台。
+func (g *Group) soleVoter() bool {
+	servers := g.r.GetConfiguration().Configuration().Servers
+	return len(servers) == 1 && string(servers[0].ID) == g.m.id
+}
+
+// awaitLeadership 等本机当上主节点，最多等到 ctx 结束。
+func (g *Group) awaitLeadership(ctx context.Context) error {
+	t := time.NewTicker(10 * time.Millisecond)
+	defer t.Stop()
+	for !g.isLeader() {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w: %v", model.ErrUnavailable, ctx.Err())
+		case <-t.C:
+		}
+	}
+	return nil
+}
+
+// traceReads：设了 ARKOS_TRACE_READS 就把每一次读对齐打进日志，用来排查「刚写完就从别的节点读不到」。
+var traceReads = os.Getenv("ARKOS_TRACE_READS") != ""
+
+// warnUnaligned 是「这次读在本机对齐不上」时的告警：主节点联系不上，或者本机落后太多、两秒没追上。
+// 这次的读会交给别的节点做（见 Manager.Read）。每个分区每秒最多告警一回，免得主节点不在的时候刷屏。
+func (g *Group) warnUnaligned(err error) {
+	const every = time.Second
+	if last := g.unalignedWarnAt.Load(); last > 0 && time.Since(time.Unix(0, last)) < every {
+		return
+	}
+	g.unalignedWarnAt.Store(time.Now().UnixNano())
+	g.log.Warn("这次读在本机对齐不上，交给别的节点读",
+		"err", err, "leader", g.Leader(), "applied", g.applied.Load(), "last", g.r.LastIndex())
+}
+
+// warnSlowBarrier 是对齐等满超时时的告警。Raft 自己记的应用位置已经不比 target 小、而这里记的还小，
+// 就是这里漏记了；两个都不比 target 小、last 也够，说明等的那一下刚好错过；last 比 target 小，
+// 是主节点的日志还没送到本机。
+func (g *Group) warnSlowBarrier(target uint64) {
+	const every = 10 * time.Second
+	if last := g.barrierWarnAt.Load(); last > 0 && time.Since(time.Unix(0, last)) < every {
+		return
+	}
+	g.barrierWarnAt.Store(time.Now().UnixNano())
+	applied := g.applied.Load()
+	kind := "none"
+	var next raft.Log
+	if err := (shardLogStore{s: g.m.logs, id: g.ID()}).GetLog(applied+1, &next); err == nil {
+		kind = fmt.Sprintf("%d (%s)", next.Type, logTypeName(next.Type))
+	}
+	g.log.Warn("等本机追上主节点超时，这次读没有对齐", "target", target, "applied", applied,
+		"raftApplied", g.r.AppliedIndex(), "last", g.r.LastIndex(), "next", kind)
+}
+
+func logTypeName(t raft.LogType) string {
+	switch t {
+	case raft.LogCommand:
+		return "command"
+	case raft.LogNoop:
+		return "noop"
+	case raft.LogAddPeerDeprecated:
+		return "add-peer"
+	case raft.LogRemovePeerDeprecated:
+		return "remove-peer"
+	case raft.LogBarrier:
+		return "barrier"
+	case raft.LogConfiguration:
+		return "configuration"
+	}
+	return "unknown"
+}
+
+// setApplied 记下本机应用到了哪，并叫醒所有在等对齐的请求。只往前走：重启后重放的日志里，
+// 有比引擎已经记下的那一条更早的。
 func (g *Group) setApplied(index uint64) {
-	g.applied.Store(index)
+	for cur := g.applied.Load(); index > cur; cur = g.applied.Load() {
+		if g.applied.CompareAndSwap(cur, index) {
+			break
+		}
+	}
 	if g.appliedWaiting.Load() == 0 {
 		return
 	}
@@ -772,25 +981,27 @@ func (g *Group) setApplied(index uint64) {
 	g.appliedMu.Unlock()
 }
 
-// waitApplied 等本机应用到 index 或之后。靠应用线程换通道来叫醒，不轮询。
+// waitApplied 等本机应用到 index 或之后。靠应用线程换通道来叫醒，不轮询；只有 Raft 库自己往前走了、
+// 没人来叫的情况（主节点换了之后补的那条空日志），每 100 毫秒自己再看一眼。
 func (g *Group) waitApplied(ctx context.Context, index uint64) error {
 	for {
 		g.appliedMu.Lock()
 		ch := g.appliedCh
-		if g.applied.Load() >= index {
+		if g.caughtUp(index) {
 			g.appliedMu.Unlock()
 			return nil
 		}
 		g.appliedWaiting.Add(1)
 		g.appliedMu.Unlock()
 		// 报上名之后再核一遍：应用线程可能刚好在报名之前看了一眼「没人在等」就没换通道。
-		if g.applied.Load() >= index {
+		if g.caughtUp(index) {
 			g.appliedWaiting.Add(-1)
 			return nil
 		}
 		var err error
 		select {
 		case <-ch:
+		case <-time.After(recheckEvery):
 		case <-ctx.Done():
 			err = ctx.Err()
 		}
@@ -860,23 +1071,48 @@ func (g *Group) leaderCommit(ctx context.Context) (uint64, error) {
 
 // fetchCommit 向主节点要它当前的提交位置。超时自己带，不跟着发起人那个请求走：
 // 发起人的连接断了，共用这次询问的其它请求不该跟着失败。
+//
+// 先问本机记着的主节点。主节点刚换人时这里记着的还是旧主节点，它已经不在了，所以问不到就按
+// 「各个副本、加入地址」挨个问：谁当上了主节点谁答，别的会替着去问一声（见 Manager.handleCommit）。
+// 每台最多等 askWait，一共不超过 barrierWait：主节点没了之后选新的要一到两秒，这段时间里一遍一遍地问，
+// 谁当上了谁答。
 func (g *Group) fetchCommit(ctx context.Context) (uint64, error) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	if g.isLeader() {
+		return max(g.r.CommitIndex(), g.r.AppliedIndex()), nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), barrierWait)
 	defer cancel()
-	addr, ok := g.leaderAddr()
-	if !ok {
-		addr, ok = g.m.bootstrap, g.m.bootstrap != ""
+	path := fmt.Sprintf("/v1/shard/%d/commit", g.ID())
+	var last error = model.ErrUnavailable
+	for round := 0; ctx.Err() == nil; round++ {
+		if round > 0 {
+			select {
+			case <-ctx.Done():
+			case <-time.After(recheckEvery):
+			}
+		}
+		// 每一轮都重新看一眼主节点是谁（同 forward）。
+		addrs := g.firstTargets(true)
+		if round > 0 {
+			addrs = append(addrs, g.otherTargets(ctx, addrs)...)
+		}
+		for _, addr := range addrs {
+			attempt, done := context.WithTimeout(ctx, askWait)
+			var body struct {
+				Index uint64 `json:"index"`
+			}
+			err := g.m.get(attempt, addr, path, &body)
+			done()
+			if err == nil {
+				return body.Index, nil
+			}
+			last = err
+			if ctx.Err() != nil {
+				break
+			}
+		}
 	}
-	if !ok {
-		return 0, model.ErrUnavailable
-	}
-	var body struct {
-		Index uint64 `json:"index"`
-	}
-	if err := g.m.get(ctx, addr, fmt.Sprintf("/v1/shard/%d/commit", g.ID()), &body); err != nil {
-		return 0, err
-	}
-	return body.Index, nil
+	return 0, last
 }
 
 // notifyCommit 让主节点马上把「提交到哪了」告诉从节点。

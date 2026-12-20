@@ -105,6 +105,8 @@ type Engine struct {
 	// tick 记着几件不用每轮做的事（放弃过期的上传、压实、分裂……）上一次是什么时候做的。
 	cmu  sync.Mutex
 	tick map[string]time.Time
+	// lag 记着哪些卷本机这一份比主副本短、是从什么时候看到的（见 checkTail）。归 cmu 管。
+	lag map[string]time.Time
 	// measured 记着上一次量各个分区大小时它的 Churn 是多少：量一次要把整个分区读一遍，
 	// 得靠它知道「自上次量过之后又写进来了多少」，够多了才再量（见 splitShards）。归 cmu 管。
 	measured map[string]int64
@@ -119,6 +121,8 @@ type Engine struct {
 	leaving atomic.Bool
 	// joined 说明控制循环已经在名册里见到过本机（入群之后才去读设置里的目标副本数）。
 	joined bool
+	// repairTurn 是这一轮补分区副本从名单里第几个开始（每轮往后挪一位，见 repairShards）。只有控制循环碰它。
+	repairTurn int
 	// removed 在本机发现自己已经被移出集群时关上，进程据此退出（见 Removed / Retire）。
 	removed     chan struct{}
 	removedOnce sync.Once

@@ -12,6 +12,9 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"arkos/internal/root"
+	"arkos/internal/shard"
 )
 
 // objectShardReady 等到管这个桶的对象分区分出来了。集群刚建起来的时候第一个对象分区要一两秒才建好。
@@ -44,6 +47,28 @@ func waitShardCopies(t *testing.T, e *Engine, want int) {
 	t.Fatalf("一分钟内没有把对象分区补到 %d 个节点上", want)
 }
 
+// waitRootVoters 等到根分区上有投票权的节点达到 want 个。新加进来的节点先是没投票权的，追上了才提上去；
+// 主节点在提成之前就没了，剩下的节点凑不出能选举的那一组，之后谁当主节点都不行。
+func waitRootVoters(t *testing.T, e *Engine, want int) {
+	t.Helper()
+	deadline := time.Now().Add(90 * time.Second)
+	for time.Now().Before(deadline) {
+		if g := e.m.Group(shard.Root); g != nil {
+			n := 0
+			for _, p := range g.Peers() {
+				if p.Voter {
+					n++
+				}
+			}
+			if n >= want {
+				return
+			}
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	t.Fatalf("一分半内根分区上没有 %d 个有投票权的节点", want)
+}
+
 // 这一组测试直接开真的引擎（真的 Raft、真的 Pebble、真的卷文件），在一个进程里起一个或三个节点，
 // 走一遍建桶、上传、下载、删除、分片上传，再看跨节点的读写和节点下线之后还能不能读。
 
@@ -70,12 +95,18 @@ func freeAddr(t *testing.T) string {
 
 func openTest(t *testing.T, id, addr, dir string, join string, replicas int) (*Engine, context.CancelFunc, <-chan struct{}) {
 	t.Helper()
+	return openTestWith(t, id, addr, dir, join, replicas, nil)
+}
+
+// openTestWith 同 openTest，另外可以带上「第一次启动时一起建群的初始成员」。
+func openTestWith(t *testing.T, id, addr, dir string, join string, replicas int, peers []Peer) (*Engine, context.CancelFunc, <-chan struct{}) {
+	t.Helper()
 	// 设了 ARKOS_TEST_LOG 就把引擎的日志打到标准错误（排问题时用）。
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	if os.Getenv("ARKOS_TEST_LOG") != "" {
 		log = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}
-	e, err := Open(dir, Options{NodeID: id, Listen: addr, Advertise: addr, Secret: "test-secret", Join: join, Replicas: replicas, Version: "test"}, log)
+	e, err := Open(dir, Options{NodeID: id, Listen: addr, Advertise: addr, Secret: "test-secret", Join: join, Peers: peers, Replicas: replicas, Version: "test"}, log)
 	if err != nil {
 		t.Fatalf("打开引擎 %s: %v", id, err)
 	}
@@ -88,12 +119,28 @@ func openTest(t *testing.T, id, addr, dir string, join string, replicas int) (*E
 	return e, cancel, done
 }
 
+// startNode 起一个节点；join 是要加入的集群里任意一个节点的内部地址，空表示自己建群。
 func startNode(t *testing.T, id, join string, replicas int) *testNode {
 	t.Helper()
 	n := &testNode{id: id, addr: freeAddr(t), dir: t.TempDir()}
 	n.e, n.stop, n.done = openTest(t, id, n.addr, n.dir, join, replicas)
 	t.Cleanup(n.close)
 	return n
+}
+
+// blankNode 只占好地址和数据目录，引擎先不开（要和别的节点约好初始成员再开）。
+func blankNode(t *testing.T, id string) *testNode {
+	t.Helper()
+	n := &testNode{id: id, addr: freeAddr(t), dir: t.TempDir(), stale: true}
+	t.Cleanup(n.close)
+	return n
+}
+
+// startFixed 按「和 peers 一起建群」把一个还没开的节点开起来。
+func startFixed(t *testing.T, n *testNode, peers []Peer, replicas int) {
+	t.Helper()
+	n.e, n.stop, n.done = openTestWith(t, n.id, n.addr, n.dir, "", replicas, peers)
+	n.stale = false
 }
 
 // close 把这个节点彻底停掉；已经停过就什么都不做。
@@ -389,8 +436,10 @@ func TestClusterThreeNodes(t *testing.T) {
 		same(t, n.id+" 上读到 n3 写的对象", got, small)
 	}
 
-	// 目标副本数是 2，但元数据分区在三台上各留一份：两份凑不出容错，见 shardCopies。等名单补满。
+	// 目标副本数是 2，但元数据分区在三台上各留一份：两份凑不出容错，见 shardCopies。等名单补满，
+	// 也等三台都拿到投票权（新来的是追上了才提成有投票权的）；不然停掉 n1 就凑不出能选举的那一组。
 	waitShardCopies(t, n2.e, 3)
+	waitRootVoters(t, n2.e, 3)
 
 	// 停掉 n1：第一个分区起初就在它上面。另外两个节点照样读得到、写得进
 	n1.close()
@@ -448,5 +497,115 @@ func TestDataDirLayout(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	if _, err := Open(n.dir, Options{NodeID: "n1", Listen: freeAddr(t), Advertise: "127.0.0.1:1", Secret: "s"}, log); err == nil {
 		t.Fatal("被移出过的数据目录不应该还能启动")
+	}
+}
+
+// 名单里写着的副本，手上是换出去之前留下的那一份（完好的，只是短了一截）。以前谁也发现不了，
+// 集群概况还说一切正常；现在每个副本每一轮和主副本比条数，短了就让主副本补推，并且随心跳报上去。
+func TestShortReplicaCopyIsCaughtUpByTheControlLoop(t *testing.T) {
+	ctx := context.Background()
+	a := startNode(t, "n1", "", 2)
+	waitReady(t, a)
+	b := startNode(t, "n2", a.addr, 2)
+	waitCluster(t, a, 2)
+	objectShardReady(t, a.e)
+	if err := a.e.Meta.InsertBucket(ctx, Bucket{Name: "stale", CreatedAt: time.Now()}); err != nil {
+		t.Fatalf("建桶: %v", err)
+	}
+	putObj(t, a.e, "stale", "one.bin", pattern(200<<10), "")
+	vols, err := localRoot(a.e, root.ListVolumes)
+	if err != nil || len(vols) != 1 {
+		t.Fatalf("这时候该正好有一个卷：%d 个，err=%v", len(vols), err)
+	}
+	vol := vols[0].ID
+
+	// 等副本把第一条收下来。
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if gap, err := b.e.vols.Gap(ctx, a.addr, vol); err == nil && gap == 0 {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if gap, err := b.e.vols.Gap(ctx, a.addr, vol); err != nil || gap != 0 {
+		t.Fatalf("n2 该已经收到第一条：差 %d 条，err=%v", gap, err)
+	}
+
+	// 主副本不再推给它（给这个副本补推没做成之后就是这样）：下一条 n2 收不到。
+	a.e.vols.MarkBad(vol, b.addr)
+	putObj(t, a.e, "stale", "two.bin", pattern(200<<10), "")
+	if gap, err := b.e.vols.Gap(ctx, a.addr, vol); err != nil || gap != 1 {
+		t.Fatalf("n2 这一份该比主副本少一条：差 %d 条，err=%v", gap, err)
+	}
+
+	// 短了一阵（见 tailWait）名册里就把它报出来；随后主副本把缺的那一条推过来。
+	seen := false
+	deadline = time.Now().Add(90 * time.Second)
+	for time.Now().Before(deadline) {
+		if nodes, err := a.e.Meta.ListNodes(ctx); err == nil {
+			for _, n := range nodes {
+				if n.ID == b.id && n.Behind > 0 {
+					seen = true
+				}
+			}
+		}
+		if gap, err := b.e.vols.Gap(ctx, a.addr, vol); seen && err == nil && gap == 0 {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if !seen {
+		t.Fatal("n2 这一份短着的时候，名册里该把它报成落后（behind 大于 0）")
+	}
+	if gap, err := b.e.vols.Gap(ctx, a.addr, vol); err != nil || gap != 0 {
+		t.Fatalf("主副本该把缺的那一条推过来：还差 %d 条，err=%v", gap, err)
+	}
+	pa, _ := a.e.vols.Get(vol)
+	pb, _ := b.e.vols.Get(vol)
+	if la, lb := pa.Length(), pb.Length(); la != lb {
+		t.Fatalf("两份该一样长：主副本 %d 字节，n2 %d 字节", la, lb)
+	}
+
+	// 补齐之后不再报。
+	deadline = time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if h, err := a.e.Meta.ClusterHealth(ctx); err == nil && h.VolumesBehind == 0 {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	h, _ := a.e.Meta.ClusterHealth(ctx)
+	t.Fatalf("补齐之后集群概况里不该还有落后的卷：%+v", h)
+}
+
+// 控制台「分区」「卷」两个页签读的就是这两张表：根分区排最前，每一条带着本机看到的主节点和自己的进度。
+func TestShardAndVolumeTables(t *testing.T) {
+	n := startNode(t, "n1", "", 1)
+	waitReady(t, n)
+	ctx := context.Background()
+	if err := n.e.Meta.InsertBucket(ctx, Bucket{Name: "tabs", CreatedAt: time.Now()}); err != nil {
+		t.Fatalf("建桶: %v", err)
+	}
+	putObj(t, n.e, "tabs", "big.bin", pattern(200<<10), "application/octet-stream")
+
+	shards, err := n.e.Meta.ShardTable(ctx)
+	if err != nil || len(shards) != 2 {
+		t.Fatalf("分区表应该有根分区和一个对象分区：(%d) %v", len(shards), err)
+	}
+	root, obj := shards[0], shards[1]
+	if root.ID != "root" || root.Kind != "root" || !root.Here || root.Leader != "n1" ||
+		len(root.Replicas) != 1 || root.Voters != 1 || root.Applied == 0 || root.Last < root.Applied {
+		t.Fatalf("根分区那一行不对：%+v", root)
+	}
+	if obj.Kind != "object" || !obj.Here || obj.Leader != "n1" || len(obj.Replicas) != 1 || obj.Voters != 1 {
+		t.Fatalf("对象分区那一行不对：%+v", obj)
+	}
+
+	vols, err := n.e.Meta.VolumeTable(ctx)
+	if err != nil || len(vols) != 1 {
+		t.Fatalf("卷表应该有一个卷：(%d) %v", len(vols), err)
+	}
+	if v := vols[0]; !v.Here || v.Length <= 64<<10 || v.Primary != "n1" || v.State != "open" || len(v.Replicas) != 1 {
+		t.Fatalf("卷那一行不对：%+v", v)
 	}
 }

@@ -21,6 +21,7 @@ import (
 	"hash/crc32"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -76,6 +77,10 @@ type Store struct {
 	behind map[string]bool
 
 	client *http.Client
+
+	// unreachable 记着最近连不上的节点地址和时间：读数据时把它们排到最后，一台刚掉的节点不会拖慢每一次读。
+	umu         sync.Mutex
+	unreachable map[string]time.Time
 }
 
 // SetSelf 记下本机内部端口的地址。
@@ -131,6 +136,13 @@ func (s *Store) ForgetBad(vol string, keep ...string) {
 	v.mu.Unlock()
 }
 
+// MarkBad 把 addr 记成「跟不上了、不再给它推」（ForgetBad 的反面）。卷不是本机主副本写的就没有意义。
+func (s *Store) MarkBad(vol, addr string) {
+	if v, ok := s.get(vol); ok {
+		v.markBad(addr)
+	}
+}
+
 // Open 打开本机的卷目录，把已有的卷一个个检查一遍（末尾写了一半的记录截掉）。
 // node 是本机节点名，用来生成新卷的编号。
 func Open(dir, node string, log *slog.Logger, sign func(*http.Request), bad func(vol, addr string)) (*Store, error) {
@@ -139,9 +151,15 @@ func Open(dir, node string, log *slog.Logger, sign func(*http.Request), bad func
 	}
 	s := &Store{
 		dir: dir, node: node, log: log.With("component", "volume"), sign: sign, bad: bad,
-		vols: map[string]*Vol{}, behind: map[string]bool{},
+		vols: map[string]*Vol{}, behind: map[string]bool{}, unreachable: map[string]time.Time{},
 		client: &http.Client{
-			Transport: &http.Transport{MaxIdleConnsPerHost: 16, IdleConnTimeout: 2 * time.Minute, ResponseHeaderTimeout: 60 * time.Second},
+			Transport: &http.Transport{
+				// 连接限时：节点掉线之后它的地址可能还在副本名单里，不能让每一次读都等到系统默认的十几秒。
+				DialContext:           (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
+				MaxIdleConnsPerHost:   16,
+				IdleConnTimeout:       2 * time.Minute,
+				ResponseHeaderTimeout: 60 * time.Second,
+			},
 		},
 	}
 	entries, err := os.ReadDir(dir)
@@ -279,10 +297,17 @@ func (v *Vol) load() error {
 		return err
 	}
 	v.n = st.Size()
-	v.starts, _, err = scanRecords(v.f, v.n)
-	v.seq = uint64(len(v.starts))
+	starts, good, err := scanRecords(v.f, v.n)
 	if err != nil {
 		return err
+	}
+	v.starts, v.seq = starts, uint64(len(starts))
+	if good < v.n {
+		// 末尾多出来一段：写了一半的记录，或者以前预先占位置时被撑出来的全零段。都截到最后一条完好记录为止。
+		if err := v.f.Truncate(good); err != nil {
+			return err
+		}
+		v.n = good
 	}
 	v.void, err = loadVoid(voidPath(v.f.Name()))
 	return err
@@ -296,7 +321,8 @@ func countRecords(f *os.File, n int64) (seq uint64, good int64, err error) {
 }
 
 // scanRecords 从头走一遍记录，记下每条记录头的位置，返回最后一条完好记录的末尾、遇到的第一个问题。
-// 文件末尾写了一半的记录不算问题：按完好记录的末尾截掉就行。中间坏了才是真坏了。
+// 文件末尾有两种情况都不算问题，截到最后一条完好记录的末尾就行：写了一半的记录；后面一整段全是零
+// （预先占位置的旧版本会把文件长度撑出来这么一段）。中间坏了才是真坏了。
 func scanRecords(f *os.File, n int64) (starts []int64, good int64, err error) {
 	var h [HeaderSize]byte
 	pos := int64(0)
@@ -308,6 +334,17 @@ func scanRecords(f *os.File, n int64) (starts []int64, good int64, err error) {
 			return starts, pos, err
 		}
 		l := int64(binary.BigEndian.Uint64(h[16:24]))
+		if h[0] == 0 && h[1] == 0 {
+			// 记录头不可能是零。只有从这里到文件末尾全是零才算到了头；后面还有别的字节，就是中间坏了一段。
+			zero, zerr := allZeroFrom(f, pos+HeaderSize, n)
+			if zerr != nil {
+				return starts, pos, zerr
+			}
+			if zero {
+				break
+			}
+			return starts, pos, fmt.Errorf("%w: 记录头对不上（位置 %d）", ErrCorrupt, pos)
+		}
 		if h[0] != 'A' || h[1] != 'R' || h[2] != ver || int64(binary.BigEndian.Uint64(h[8:16])) != pos+HeaderSize || l <= 0 || l > MaxBlock || pos+HeaderSize+l > n {
 			if pos+HeaderSize+l > n && h[0] == 'A' && h[1] == 'R' {
 				break // 末尾这条写了一半
@@ -318,6 +355,27 @@ func scanRecords(f *os.File, n int64) (starts []int64, good int64, err error) {
 		pos += HeaderSize + l
 	}
 	return starts, pos, nil
+}
+
+// allZeroFrom 看 f 从 from 到 n 是不是全是零。
+func allZeroFrom(f *os.File, from, n int64) (bool, error) {
+	buf := make([]byte, 1<<20)
+	for from < n {
+		l := int64(len(buf))
+		if n-from < l {
+			l = n - from
+		}
+		if _, err := f.ReadAt(buf[:l], from); err != nil {
+			return false, err
+		}
+		for _, b := range buf[:l] {
+			if b != 0 {
+				return false, nil
+			}
+		}
+		from += l
+	}
+	return true, nil
 }
 
 // TruncateTorn 把末尾写了一半的记录截掉，返回截掉多少字节。

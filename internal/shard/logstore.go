@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -73,6 +74,11 @@ type logStore struct {
 	durable   map[uint64]uint64
 	durableCh map[uint64]chan struct{}
 	failErr   error
+
+	// noops 记每个分区里那些不交给状态机的空日志的序号（主节点一上台补的那条）。读对齐要认得它们：
+	// 对齐等的位置落在空日志上时，下面的命令都应用过了就算到了（见 Group.caughtUp）。
+	nmu   sync.Mutex
+	noops map[uint64][]uint64
 
 	// 下面三项记录「日志落盘」这件事：每写完一批 persistSeq 加一、persistCh 关掉再换一个新的。
 	// 主节点排下一批命令之前要等它（见 Group.commitQueue）：上一批还在落盘时到的命令并进下一批。
@@ -204,6 +210,31 @@ func (s *logStore) drop(id uint64) error {
 	return err
 }
 
+// noopsKept 是每个分区记住多少条空日志的序号。主节点每换一次才多一条，这个数用不完。
+const noopsKept = 32
+
+// noteNoop 记下某个分区的一条空日志。写日志（主节点自己写的、从节点跟着写的）和读日志（重启后的重放）
+// 两条路都经过这里，所以一条空日志能当对齐目标的时候，这里一定已经记下它了。
+func (s *logStore) noteNoop(id, index uint64) {
+	s.nmu.Lock()
+	defer s.nmu.Unlock()
+	if s.noops == nil {
+		s.noops = map[uint64][]uint64{}
+	}
+	l := append(s.noops[id], index)
+	if len(l) > noopsKept {
+		l = l[len(l)-noopsKept:]
+	}
+	s.noops[id] = l
+}
+
+// isNoop 说某个序号是不是一条不交给状态机的空日志。
+func (s *logStore) isNoop(id, index uint64) bool {
+	s.nmu.Lock()
+	defer s.nmu.Unlock()
+	return slices.Contains(s.noops[id], index)
+}
+
 // drain 等某个分区排在前面（包括刚排进去）的日志都写完。
 func (s *logStore) drain(ctx context.Context, id uint64) error {
 	s.qmu.Lock()
@@ -252,6 +283,9 @@ func (v shardLogStore) GetLog(index uint64, log *raft.Log) error {
 	}
 	log.Index = index
 	log.Type = raft.LogType(typ)
+	if log.Type == raft.LogNoop {
+		v.s.noteNoop(v.id, index) // 重启之后库重放日志走的是这条路
+	}
 	log.AppendedAt = parseTime(appended)
 	return nil
 }
@@ -262,6 +296,11 @@ func (v shardLogStore) StoreLog(log *raft.Log) error { return v.StoreLogs([]*raf
 func (v shardLogStore) StoreLogs(logs []*raft.Log) error {
 	if len(logs) == 0 {
 		return nil
+	}
+	for _, l := range logs {
+		if l.Type == raft.LogNoop {
+			v.s.noteNoop(v.id, l.Index)
+		}
 	}
 	v.s.enqueue(v.id, logs)
 	if v.s.isLeader != nil && v.s.isLeader(v.id) {

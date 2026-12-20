@@ -15,8 +15,9 @@ func syncData(f *os.File) error {
 
 // keepSize 在盘上给文件占出 0 到 n 这一段位置，但不改变文件长度。
 func keepSize(f *os.File, n int64) error {
-	// FALLOC_FL_KEEP_SIZE = 0：占位不改长度。
-	_, _, errno := syscall.Syscall6(syscall.SYS_FALLOCATE, f.Fd(), 0, 0, uintptr(n), 0, 0)
+	// 第三个参数是 FALLOC_FL_KEEP_SIZE（0x01）：占位不改长度。漏了它文件会被撑到 n 那么长，
+	// 多出来的一段全是零，重新打开时会被当成坏掉的记录头。
+	_, _, errno := syscall.Syscall6(syscall.SYS_FALLOCATE, f.Fd(), 0x01, 0, uintptr(n), 0, 0)
 	if errno != 0 {
 		return errno
 	}

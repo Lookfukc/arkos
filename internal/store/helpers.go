@@ -51,9 +51,13 @@ func alignedRoot[T any](ctx context.Context, e *Engine, fn func(*shard.Reader) (
 	return v, err
 }
 
-// nodeTable 是名册：节点名 → 名册里那一行。
+// nodeTable 是名册：节点名 → 名册里那一行。本机那一份根分区一时读不了（刚起来还在恢复快照、主节点刚换人
+// 还没对齐上）就请别的节点代读，不让手上的请求白白失败。
 func (e *Engine) nodeTable(ctx context.Context) (map[string]model.Node, error) {
 	nodes, err := alignedRoot(ctx, e, root.ListNodes)
+	if errors.Is(err, shard.ErrNotReady) {
+		nodes, _, err = query[struct{}, []model.Node](ctx, e, shard.Root, "ListNodes", &struct{}{})
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -93,7 +97,7 @@ func (e *Engine) onlineNodes(ctx context.Context) ([]model.Node, error) {
 	return out, nil
 }
 
-// volumeInfo 读卷表里的一条。
+// volumeInfo 读卷表里的一条。读不了本机那一份时和 nodeTable 一样请别的节点代读。
 func (e *Engine) volumeInfo(ctx context.Context, vol string) (model.Volume, bool, error) {
 	v, err := alignedRoot(ctx, e, func(r *shard.Reader) (model.Volume, error) {
 		x, ok, err := root.GetVolume(r, vol)
@@ -105,6 +109,13 @@ func (e *Engine) volumeInfo(ctx context.Context, vol string) (model.Volume, bool
 		}
 		return x, nil
 	})
+	if errors.Is(err, shard.ErrNotReady) {
+		x, ok, qerr := query[NameArgs, model.Volume](ctx, e, shard.Root, "GetVolume", &NameArgs{ID: vol})
+		v, err = x, qerr
+		if qerr == nil && !ok {
+			err = fs.ErrNotExist
+		}
+	}
 	if errors.Is(err, fs.ErrNotExist) {
 		return v, false, nil
 	}

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"time"
 
 	"arkos/internal/model"
@@ -34,6 +35,11 @@ const (
 	removeAfter  = 10 * time.Minute // 节点离线多久才把它从分区、卷的名单里摘掉（早点回来就不用换人）
 	compactWait  = time.Minute      // 卷封口之后等多久才能压实：让当时还在传的对象先把元数据提交上去
 	maxVoters    = 3                // 一个分区最多几个有投票权的副本
+	// assembleWait 是刚起群时「等根分区的成员都上线再建第一个对象分区」最多等多久。
+	assembleWait = time.Minute
+	// shardRepairBudget 是一轮里补分区副本这件事总共最多花的时间，shardChangeBudget 是其中给一个分区的。
+	shardRepairBudget = 10 * time.Second
+	shardChangeBudget = 3 * time.Second
 )
 
 // shardCopies 是一个元数据分区要留在几台节点上。分区的多数派靠有投票权的副本来凑，两台凑不出容错：
@@ -212,7 +218,7 @@ func (e *Engine) admit(ctx context.Context, in joinArgs) error {
 
 func (e *Engine) heartbeat(ctx context.Context) error {
 	return proposeRoot(ctx, e, root.OpHeartbeat, root.HeartbeatHead{
-		ID: e.id, DiskTotal: e.diskTotal.Load(), DiskFree: e.diskFree.Load(), VolBytes: e.vols.Bytes(),
+		ID: e.id, DiskTotal: e.diskTotal.Load(), DiskFree: e.diskFree.Load(), VolBytes: e.vols.Bytes(), Behind: e.lagging(),
 	}, nil)
 }
 
@@ -269,6 +275,9 @@ func (e *Engine) localDuties(ctx context.Context) {
 	for _, v := range vols {
 		mine := slices.Contains(v.Replicas, e.id)
 		have := e.vols.Has(v.ID)
+		if !mine || v.State == model.VolRetiring {
+			e.clearLag(v.ID)
+		}
 		switch {
 		case v.State == model.VolRetiring:
 			if mine {
@@ -283,6 +292,9 @@ func (e *Engine) localDuties(ctx context.Context) {
 			e.resyncVolume(ctx, v)
 		case mine && e.vols.Behind(v.ID):
 			e.resyncVolume(ctx, v)
+		case mine && have:
+			// 本机有这个卷：核对它是不是真的和主副本一样长（见 checkTail）。
+			e.checkTail(ctx, v)
 		case !mine && have:
 			// 名单里已经没有本机（副本换人了）：本机这一份删掉。
 			e.dropVolume(v.ID)
@@ -357,6 +369,98 @@ func (e *Engine) resyncVolume(ctx context.Context, v model.Volume) {
 	}
 }
 
+const (
+	// tailWait 是「本机这一份比主副本短」要连续看到多久才当真：正在写的卷，一批记录推到副本要一点时间。
+	tailWait = 15 * time.Second
+	// refitAfter 是短了多久还没补上就改成整卷重新拷。
+	refitAfter = 5 * time.Minute
+	// sealedCheck 是封了口的卷多久核对一次条数：不会再写进去，核对过一次就一直是对的。
+	sealedCheck = 5 * time.Minute
+)
+
+// checkTail 核对名单里的副本是不是真的全：拿本机这一份和主副本比条数，短了就补。
+// 副本被换出去又换回来的时候，本机可能还留着换出去之前的那一份：文件是完好的，只是短了一截，
+// 既不算「没有」也不算「缺了一段」，不核对就一直短着——主副本这时坏了，短的那部分数据就没了。
+// 正在写的卷每轮核对一次（一个小请求）；先让主副本把缺的推过来（只传差的那一截），
+// 过了几分钟还短就整卷重新拷。短着的卷数随心跳报上去（见 lagging），集群概况里看得见。
+func (e *Engine) checkTail(ctx context.Context, v model.Volume) {
+	wait := tailWait
+	if v.State != model.VolOpen {
+		wait = 0 // 封了口的卷不会再长，短了就是真的短了
+	}
+	if !e.every("tail:"+v.ID, wait) {
+		return
+	}
+	src := e.replicaAddr(ctx, v)
+	if src == "" {
+		e.noteLag(v.ID, 0) // 没有别的在线副本可比，说不上短不短
+		return
+	}
+	gap, err := e.vols.Gap(ctx, src, v.ID)
+	if err != nil {
+		if errors.Is(err, volume.ErrGone) {
+			e.noteLag(v.ID, 0)
+		} else {
+			e.log.Debug("问主副本的卷到第几条没问成", "vol", v.ID, "from", src, "err", err)
+		}
+		return
+	}
+	if gap == 0 {
+		e.noteLag(v.ID, 0)
+		return
+	}
+	since := e.noteLag(v.ID, gap)
+	if time.Since(since) < tailWait || !e.every("catch:"+v.ID, time.Minute) {
+		return
+	}
+	e.log.Warn("本机的一份卷比主副本短，让主副本把差的推过来", "vol", v.ID, "from", src, "missing", gap, "since", time.Since(since).Round(time.Second))
+	if err := e.vols.CatchUp(ctx, src, v.ID); err != nil {
+		e.log.Warn("让主副本补推没办成，下一轮再试", "vol", v.ID, "from", src, "err", err)
+	}
+	if time.Since(since) >= refitAfter && e.every("refit:"+v.ID, refitAfter) {
+		e.log.Warn("补尾巴没用，整卷重新拷", "vol", v.ID, "from", src, "missing", gap)
+		if err := e.vols.Refit(ctx, src, v.ID); err != nil {
+			e.log.Warn("整卷重新拷没办成", "vol", v.ID, "from", src, "err", err)
+		}
+	}
+}
+
+// noteLag 记下卷 v 这一份差了几条（0 就把记录去掉），返回「短了」是从什么时候看到的。
+func (e *Engine) noteLag(vol string, gap int) time.Time {
+	e.cmu.Lock()
+	defer e.cmu.Unlock()
+	if gap == 0 {
+		delete(e.lag, vol)
+		return time.Time{}
+	}
+	if e.lag == nil {
+		e.lag = map[string]time.Time{}
+	}
+	if _, ok := e.lag[vol]; !ok {
+		e.lag[vol] = time.Now()
+	}
+	return e.lag[vol]
+}
+
+func (e *Engine) clearLag(vol string) {
+	e.cmu.Lock()
+	delete(e.lag, vol)
+	e.cmu.Unlock()
+}
+
+// lagging 给出本机当副本、却比主副本短的卷有几个（连续短了一阵才算，见 tailWait）。
+func (e *Engine) lagging() int {
+	e.cmu.Lock()
+	defer e.cmu.Unlock()
+	n := 0
+	for _, t := range e.lag {
+		if time.Since(t) >= tailWait {
+			n++
+		}
+	}
+	return n
+}
+
 // replicaAddr 给出卷的另一个副本的地址：主副本优先，其次名单里排最前的在线节点。
 func (e *Engine) replicaAddr(ctx context.Context, v model.Volume) string {
 	nodes, _ := e.nodeTable(ctx)
@@ -423,6 +527,7 @@ func (e *Engine) leaderDuties(ctx context.Context) {
 			_ = proposeRoot(ctx, e, root.OpSetNodeStatus, root.NodeStatusHead{ID: n.ID, Status: model.NodeOffline}, nil)
 		}
 	}
+	e.repairRootVoters(ctx)
 	e.ensureFirstShard(ctx)
 	e.probeOpening(ctx)
 	e.repairShards(ctx)
@@ -432,6 +537,43 @@ func (e *Engine) leaderDuties(ctx context.Context) {
 	e.tidyRoot(ctx)
 	e.splitShards(ctx)
 	e.compactVolumes(ctx)
+}
+
+// repairRootVoters 让根分区凑够有投票权的节点。新节点入群时先加进根分区当不投票的副本（见 admit），
+// 这里把它提成有投票权的：根分区里是用户、密钥、桶目录、分区表、卷表，只有一台有投票权的话，
+// 它一停整个集群就写不进、也选不出新的主节点。目标是 shardCopies 给的数（节点够三台就是三票）；
+// 没追上的跳过、下一轮再提。
+func (e *Engine) repairRootVoters(ctx context.Context) {
+	online, err := e.onlineNodes(ctx)
+	if err != nil || len(online) == 0 {
+		return
+	}
+	g := e.m.Group(shard.Root)
+	if g == nil || g.Leader() != e.id {
+		return
+	}
+	peers := g.Peers()
+	want, voters := min(e.shardCopies(len(online)), len(online)), 0
+	member := make(map[string]bool, len(peers))
+	for _, p := range peers {
+		member[p.ID] = true
+		if p.Voter {
+			voters++
+		}
+	}
+	for _, n := range online { // onlineNodes 按名字排好了，每轮挑的都是同一个
+		if voters >= want {
+			return
+		}
+		if n.ID == e.id || !member[n.ID] {
+			continue
+		}
+		if err := e.m.ChangeMember(ctx, shard.Root, shard.MemberChange{Action: "add", ID: n.ID, Addr: n.Addr, Voter: true}); err != nil {
+			e.log.Debug("把根分区的副本提成有投票权的没办成", "node", n.ID, "err", err)
+			continue
+		}
+		voters++
+	}
 }
 
 // forgetNodes 看「正在移出」的节点：它手上的分区和卷都挪到别的节点上了，就把它记成「已移出」。
@@ -506,6 +648,12 @@ func (e *Engine) ensureFirstShard(ctx context.Context) {
 	if err != nil || len(online) == 0 {
 		return
 	}
+	// 刚起群的时候名册还没齐：此刻只有一个节点在线，就把第一个分区建成只有一票——这台一停这个分区就没有
+	// 主节点了，里面的数据也只有它有。所以等根分区的成员都在线了再建；等了很久还差人（有节点起不来），
+	// 就按在线的建。
+	if !e.rosterSettled(online) && time.Since(e.started) < assembleWait {
+		return
+	}
 	n := e.shardCopies(len(online))
 	s := model.Shard{
 		ID: model.ShardID(1), Kind: model.ShardObject, Start: []byte("o"),
@@ -515,6 +663,24 @@ func (e *Engine) ensureFirstShard(ctx context.Context) {
 		e.log.Warn("建第一个分区没办成", "err", err)
 	}
 	e.poke()
+}
+
+// rosterSettled 说明根分区的成员是不是都在线了（名册里在线、刚发过心跳）。
+func (e *Engine) rosterSettled(online []model.Node) bool {
+	g := e.m.Group(shard.Root)
+	if g == nil {
+		return false
+	}
+	up := make(map[string]bool, len(online))
+	for _, n := range online {
+		up[n.ID] = true
+	}
+	for _, p := range g.Peers() {
+		if !up[p.ID] {
+			return false
+		}
+	}
+	return true
 }
 
 // probeOpening 把还没完全可用的分区推到可用：
@@ -625,90 +791,114 @@ func (e *Engine) repairShards(ctx context.Context) {
 	}
 	nodes, _ := e.nodeTable(ctx)
 	want := e.shardCopies(len(online))
-	for _, s := range list {
+	// 改成员要那个分区的主节点来办，主节点不在时一等就是十秒。一个卡住的分区不能把这一轮的时间全占掉
+	// （后面还有补卷的副本、封口、分裂、压实排着队）：这一步总共只花 shardRepairBudget，每个分区最多
+	// shardChangeBudget；这一轮从哪个分区开始每轮往后挪一位，卡着的分区不会一直排在最前面。
+	ctx, cancel := context.WithTimeout(ctx, shardRepairBudget)
+	defer cancel()
+	e.repairTurn++
+	for k := range list {
+		if ctx.Err() != nil {
+			return
+		}
+		s := list[(k+e.repairTurn)%len(list)]
 		if s.Kind != model.ShardObject || s.State != model.ShardReady {
 			continue
 		}
-		id := shardID(s)
-		s.Replicas = slices.Clone(s.Replicas)
-		// 成员以分区自己说的为准：上一次改了成员、名单没记上的时候，两边会对不上。
-		for _, nid := range s.Replicas {
-			if !on[nid] {
-				continue
-			}
-			peers := e.shardPeers(ctx, id, nodes[nid].Addr)
-			if len(peers) == 0 {
-				continue
-			}
-			s.Replicas, s.Voters = rosterOf(peers)
+		sctx, done := context.WithTimeout(ctx, shardChangeBudget)
+		e.repairOneShard(sctx, s, online, on, nodes, want)
+		done()
+	}
+}
+
+// repairOneShard 给一个对象分区补副本、提投票权、摘掉该摘的；s 是分区表里那一行的副本，改了才写回去。
+func (e *Engine) repairOneShard(ctx context.Context, s model.Shard, online []model.Node, on map[string]bool, nodes map[string]model.Node, want int) {
+	id := shardID(s)
+	s.Replicas = slices.Clone(s.Replicas)
+	// 成员以分区自己说的为准：上一次改了成员、名单没记上的时候，两边会对不上。
+	for _, nid := range s.Replicas {
+		if !on[nid] {
+			continue
+		}
+		peers := e.shardPeers(ctx, id, nodes[nid].Addr)
+		if len(peers) == 0 {
+			continue
+		}
+		s.Replicas, s.Voters = rosterOf(peers)
+		break
+	}
+	// 有投票权的副本一个都不在线：这个分区此刻没有主节点，改成员的事谁也办不了，只能等它们回来。
+	if s.Voters > 0 && countOn(s.Replicas[:s.Voters], on) == 0 {
+		if e.every("stuck"+strconv.FormatUint(id, 10), time.Minute) {
+			e.log.Warn("分区有投票权的副本都不在线，等它们回来才补得了副本", "shard", id, "voters", s.Replicas[:s.Voters])
+		}
+		return
+	}
+	changed := false
+	voters := s.Voters
+	// 人手不够就补：补进来的节点在线、手上没有这个分区。先加成不投票的：有投票权的副本一多，凑多数派的要求
+	// 立刻就变了，新副本还没跟上之前谁都提交不了（分区大的话要等它收完一整份快照）。
+	for countOn(s.Replicas, on) < want {
+		c := pickNodes(online, s.Replicas, 1)
+		if len(c) == 0 {
 			break
 		}
-		changed := false
-		voters := s.Voters
-		// 人手不够就补：补进来的节点在线、手上没有这个分区。先加成不投票的：有投票权的副本一多，凑多数派的要求
-		// 立刻就变了，新副本还没跟上之前谁都提交不了（分区大的话要等它收完一整份快照）。
-		for countOn(s.Replicas, on) < want {
-			c := pickNodes(online, s.Replicas, 1)
-			if len(c) == 0 {
-				break
-			}
-			if err := e.m.ChangeMember(ctx, id, shard.MemberChange{Action: "add", ID: c[0].ID, Addr: c[0].Addr, Voter: false}); err != nil {
-				e.log.Warn("给分区补副本没办成", "shard", id, "node", c[0].ID, "err", err)
-				break
-			}
-			s.Replicas = append(s.Replicas, c[0].ID)
-			changed = true
+		if err := e.m.ChangeMember(ctx, id, shard.MemberChange{Action: "add", ID: c[0].ID, Addr: c[0].Addr, Voter: false}); err != nil {
+			e.log.Warn("给分区补副本没办成", "shard", id, "node", c[0].ID, "err", err)
+			break
 		}
-		// 不投票的副本跟上了再提成有投票权的。没跟上的时候对方会拒绝，下一轮再试。
-		for i := voters; i < len(s.Replicas) && countOn(s.Replicas[:voters], on) < min(maxVoters, want); {
-			nid := s.Replicas[i]
-			if !on[nid] || gone(nodes[nid]) || nodes[nid].Addr == "" {
+		s.Replicas = append(s.Replicas, c[0].ID)
+		changed = true
+	}
+	// 不投票的副本跟上了再提成有投票权的。没跟上的时候对方会拒绝，下一轮再试。
+	for i := voters; i < len(s.Replicas) && countOn(s.Replicas[:voters], on) < min(maxVoters, want); {
+		nid := s.Replicas[i]
+		if !on[nid] || gone(nodes[nid]) || nodes[nid].Addr == "" {
+			i++
+			continue
+		}
+		if err := e.m.ChangeMember(ctx, id, shard.MemberChange{Action: "add", ID: nid, Addr: nodes[nid].Addr, Voter: true}); err != nil {
+			e.log.Debug("把副本提成有投票权的还没办成（多半是它还没跟上）", "shard", id, "node", nid, "err", err)
+			i++
+			continue
+		}
+		s.Replicas[voters], s.Replicas[i] = s.Replicas[i], s.Replicas[voters] // 有投票权的排在前面
+		voters++
+		changed = true
+	}
+	// 该换掉的摘掉：离线太久的，和正在被移出集群的。有投票权的先降成不投票的（过半数的票不能丢），再摘。
+	for i := 0; i < len(s.Replicas); {
+		nid := s.Replicas[i]
+		if !gone(nodes[nid]) {
+			i++
+			continue
+		}
+		if i < voters {
+			if err := e.m.ChangeMember(ctx, id, shard.MemberChange{Action: "demote", ID: nid}); err != nil {
+				e.log.Debug("把离线的副本降成不投票没办成", "shard", id, "node", nid, "err", err)
 				i++
 				continue
 			}
-			if err := e.m.ChangeMember(ctx, id, shard.MemberChange{Action: "add", ID: nid, Addr: nodes[nid].Addr, Voter: true}); err != nil {
-				e.log.Debug("把副本提成有投票权的还没办成（多半是它还没跟上）", "shard", id, "node", nid, "err", err)
-				i++
-				continue
-			}
-			s.Replicas[voters], s.Replicas[i] = s.Replicas[i], s.Replicas[voters] // 有投票权的排在前面
-			voters++
-			changed = true
+			s.Replicas = slices.Delete(s.Replicas, i, i+1)
+			s.Replicas = slices.Insert(s.Replicas, voters-1, nid)
+			voters--
 		}
-		// 该换掉的摘掉：离线太久的，和正在被移出集群的。有投票权的先降成不投票的（过半数的票不能丢），再摘。
-		for i := 0; i < len(s.Replicas); {
-			nid := s.Replicas[i]
-			if !gone(nodes[nid]) {
-				i++
-				continue
-			}
-			if i < voters {
-				if err := e.m.ChangeMember(ctx, id, shard.MemberChange{Action: "demote", ID: nid}); err != nil {
-					e.log.Debug("把离线的副本降成不投票没办成", "shard", id, "node", nid, "err", err)
-					i++
-					continue
-				}
-				s.Replicas = slices.Delete(s.Replicas, i, i+1)
-				s.Replicas = slices.Insert(s.Replicas, voters-1, nid)
-				voters--
-			}
-			if err := e.m.ChangeMember(ctx, id, shard.MemberChange{Action: "remove", ID: nid}); err != nil {
-				e.log.Debug("把离线的副本摘掉没办成", "shard", id, "node", nid, "err", err)
-				i++
-				continue
-			}
-			if k := slices.Index(s.Replicas, nid); k >= 0 {
-				s.Replicas = slices.Delete(s.Replicas, k, k+1)
-			}
-			changed = true
+		if err := e.m.ChangeMember(ctx, id, shard.MemberChange{Action: "remove", ID: nid}); err != nil {
+			e.log.Debug("把离线的副本摘掉没办成", "shard", id, "node", nid, "err", err)
+			i++
+			continue
 		}
-		s.Voters = voters
-		if changed {
-			if err := proposeRoot(ctx, e, root.OpPutShard, root.ShardHead{ID: id, S: s}, nil); err != nil {
-				e.log.Warn("改分区的名单没记上", "shard", id, "err", err)
-			}
-			e.poke()
+		if k := slices.Index(s.Replicas, nid); k >= 0 {
+			s.Replicas = slices.Delete(s.Replicas, k, k+1)
 		}
+		changed = true
+	}
+	s.Voters = voters
+	if changed {
+		if err := proposeRoot(ctx, e, root.OpPutShard, root.ShardHead{ID: id, S: s}, nil); err != nil {
+			e.log.Warn("改分区的名单没记上", "shard", id, "err", err)
+		}
+		e.poke()
 	}
 }
 
@@ -756,11 +946,18 @@ func (e *Engine) repairVolumes(ctx context.Context, mineOnly bool) {
 	}
 	e.bmu.Unlock()
 	for _, v := range vols {
-		// 主副本不在线的卷另有去处：上面已经把它封掉了，等压实把活的数据搬走。
-		if v.State != model.VolOpen || !alive(nodes[v.Primary]) {
+		// 还在写、可主副本不在线的卷另有去处：上面已经把它封掉了，下一轮按封了口的卷处理。
+		switch v.State {
+		case model.VolOpen:
+			if !alive(nodes[v.Primary]) {
+				continue
+			}
+		case model.VolSealed:
+		default:
 			continue
 		}
-		if mineOnly && v.Primary != e.id {
+		// 封了口的卷只有根分区的主节点管；还在写的卷，别的节点也可以为本机主副本的那些跑（见上）。
+		if mineOnly && (v.State != model.VolOpen || v.Primary != e.id) {
 			continue
 		}
 		keep := make([]string, 0, len(v.Replicas))
@@ -770,6 +967,9 @@ func (e *Engine) repairVolumes(ctx context.Context, mineOnly bool) {
 				keep = append(keep, id)
 			}
 		}
+		if v.State == model.VolSealed && len(keep) == 0 {
+			continue // 一份在线的都没有，补不了：只能等那个节点回来
+		}
 		for len(keep) < want {
 			c := pickNodes(online, keep, 1)
 			if len(c) == 0 {
@@ -777,11 +977,17 @@ func (e *Engine) repairVolumes(ctx context.Context, mineOnly bool) {
 			}
 			keep = append(keep, c[0].ID)
 		}
-		if slices.Equal(keep, v.Replicas) {
+		moved := false
+		if v.State == model.VolSealed && !slices.Contains(keep, v.Primary) {
+			// 主副本没了。封了口的卷不一定要压实（作废的不多就不压），不能指望压实把数据搬走：
+			// 名单里第一个在线的顶上当主副本，新补进来的节点把整个卷拷过去（见 localDuties）。
+			v.Primary, moved = keep[0], true
+		}
+		if !moved && slices.Equal(keep, v.Replicas) {
 			continue
 		}
 		v.Replicas = keep
-		if v.Primary == e.id {
+		if v.Primary == e.id && v.State == model.VolOpen {
 			e.setWriterReplicas(v.ID, keep, nodes)
 		}
 		if err := proposeRoot(ctx, e, root.OpPutVolume, root.VolumeHead{V: v}, nil); err != nil {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	mrand "math/rand"
 	"net"
 	"os"
 	"slices"
@@ -85,15 +86,46 @@ type node struct {
 	closed        bool
 }
 
+// handedOut 是 freeAddr 已经给出去的地址，reserved 替还没开始监听的地址占着端口。
+//
+// 只在 20000–45000 里挑地址，不让系统随便发：Windows 的临时端口从 49152 起，往外连的连接从那里拿
+// 源端口；监听的端口要是也落在那个范围里，源端口正好和目标端口撞上时，连接会报「地址已被占用」。
+// 系统还会把刚关掉的端口马上再发一次（Raft 报「configuration 里有重复的地址」，或者一个地址还没
+// 轮到它的节点、就又被发出去了）。所以 freeAddr 要到一个地址之后一直替它占着，等它的节点真要
+// 监听了才放开（见 takeAddr）。
+var (
+	addrMu    sync.Mutex
+	handedOut = map[string]bool{}
+	reserved  = map[string]net.Listener{}
+)
+
 func freeAddr(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	addrMu.Lock()
+	defer addrMu.Unlock()
+	base := mrand.Intn(25000)
+	for n := 0; n < 25000; n++ {
+		addr := fmt.Sprintf("127.0.0.1:%d", 20000+(base+n)%25000)
+		if handedOut[addr] {
+			continue
+		}
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			continue // 被别的程序占着
+		}
+		handedOut[addr], reserved[addr] = true, ln
+		return addr
 	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return addr
+	t.Fatal("20000–45000 里找不到一个能监听的端口")
+	return ""
+}
+
+// takeAddr 放开 freeAddr 替这个地址占着的端口，接下来它的节点马上监听它。
+func takeAddr(addr string) {
+	if ln := reserved[addr]; ln != nil {
+		_ = ln.Close()
+		delete(reserved, addr)
+	}
 }
 
 // newNode 起一个节点并登记到名册里。close 为真时在这个测试结束的时候把它关掉。
@@ -110,6 +142,7 @@ func newNode(t *testing.T, r *roster, id, addr, dir string, peers []InitialPeer,
 
 func (n *node) open(t *testing.T, r *roster, peers []InitialPeer) {
 	t.Helper()
+	takeAddr(n.addr)
 	m, err := Open(Options{
 		ID: n.id, Listen: n.addr, Advert: n.addr, Token: "secret", Root: n.dir, Peers: peers,
 		Log:          slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -393,11 +426,192 @@ func TestRangeCovers(t *testing.T) {
 func TestDirectoryIsLockedWhileOpen(t *testing.T) {
 	dir := t.TempDir()
 	newNode(t, newRoster(), "n1", freeAddr(t), dir, nil, true)
-	_, err := Open(Options{ID: "n2", Listen: freeAddr(t), Advert: "127.0.0.1:1", Token: "x", Root: dir, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	a2 := freeAddr(t)
+	takeAddr(a2)
+	_, err := Open(Options{ID: "n2", Listen: a2, Advert: "127.0.0.1:1", Token: "x", Root: dir, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err == nil {
 		t.Fatal("同一个目录被打开着的时候，再打开一次应当被拒绝")
 	}
 	if _, err := os.Stat(dir); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// openThree 起三个节点、打开 letters 这个分区，写进去一条。
+func openThree(t *testing.T) (peers []InitialPeer, all []*node) {
+	t.Helper()
+	r := newRoster()
+	a1, a2, a3 := freeAddr(t), freeAddr(t), freeAddr(t)
+	peers = []InitialPeer{{ID: "n1", Addr: a1}, {ID: "n2", Addr: a2}, {ID: "n3", Addr: a3}}
+	all = []*node{
+		newNode(t, r, "n1", a1, t.TempDir(), peers, true),
+		newNode(t, r, "n2", a2, t.TempDir(), peers, true),
+		newNode(t, r, "n3", a3, t.TempDir(), peers, true),
+	}
+	openShard(t, letters, all...)
+	put(t, all[0].m, letters.ID, "sk", "v")
+	return peers, all
+}
+
+// readFastOnFollowers 让每个从节点读三次，每次都必须马上读到，不白等对齐。
+func readFastOnFollowers(t *testing.T, all []*node, what string) {
+	t.Helper()
+	for round := 0; round < 3; round++ {
+		for _, n := range all {
+			if g := n.m.Group(letters.ID); g == nil || g.isLeader() {
+				continue
+			}
+			t0 := time.Now()
+			if v, ok := readValue(t, n.m, letters.ID, "sk"); !ok || v != "v" {
+				t.Fatalf("%s 上应当读到 v，得到 %q（有=%v）", n.id, v, ok)
+			}
+			if d := time.Since(t0); d > 500*time.Millisecond {
+				t.Fatalf("%s（%s之后）是从节点，第 %d 次读花了 %v：对齐在白等", n.id, what, round+1, d)
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// 成员变更的日志不是命令，库对它不调 Apply。它排在最后的时候，从节点上的读对齐必须马上过去。
+func TestReadsOnFollowersDoNotWaitAfterAMembershipChange(t *testing.T) {
+	_, all := openThree(t)
+	// n3 降成不投票的：之后它照常收日志、照常读，这条变更就是日志里的最后一条
+	if err := all[1].m.ChangeMember(context.Background(), letters.ID, MemberChange{Action: "demote", ID: "n3"}); err != nil {
+		t.Fatal(err)
+	}
+	readFastOnFollowers(t, all, "成员变更")
+	if g := all[2].m.Group(letters.ID); g == nil {
+		t.Fatal("分区在 n3 上应当还开着")
+	} else if p := g.Peers(); len(p) != 3 {
+		t.Errorf("降级不摘成员，应当还是 3 个，得到 %d 个（%v）", len(p), p)
+	}
+}
+
+// 新主节点一上台会先补一条空日志，库不把它交给状态机。它排在最后的时候，从节点上的读对齐同样必须马上过去。
+func TestReadsOnFollowersDoNotWaitAfterALeaderChange(t *testing.T) {
+	_, all := openThree(t)
+	var leader, other *node
+	for _, n := range all {
+		if g := n.m.Group(letters.ID); g != nil && g.isLeader() {
+			leader = n
+		}
+	}
+	if leader == nil {
+		t.Fatal("应当有一个主节点")
+	}
+	leader.close()
+	waitUntil(t, "剩下的两个选出了新主节点", func() bool {
+		for _, n := range all {
+			if n != leader {
+				if g := n.m.Group(letters.ID); g != nil && g.isLeader() {
+					other = n
+				}
+			}
+		}
+		return other != nil
+	})
+	// 日志里最后一条现在是新主节点补的那条空日志
+	readFastOnFollowers(t, all, "换主节点")
+}
+
+// 库把一批日志交给应用线程，转头就把它记成「已应用」，本机的状态机这时还没动。从节点上的读对齐不能
+// 信库记的那个位置：不然刚写到主节点的数据，马上从从节点读会读到旧的。这里让从节点的应用线程先
+// 停住，写完再从它读：读必须等到状态机真的应用了才回话。
+func TestReadOnAFollowerWaitsForTheStateMachineNotForTheLibrary(t *testing.T) {
+	_, all := openThree(t)
+	var follower *node
+	for _, n := range all {
+		if g := n.m.Group(letters.ID); g != nil && !g.isLeader() {
+			follower = n
+			break
+		}
+	}
+	if follower == nil {
+		t.Fatal("应当有从节点")
+	}
+	hold := make(chan struct{})
+	var release sync.Once
+	t.Cleanup(func() { release.Do(func() { close(hold) }) }) // 先放开再关节点，不然关节点会等应用线程
+	follower.m.Group(letters.ID).testHold.Store(&hold)
+	put(t, all[0].m, letters.ID, "pk", "yes")
+
+	type answer struct {
+		v   string
+		ok  bool
+		err error
+	}
+	got := make(chan answer, 1)
+	go func() {
+		var a answer
+		a.err = follower.m.Read(context.Background(), letters.ID, func(r *Reader) error {
+			v, has, err := r.Get([]byte("pk"))
+			a.v, a.ok = string(v), has
+			return err
+		})
+		got <- a
+	}()
+	select {
+	case a := <-got:
+		t.Fatalf("从节点的状态机还没应用，它就回了话（%q，有=%v，%v）：读到的是旧数据", a.v, a.ok, a.err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	release.Do(func() { close(hold) })
+	select {
+	case a := <-got:
+		if a.err != nil || !a.ok || a.v != "yes" {
+			t.Fatalf("状态机应用之后应当读到 yes，得到 %q（有=%v，%v）", a.v, a.ok, a.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("放开之后读还没有回来")
+	}
+}
+
+// 对齐不上的时候不能拿本机的数据回话：主节点没了、剩下的一台选不出新的主节点，它上的读要明说
+// 「本机现在读不了」（ErrNotReady），由上面去请别的节点读。本机那份可能是旧的，回出去客户端就会把
+// 刚写完的对象当成不存在。
+func TestReadOnAFollowerThatCannotAlignIsRefused(t *testing.T) {
+	r := newRoster()
+	a1, a2 := freeAddr(t), freeAddr(t)
+	peers := []InitialPeer{{ID: "n1", Addr: a1}, {ID: "n2", Addr: a2}}
+	n1 := newNode(t, r, "n1", a1, t.TempDir(), peers, true)
+	n2 := newNode(t, r, "n2", a2, t.TempDir(), peers, true)
+	openShard(t, letters, n1, n2)
+	put(t, n1.m, letters.ID, "pk", "yes")
+
+	read := func(m *Manager) (string, bool, error) {
+		var got string
+		var ok bool
+		err := m.Read(context.Background(), letters.ID, func(rd *Reader) error {
+			v, has, err := rd.Get([]byte("pk"))
+			got, ok = string(v), has
+			return err
+		})
+		return got, ok, err
+	}
+	var leader, follower *node
+	for _, n := range []*node{n1, n2} {
+		if n.m.Group(letters.ID).isLeader() {
+			leader = n
+		} else {
+			follower = n
+		}
+	}
+	if leader == nil {
+		t.Fatal("两台里找不到主节点")
+	}
+	// 主节点还在的时候，从节点对齐之后读得到刚写进去的
+	waitUntil(t, "从节点拿到数据", func() bool {
+		v, ok := localValue(t, follower.m, letters.ID, "pk")
+		return ok && v == "yes"
+	})
+	if v, ok, err := read(follower.m); err != nil || !ok || v != "yes" {
+		t.Fatalf("主节点还在，从节点上该读到 yes：得 %q（有=%v，%v）", v, ok, err)
+	}
+
+	// 主节点没了：本机那份明明有这个键，也不能拿它回话
+	leader.close()
+	if v, ok, err := read(follower.m); !errors.Is(err, ErrNotReady) {
+		t.Fatalf("主节点没了，从节点该回「本机现在读不了」，却回了 %q（有=%v，%v）", v, ok, err)
 	}
 }

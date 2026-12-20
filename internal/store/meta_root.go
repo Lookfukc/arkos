@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"slices"
 	"time"
 
 	"arkos/internal/model"
@@ -237,6 +238,14 @@ func (m *meta) SetSetting(ctx context.Context, key, value string) error {
 	return proposeRoot(ctx, m.e, root.OpSetSetting, root.SettingHead{Name: key, Value: value}, nil)
 }
 
+// EnsureSetting 没有这个设置才写入；返回的是库里最后留下的值（已有的，或者自己写进去的）。
+// 几个节点同时第一次启动时用它，不会各写各的。
+func (m *meta) EnsureSetting(ctx context.Context, key, value string) (string, error) {
+	var kept string
+	err := proposeRoot(ctx, m.e, root.OpEnsureSetting, root.SettingHead{Name: key, Value: value}, &kept)
+	return kept, err
+}
+
 func (m *meta) DeleteSetting(ctx context.Context, key string) error {
 	return proposeRoot(ctx, m.e, root.OpDeleteSetting, root.NameHead{Name: key}, nil)
 }
@@ -259,11 +268,62 @@ func (m *meta) ListNodes(ctx context.Context) ([]Node, error) {
 	return queryRoot[struct{}, []model.Node](ctx, m.e, "ListNodes", &struct{}{})
 }
 
+// ShardTable 是给控制台看的分区表：根分区排在最前，后面是分区表里的对象分区，每一条都带上本机此刻看到的情况。
+// 根分区不在分区表里（分区表本身就是它存的），所以这里单独列出来。
+func (m *meta) ShardTable(ctx context.Context) ([]ShardView, error) {
+	list, err := queryRoot[struct{}, []model.Shard](ctx, m.e, "ListShards", &struct{}{})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ShardView, 0, len(list)+1)
+	rootRow := ShardView{Shard: model.Shard{ID: "root", Kind: model.ShardRoot, State: model.ShardReady}}
+	if g := m.e.m.Group(shard.Root); g != nil {
+		for _, p := range g.Peers() {
+			if p.Voter {
+				rootRow.Replicas = append([]string{p.ID}, rootRow.Replicas...)
+				rootRow.Voters++
+			} else {
+				rootRow.Replicas = append(rootRow.Replicas, p.ID)
+			}
+		}
+		rootRow.Leader, rootRow.Here = g.Leader(), true
+		rootRow.Applied, rootRow.Last = g.Progress()
+	}
+	out = append(out, rootRow)
+	for _, s := range list {
+		v := ShardView{Shard: s}
+		if g := m.e.m.Group(shardID(s)); g != nil {
+			v.Leader, v.Here = g.Leader(), true
+			v.Applied, v.Last = g.Progress()
+		}
+		out = append(out, v)
+	}
+	return out, nil
+}
+
+// VolumeTable 是给控制台看的卷表，新的排前面，每一条带上本机这一份的情况。
+func (m *meta) VolumeTable(ctx context.Context) ([]VolumeView, error) {
+	list, err := queryRoot[struct{}, []model.Volume](ctx, m.e, "ListVolumes", &struct{}{})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]VolumeView, len(list))
+	for i, v := range list {
+		out[i] = VolumeView{Volume: v}
+		if f, ok := m.e.vols.Get(v.ID); ok {
+			out[i].Here, out[i].Length = true, f.Length()
+		}
+	}
+	slices.SortStableFunc(out, func(a, b VolumeView) int { return b.Created.Compare(a.Created) })
+	return out, nil
+}
+
 func (m *meta) Heartbeat(ctx context.Context, id string, diskTotal, diskFree, volBytes int64) error {
 	return proposeRoot(ctx, m.e, root.OpHeartbeat, root.HeartbeatHead{ID: id, DiskTotal: diskTotal, DiskFree: diskFree, VolBytes: volBytes}, nil)
 }
 
-// ClusterHealth 算集群概况：名册里几个在线、几个分区副本不够、几个分区一个在线副本都没有。
+// ClusterHealth 算集群概况：名册里几个在线、几个分区副本不够、几个分区一个在线副本都没有、几份卷比主副本短、
+// 几份卷副本不够、几份卷一个在线副本都没有。
 func (m *meta) ClusterHealth(ctx context.Context) (ClusterHealth, error) {
 	nodes, err := m.ListNodes(ctx)
 	if err != nil {
@@ -287,6 +347,7 @@ func (m *meta) ClusterHealth(ctx context.Context) (ClusterHealth, error) {
 		if n.Status == model.NodeOnline {
 			h.Online++
 			online[n.ID] = true
+			h.VolumesBehind += n.Behind // 每台自己报上来：它当副本的卷里有几个比主副本短（见 checkTail）
 		}
 	}
 	for _, s := range shards {
@@ -303,6 +364,23 @@ func (m *meta) ClusterHealth(ctx context.Context) (ClusterHealth, error) {
 			h.Unavailable++
 		} else if n < h.Replicas || len(s.Replicas) < h.Replicas {
 			h.UnderReplicated++
+		}
+	}
+	// 卷也一样数：还在写的和封了口的都算，正在压实、已经可以删的不算。欠着的副本由 repairVolumes 补。
+	for _, v := range vols {
+		if v.State == model.VolRetiring || v.State == model.VolCompacting {
+			continue
+		}
+		n := 0
+		for _, id := range v.Replicas {
+			if online[id] {
+				n++
+			}
+		}
+		if n == 0 {
+			h.VolumesUnavailable++
+		} else if n < h.Replicas || len(v.Replicas) < h.Replicas {
+			h.VolumesUnderReplicated++
 		}
 	}
 	return h, nil

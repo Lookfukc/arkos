@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -394,7 +395,7 @@ func (m *Manager) forwardTo(ctx context.Context, shard uint64, raw []byte) (*mod
 				continue
 			}
 			var res model.Outcome
-			st, err := m.post(ctx, string(addr), path, raw, true, &res)
+			st, err := m.post(ctx, string(addr), path, raw, 1, &res)
 			if err == nil {
 				return &res, nil
 			}
@@ -418,13 +419,21 @@ func (m *Manager) forwardTo(ctx context.Context, shard uint64, raw []byte) (*mod
 }
 
 type barrierKey struct{}
+type unalignedKey struct{ shard uint64 }
 
-// Barrier 等本机追上一个分区已经提交的日志，并且记下「这个请求在这个分区上对齐过了」。
-// 之后同一个请求里的 Read 不再对齐。联系不上主节点、或者本机不是副本时不算错：
-// 读到的数据新不新由 Read 自己判断。
+// Barrier 等本机追上一个分区已经提交的日志，并且记下「这个请求在这个分区上对齐过了」，之后同一个
+// 请求里的 Read 不再对齐。
+//
+// 没对齐上（问不到主节点提交到哪了，或者本机两秒内没追上）就不记「对齐过」，改记「没对齐」：接下来
+// 这个请求在这个分区上读本机一律回「本机现在读不了」。拿可能是旧的数据回话更糟——客户端刚写完的对象
+// 会被回成不存在。上面收到「读不了」会去请别的节点读（见 store 的 query）。
 func (m *Manager) Barrier(ctx context.Context, shard uint64) context.Context {
-	if g := m.Group(shard); g != nil {
-		_ = g.Barrier(ctx)
+	g := m.Group(shard)
+	if g == nil {
+		return ctx
+	}
+	if g.Barrier(ctx) != nil {
+		return context.WithValue(ctx, unalignedKey{shard}, true)
 	}
 	done, _ := ctx.Value(barrierKey{}).(map[uint64]struct{})
 	next := make(map[uint64]struct{}, len(done)+1)
@@ -443,13 +452,19 @@ func barriered(ctx context.Context, shard uint64) bool {
 
 // Read 在一个分区上读：先等本机追上主节点（这个请求已经对齐过就不再等），再开一个快照交给 fn。
 // 快照里的内容是开始读那一刻的一致状态，读的过程中有写入也不受影响。
+// 对齐不上时回 ErrNotReady，不读本机。
 func (m *Manager) Read(ctx context.Context, shard uint64, fn func(*Reader) error) error {
 	g := m.Group(shard)
 	if g == nil || g.restoring.Load() {
 		return ErrNotReady
 	}
+	if unaligned, _ := ctx.Value(unalignedKey{shard}).(bool); unaligned {
+		return ErrNotReady
+	}
 	if !barriered(ctx, shard) {
-		_ = g.Barrier(ctx)
+		if err := g.Barrier(ctx); err != nil {
+			return fmt.Errorf("%w: %w", ErrNotReady, err)
+		}
 	}
 	return m.eng.view(g.Range(), fn)
 }
@@ -575,7 +590,7 @@ func (m *Manager) toLeader(ctx context.Context, shard uint64, path string, raw [
 	deadline := time.Now().Add(waitLeader)
 	for {
 		for _, addr := range m.candidates(ctx, shard) {
-			st, err := m.post(ctx, addr, path, raw, false, nil)
+			st, err := m.post(ctx, addr, path, raw, 0, nil)
 			if err == nil {
 				return nil
 			}
@@ -631,16 +646,16 @@ func (m *Manager) handleApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	g := m.Group(shard)
-	proxied := r.Header.Get(HeaderProxy) != ""
+	hops, _ := strconv.Atoi(r.Header.Get(HeaderProxy)) // 这条命令已经被转了几手
 	var res *model.Outcome
 	switch {
 	case g != nil && g.isLeader():
 		res, err = g.applyLocal(r.Context(), raw)
 	case g != nil:
-		res, err = g.forward(r.Context(), raw, proxied)
+		res, err = g.forward(r.Context(), raw, hops)
 	default:
 		// 本机不是这个分区的副本。第一次来的，替它找一个副本转过去；已经是转来的就不再往下转，免得绕圈。
-		if proxied {
+		if hops > 0 {
 			writeJSON(w, http.StatusServiceUnavailable, errBody{"not a replica of this shard"})
 			return
 		}
@@ -665,6 +680,29 @@ func (m *Manager) handleCommit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 来问的都是从节点上等着对齐的读请求：顺手把最新的提交位置送过去，省得它回去等下一轮定时器。
+	if !g.isLeader() {
+		// 自己不是主节点就不能拿自己的提交位置回话：它可能落后，照它对齐的读会读到旧数据。
+		// 替问的人去问一声主节点；只转这一手（转过来的再转就是几台互相推），不知道主节点是谁、或者
+		// 转过来才发现对方已经不是主节点，就说现在答不了。
+		if r.URL.Query().Get("hop") != "" {
+			writeJSON(w, http.StatusServiceUnavailable, errBody{"this node is not the leader"})
+			return
+		}
+		addr, ok := g.leaderAddr()
+		if !ok {
+			writeJSON(w, http.StatusServiceUnavailable, errBody{"this node does not know the leader yet"})
+			return
+		}
+		var relayed struct {
+			Index uint64 `json:"index"`
+		}
+		if err := m.get(r.Context(), addr, r.URL.Path+"?hop=1", &relayed); err != nil {
+			writeJSON(w, http.StatusBadGateway, errBody{err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, relayed)
+		return
+	}
 	g.notifyCommit()
 	writeJSON(w, http.StatusOK, struct {
 		Index uint64 `json:"index"`
@@ -761,7 +799,7 @@ func (m *Manager) handlePing(w http.ResponseWriter, _ *http.Request) {
 	}{ID: m.id, Addr: m.advert})
 }
 
-// HeaderProxy 标记「这个请求是别的节点转来的」。
+// HeaderProxy 记着「这个请求已经被别的节点转了几手」：转过手的请求只能再往主节点送，不能再往下绕。
 const HeaderProxy = "X-Arkos-Proxy"
 
 // relay 把一个只该由主节点处理的请求转给主节点；不知道主节点是谁就回 503。
@@ -771,7 +809,7 @@ func (m *Manager) relay(w http.ResponseWriter, r *http.Request, g *Group, raw []
 		writeJSON(w, http.StatusServiceUnavailable, errBody{model.ErrUnavailable.Error()})
 		return
 	}
-	st, err := m.post(r.Context(), addr, r.URL.Path, raw, true, nil)
+	st, err := m.post(r.Context(), addr, r.URL.Path, raw, 1, nil)
 	if err != nil {
 		if st == 0 {
 			st = statusFor(err)
@@ -796,15 +834,15 @@ func statusFor(err error) int {
 	return http.StatusBadGateway
 }
 
-func (m *Manager) post(ctx context.Context, addr, path string, body []byte, proxy bool, out any) (int, error) {
+func (m *Manager) post(ctx context.Context, addr, path string, body []byte, hops int, out any) (int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+path, bytes.NewReader(body))
 	if err != nil {
 		return 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+m.token)
 	req.Header.Set("Content-Type", "application/json")
-	if proxy {
-		req.Header.Set(HeaderProxy, "1")
+	if hops > 0 {
+		req.Header.Set(HeaderProxy, strconv.Itoa(hops))
 	}
 	resp, err := m.client.Do(req)
 	return m.readResp(resp, err, out)
@@ -829,15 +867,21 @@ func (m *Manager) readResp(resp *http.Response, err error, out any) (int, error)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		var e errBody
-		if json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&e) != nil || e.Error == "" {
+		decErr := json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&e)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8192))
+		if decErr != nil || e.Error == "" {
 			return resp.StatusCode, fmt.Errorf("internal call: %s", resp.Status)
 		}
 		return resp.StatusCode, errors.New(e.Error)
 	}
 	if out == nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8192))
 		return resp.StatusCode, nil
 	}
-	return resp.StatusCode, json.NewDecoder(resp.Body).Decode(out)
+	err = json.NewDecoder(resp.Body).Decode(out)
+	// 把剩下的读完，这条连接才能留给下一次调用用；不读完，每次内部调用都要重新拨一条 TCP。
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8192))
+	return resp.StatusCode, err
 }
 
 type errBody struct {

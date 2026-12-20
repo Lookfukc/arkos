@@ -235,6 +235,102 @@ func TestCaughtUpReplicaResumesReceiving(t *testing.T) {
 	mustRead(t, c, run4, four)
 }
 
+// 名单里写着的副本，手上是换出去之前留下的那一份：文件完好，只是短了一截——既不算「缺了一段」，
+// 也不算「没有」。要靠比条数发现：短了就让主副本把差的推过来；一直补不上就整卷重新拷。
+func TestShortReplicaCopyIsCaughtUp(t *testing.T) {
+	ctx := context.Background()
+	a, b, vol := pair(t, nil)
+	one, two := []byte("first record"), bytes.Repeat([]byte("q"), 8000)
+	three, four := bytes.Repeat([]byte("r"), 9000), []byte("fourth record")
+	run1, _, err := a.s.Append(ctx, vol, []string{b.addr}, one)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run2, _, err := a.s.Append(ctx, vol, []string{b.addr}, two)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 主副本不再推给它（给一个新副本补推没做成之后就是这样）：后两条 b 没收到。
+	a.s.MarkBad(vol, b.addr)
+	run3, _, err := a.s.Append(ctx, vol, []string{b.addr}, three)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run4, _, err := a.s.Append(ctx, vol, []string{b.addr}, four)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.s.Behind(vol) {
+		t.Fatal("b 这一份中间没有缺，不该记成缺了一段")
+	}
+	if gap, err := b.s.Gap(ctx, a.addr, vol); err != nil || gap != 2 {
+		t.Fatalf("b 该比主副本少两条：差 %d 条，err=%v", gap, err)
+	}
+	if gap, err := a.s.Gap(ctx, b.addr, vol); err != nil || gap != 0 {
+		t.Fatalf("不比对方短就是 0：得到 %d，err=%v", gap, err)
+	}
+	if err := b.s.Sync(ctx, a.addr, vol); err != nil {
+		t.Fatal(err)
+	}
+	if gap, _ := b.s.Gap(ctx, a.addr, vol); gap != 2 {
+		t.Fatalf("Sync 只管「没有」和「缺了一段」，这一份它不拷：现在差 %d 条", gap)
+	}
+
+	// 让主副本把差的推过来。推在主副本那头后台做，等它一会儿。
+	if err := b.s.CatchUp(ctx, a.addr, vol); err != nil {
+		t.Fatalf("让主副本补推没办成：%v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if gap, err := b.s.Gap(ctx, a.addr, vol); err == nil && gap == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if gap, err := b.s.Gap(ctx, a.addr, vol); err != nil || gap != 0 {
+		t.Fatalf("补推之后不该还短：差 %d 条，err=%v", gap, err)
+	}
+	mustRead(t, b, run1, one)
+	mustRead(t, b, run2, two)
+	mustRead(t, b, run3, three)
+	mustRead(t, b, run4, four)
+	if reps := a.s.BadReps(vol); len(reps) != 0 {
+		t.Fatalf("补齐了主副本就不该再把它记成跟不上了：%v", reps)
+	}
+
+	// 整卷重新拷：c 是按早一刻拷的，之后主副本又写了一条。Sync 不管（c 不算缺了一段），Refit 换成整个。
+	five := bytes.Repeat([]byte("s"), 7000)
+	run5, _, err := a.s.Append(ctx, vol, nil, five)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := mount(t, t.TempDir(), "c", nil)
+	if err := c.s.Sync(ctx, a.addr, vol); err != nil {
+		t.Fatalf("整卷拷过来没办成：%v", err)
+	}
+	six := []byte("sixth record")
+	run6, _, err := a.s.Append(ctx, vol, nil, six)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.s.Sync(ctx, a.addr, vol); err != nil {
+		t.Fatal(err)
+	}
+	if gap, _ := c.s.Gap(ctx, a.addr, vol); gap != 1 {
+		t.Fatalf("c 该比主副本少一条：差 %d 条", gap)
+	}
+	if err := c.s.Refit(ctx, a.addr, vol); err != nil {
+		t.Fatalf("整卷重新拷没办成：%v", err)
+	}
+	if gap, err := c.s.Gap(ctx, a.addr, vol); err != nil || gap != 0 {
+		t.Fatalf("整卷重新拷之后不该还短：差 %d 条，err=%v", gap, err)
+	}
+	mustRead(t, c, run2, two)
+	mustRead(t, c, run5, five)
+	mustRead(t, c, run6, six)
+}
+
 func TestTornRecordIsDiscardedOnReopen(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -274,6 +370,91 @@ func TestTornRecordIsDiscardedOnReopen(t *testing.T) {
 		t.Fatalf("重启后追加：err=%v failed=%v", err, failed)
 	}
 	mustRead(t, b, run2, next)
+}
+
+func TestZeroTailAfterLastRecordIsTrimmedOnReopen(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	a := mount(t, dir, "a", nil)
+	vol := NewID("a")
+	if err := a.s.Create(vol); err != nil {
+		t.Fatal(err)
+	}
+	whole := []byte("a complete record")
+	run, _, err := a.s.Append(ctx, vol, nil, whole)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.shutdown()
+
+	// 旧版本预先占位置时会把文件长度撑出来一段全零（实际遇到过 25 MB）。重新打开不能把它当成损坏。
+	f, err := os.OpenFile(a.s.path(vol), os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(make([]byte, (3<<20)+7)); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	b := mount(t, dir, "a", nil)
+	v, ok := b.s.Get(vol)
+	if !ok {
+		t.Fatal("重新打开之后找不到这个卷")
+	}
+	end := int64(HeaderSize + len(whole))
+	if v.Length() != end {
+		t.Fatalf("全零的那一段该截掉：长度 %d，应当是 %d", v.Length(), end)
+	}
+	mustRead(t, b, run, whole)
+	next := []byte("written after restart")
+	run2, failed, err := b.s.Append(ctx, vol, nil, next)
+	if err != nil || len(failed) != 0 {
+		t.Fatalf("重启后追加：err=%v failed=%v", err, failed)
+	}
+	if run2.Off != end+HeaderSize {
+		t.Fatalf("新记录该接在原来最后一条的后面：位置 %d，应当是 %d", run2.Off, end+HeaderSize)
+	}
+	mustRead(t, b, run2, next)
+}
+
+func TestZerosInMiddleAreStillCorruption(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	a := mount(t, dir, "a", nil)
+	vol := NewID("a")
+	if err := a.s.Create(vol); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := a.s.Append(ctx, vol, nil, []byte("first record")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := a.s.Append(ctx, vol, nil, []byte("second record")); err != nil {
+		t.Fatal(err)
+	}
+	a.shutdown()
+	// 第二条记录被抹成零，后面再补两笔：中间的零不是「到了头」，还得报损坏，不能把后面的记录悄悄丢掉。
+	name := a.s.path(vol)
+	size := int64(HeaderSize + len("first record") + HeaderSize + len("second record"))
+	f, err := os.OpenFile(name, os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(make([]byte, HeaderSize+len("second record")), int64(HeaderSize+len("first record"))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("AR"), size); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	f, err = os.Open(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, _, err := scanRecords(f, size+2); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("中间的零应当报损坏，得到：%v", err)
+	}
 }
 
 func TestReadDetectsCorruption(t *testing.T) {

@@ -22,6 +22,9 @@ type meta struct{ e *Engine }
 // 所以每个读操作都登记成一个「在只读快照上执行」的函数。
 type readFn func(r *shard.Reader, args json.RawMessage) (any, bool, error)
 
+// remoteReadWait 是「请别的节点替本机读」一共最多等多久（所有节点加起来）。
+const remoteReadWait = 8 * time.Second
+
 var readers = map[string]readFn{}
 
 func register[A any, R any](op string, fn func(*shard.Reader, *A) (R, bool, error)) {
@@ -66,6 +69,7 @@ func query[A any, R any](ctx context.Context, e *Engine, sid uint64, op string, 
 	if fn == nil {
 		return zero, false, fmt.Errorf("没有这个读操作: %s", op)
 	}
+	base := ctx
 	ctx = e.m.Barrier(ctx, sid)
 	if e.isMember(sid) {
 		var out R
@@ -85,7 +89,8 @@ func query[A any, R any](ctx context.Context, e *Engine, sid uint64, op string, 
 			return zero, false, err
 		}
 	}
-	return remoteQuery[A, R](ctx, e, sid, op, args)
+	// 请别的节点读的时候带上原来的期限，不带本机对齐失败的那个原因。
+	return remoteQuery[A, R](base, e, sid, op, args)
 }
 
 // queryRoot 在根分区上读，不区分「没找到」。
@@ -124,6 +129,10 @@ func remoteQuery[A, R any](ctx context.Context, e *Engine, sid uint64, op string
 	if err != nil {
 		return zero, false, err
 	}
+	// 挨个节点问的时间加起来有个上限（每个节点自己也要先对齐，见 handleRead），集群真的选不出主节点时
+	// 请求不至于一直挂着。
+	ctx, cancel := context.WithTimeout(ctx, remoteReadWait)
+	defer cancel()
 	var last error
 	for _, addr := range e.m.Candidates(ctx, sid) {
 		data, err := e.m.Request(ctx, addr, http.MethodPost, "/v1/store/read", body)
@@ -453,6 +462,9 @@ func init() {
 	register("ListVolumes", func(r *shard.Reader, _ *struct{}) ([]model.Volume, bool, error) {
 		list, err := root.ListVolumes(r)
 		return list, true, err
+	})
+	register("GetVolume", func(r *shard.Reader, a *NameArgs) (model.Volume, bool, error) {
+		return root.GetVolume(r, a.ID)
 	})
 	register("GetUploadIndex", func(r *shard.Reader, a *NameArgs) (root.UploadIndex, bool, error) {
 		return root.GetUploadIndex(r, a.ID)
