@@ -1078,7 +1078,12 @@ func TestTeamPermissions(t *testing.T) {
 	const users, groups = "/api/v1/users", "/api/v1/groups"
 
 	en.do(http.MethodGet, "/api/v1/users", tok, nil).want(t, http.StatusOK, nil)
-
+	// 还没有用户组的时候列出来是空数组 []，不是 null：页面按数组读它。
+	var none []store.UserGroup
+	en.do(http.MethodGet, groups, tok, nil).want(t, http.StatusOK, &none)
+	if none == nil {
+		t.Fatal("没有用户组时应该回空数组 []，不该回 null")
+	}
 	for _, name := range []string{"team", "secret"} {
 		en.do(http.MethodPost, "/api/v1/buckets", tok, map[string]string{"name": name}).want(t, http.StatusOK, nil)
 	}

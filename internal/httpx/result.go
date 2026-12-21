@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
@@ -52,9 +53,45 @@ func AsError(err error) *Error {
 	return Internal(err)
 }
 
-// OK 输出成功响应。
+// OK 输出成功响应。列表为空时输出 []，不输出 null。
 func OK(c *gin.Context, data any) {
-	c.JSON(http.StatusOK, R{Code: http.StatusOK, Data: data, Msg: Translate(Lang(c), "操作成功")})
+	c.JSON(http.StatusOK, R{Code: http.StatusOK, Data: nonNil(data), Msg: Translate(Lang(c), "操作成功")})
+}
+
+// nonNil 把 nil 切片换成同类型的空切片：最外层的切片，以及结构体各个字段上的切片
+// （分页响应的 rows 就是这样放的）。data 本身是 nil 的照旧输出 null。
+func nonNil(data any) any {
+	v := reflect.ValueOf(data)
+	switch v.Kind() {
+	case reflect.Slice:
+		if v.IsNil() {
+			return reflect.MakeSlice(v.Type(), 0, 0).Interface()
+		}
+	case reflect.Struct:
+		out := reflect.New(v.Type()).Elem()
+		out.Set(v)
+		for i := 0; i < out.NumField(); i++ {
+			if f := out.Field(i); f.CanSet() {
+				out.Field(i).Set(emptyIfNil(f))
+			}
+		}
+		return out.Interface()
+	}
+	return data
+}
+
+// emptyIfNil 返回 f 的值；是 nil 切片（直接放的，或者放在 any 里的）就换成空切片。
+func emptyIfNil(f reflect.Value) reflect.Value {
+	if f.Kind() == reflect.Interface {
+		if f.IsNil() {
+			return f
+		}
+		f = f.Elem()
+	}
+	if f.Kind() == reflect.Slice && f.IsNil() {
+		return reflect.MakeSlice(f.Type(), 0, 0)
+	}
+	return f
 }
 
 // Fail 输出失败响应并终止后续处理。文案按请求的语言给出（见 i18n.go）。
@@ -80,11 +117,14 @@ type PageVO struct {
 	Rows  any   `json:"rows"`
 }
 
-// NewPage 由总数、每页条数与当前页数据组装分页响应。
+// NewPage 由总数、每页条数与当前页数据组装分页响应。rows 为空时输出 []。
 func NewPage(total int64, pageSize int, rows any) PageVO {
 	pages := int64(0)
 	if pageSize > 0 {
 		pages = (total + int64(pageSize) - 1) / int64(pageSize)
+	}
+	if v := reflect.ValueOf(rows); rows == nil || (v.Kind() == reflect.Slice && v.IsNil()) {
+		rows = []any{}
 	}
 	return PageVO{Total: total, Pages: pages, Rows: rows}
 }

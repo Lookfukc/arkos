@@ -36,7 +36,7 @@ const Groups: React.FC = () => {
     setLoading(true);
     try {
       const res = await groupService.list();
-      if (res?.code === 200 && Array.isArray(res.data)) setRows(res.data);
+      if (res?.code === 200) setRows(Array.isArray(res.data) ? res.data : []);
       else if (res) messageApi.error(res.msg || t("读取用户组失败"));
     } finally {
       setLoading(false);

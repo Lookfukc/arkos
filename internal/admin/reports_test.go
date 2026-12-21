@@ -84,8 +84,9 @@ func TestReportsTraffic(t *testing.T) {
 	if vo.From != today || vo.To != today || vo.Step != "hour" || len(vo.Series) != 24 {
 		t.Fatalf("不给时间范围应该是今天、按小时出 24 格：from=%s to=%s step=%s 格数=%d", vo.From, vo.To, vo.Step, len(vo.Series))
 	}
-	if first := vo.Series[0]; first.Time.Format(reportDayLayout) != today || first.Time.Hour() != 0 || len(first.Label) != 11 {
-		t.Fatalf("第一格应该是今天 0 点：%+v", first)
+	// 只查今天：横轴只写时刻，不带日期
+	if first := vo.Series[0]; first.Time.Format(reportDayLayout) != today || first.Time.Hour() != 0 || first.Label != "00:00" || vo.Series[13].Label != "13:00" {
+		t.Fatalf("第一格应该是今天 0 点、标签只写时刻：%+v %+v", first, vo.Series[13])
 	}
 	if vo.Totals.IngressBytes != 1000 || vo.Totals.EgressBytes != 1000 || vo.Totals.Requests != 3 {
 		t.Fatalf("合计应该是上传 1000 字节、下载 1000 字节、3 个请求：得到 %+v", vo.Totals)
@@ -121,11 +122,14 @@ func TestReportsTraffic(t *testing.T) {
 		t.Fatalf("HeadObject 不该有流量：%+v", o)
 	}
 
-	// 昨天没有请求：24 格都是 0，没有峰值。
+	// 昨天没有请求：24 格都是 0，没有峰值；不是今天的范围，标签要带日期。
 	yesterday := time.Now().AddDate(0, 0, -1).Format(reportDayLayout)
 	vo = waitReports(t, en, tok, "?from="+yesterday+"&to="+yesterday, 0)
 	if vo.Totals.Requests != 0 || vo.Peak != nil || len(vo.Series) != 24 || vo.Buckets[0].Requests != 0 {
 		t.Fatalf("昨天应该是空的：合计 %+v，峰值 %+v，桶 %+v", vo.Totals, vo.Peak, vo.Buckets)
+	}
+	if l := vo.Series[5].Label; l != time.Now().AddDate(0, 0, -1).Format(reportShortLayout)+" 05:00" {
+		t.Fatalf("查昨天的时候标签应该带日期（月-日 时:00），得到 %q", l)
 	}
 	// 三天以上的范围按天出点。
 	before := time.Now().AddDate(0, 0, -2).Format(reportDayLayout)

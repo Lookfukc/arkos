@@ -124,11 +124,16 @@ func (s *Server) reports(c *gin.Context) {
 		step, slot = "hour", time.Hour
 	}
 	series := make([]reportPoint, int(until.Sub(dayStart)/slot))
+	// 只查今天的时候，横轴上只写时刻；别的范围都带上日期
+	hourLayout := "01-02 15:00"
+	if from == to && from == now.Format(reportDayLayout) {
+		hourLayout = "15:00"
+	}
 	for i := range series {
 		t := dayStart.Add(time.Duration(i) * slot)
 		series[i] = reportPoint{Time: t, Label: t.Format(reportShortLayout)}
 		if step == "hour" {
-			series[i].Label = t.Format("01-02 15:00")
+			series[i].Label = t.Format(hourLayout)
 		}
 	}
 	// 一条按小时的记录落在趋势的第几格；不在这段时间里的是 -1
