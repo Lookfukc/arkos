@@ -10,7 +10,7 @@ import (
 	"arkos/internal/store"
 )
 
-// 这个文件是「报表」页的数据：一段时间里的流量和请求量（趋势、按存储桶、按操作），外加登录和管理操作的次数。
+// 这个文件是「报表」页的数据：一段时间里的流量和请求量（趋势、按存储桶、按操作）。
 
 const (
 	reportDayLayout   = "2006-01-02"
@@ -56,26 +56,22 @@ type reportTotals struct {
 	IngressBytes int64 `json:"ingressBytes"`
 	EgressBytes  int64 `json:"egressBytes"`
 	Requests     int64 `json:"requests"`
-	Logins       int64 `json:"logins"`
-	LoginFailed  int64 `json:"loginFailed"`
 }
 
 // reportVO 是报表页的数据。From、To 是服务器本地日历天，两头都含。
 type reportVO struct {
-	From    string              `json:"from"`
-	To      string              `json:"to"`
-	Step    string              `json:"step"`   // hour 或 day
-	Series  []reportPoint       `json:"series"` // From 到 To 每一格都有，没有流量的格子是 0
-	Totals  reportTotals        `json:"totals"`
-	Peak    *reportPoint        `json:"peak"`    // 请求最多的一格；这段时间没有请求时为 null
-	Buckets []reportBucket      `json:"buckets"` // 按请求数从多到少
-	Ops     []reportOp          `json:"ops"`     // 按请求数从多到少
-	Logins  []store.LoginCount  `json:"logins"`  // 有登录的日子
-	Actions []store.ActionCount `json:"actions"` // 管理口的操作，按次数从多到少
+	From    string         `json:"from"`
+	To      string         `json:"to"`
+	Step    string         `json:"step"`   // hour 或 day
+	Series  []reportPoint  `json:"series"` // From 到 To 每一格都有，没有流量的格子是 0
+	Totals  reportTotals   `json:"totals"`
+	Peak    *reportPoint   `json:"peak"`    // 请求最多的一格；这段时间没有请求时为 null
+	Buckets []reportBucket `json:"buckets"` // 按请求数从多到少
+	Ops     []reportOp     `json:"ops"`     // 按请求数从多到少
 }
 
 // reports 给报表页一段时间的数据：?from=YYYY-MM-DD&to=YYYY-MM-DD，不给就是今天。
-// 超级管理员看全站；普通用户只看得到自己有权限的存储桶，登录和管理操作只数自己的。
+// 超级管理员看全站；普通用户只看得到自己有权限的存储桶。
 // 按存储桶、按操作的明细是每个请求记一笔得来的；趋势和合计超级管理员取自按小时的总量。
 func (s *Server) reports(c *gin.Context) {
 	ctx := c.Request.Context()
@@ -102,11 +98,9 @@ func (s *Server) reports(c *gin.Context) {
 	}
 
 	me := currentAdmin(c)
-	var who int64
 	var grants []store.Grant
 	visible := map[string]bool{}
 	if !me.IsSuperAdmin() {
-		who = me.ID
 		if grants, err = s.effectiveGrants(ctx, me); err != nil {
 			s.fail(c, err)
 			return
@@ -260,25 +254,11 @@ func (s *Server) reports(c *gin.Context) {
 	vo := reportVO{
 		From: dayStart.Format(reportDayLayout), To: dayEnd.Format(reportDayLayout), Step: step,
 		Series: series, Peak: peak, Buckets: rows, Ops: ops,
-		Logins: []store.LoginCount{}, Actions: []store.ActionCount{},
 	}
 	for _, p := range series {
 		vo.Totals.IngressBytes += p.IngressBytes
 		vo.Totals.EgressBytes += p.EgressBytes
 		vo.Totals.Requests += p.Requests
-	}
-	_, offset := now.Zone()
-	if vo.Logins, err = s.e.Meta.CountLogins(ctx, who, dayStart, until, offset); err != nil {
-		s.fail(c, err)
-		return
-	}
-	for _, d := range vo.Logins {
-		vo.Totals.Logins += d.Total
-		vo.Totals.LoginFailed += d.Failed
-	}
-	if vo.Actions, err = s.e.Meta.CountActions(ctx, who, dayStart, until); err != nil {
-		s.fail(c, err)
-		return
 	}
 	httpx.OK(c, vo)
 }

@@ -30,20 +30,6 @@ export interface ReportOp {
   egressBytes: number;
 }
 
-/** 有登录的一天 */
-export interface ReportLogin {
-  /** YYYY-MM-DD */
-  day: string;
-  total: number;
-  failed: number;
-}
-
-export interface ReportAction {
-  /** 管理口的操作代码 */
-  action: string;
-  count: number;
-}
-
 export interface Report {
   from: string;
   to: string;
@@ -55,8 +41,6 @@ export interface Report {
     ingressBytes: number;
     egressBytes: number;
     requests: number;
-    logins: number;
-    loginFailed: number;
   };
   /** 请求最多的一格；这段时间没有请求时是 null */
   peak: ReportPoint | null;
@@ -64,10 +48,6 @@ export interface Report {
   buckets: ReportBucket[];
   /** 按请求数从多到少 */
   ops: ReportOp[];
-  /** 有登录的日子，按日期升序 */
-  logins: ReportLogin[];
-  /** 管理口的操作，按次数从多到少 */
-  actions: ReportAction[];
 }
 
 const reportService = {

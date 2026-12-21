@@ -50,15 +50,6 @@ func sumSeries(vo reportVO) int64 {
 	return n
 }
 
-// sumActions 是管理操作各条记录的次数加起来。
-func sumActions(vo reportVO) int64 {
-	var n int64
-	for _, a := range vo.Actions {
-		n += a.Count
-	}
-	return n
-}
-
 // 报表把一段时间里的流量按趋势、按存储桶、按操作分开，合计和明细对得上。
 func TestReportsTraffic(t *testing.T) {
 	en := newEnv(t)
@@ -96,8 +87,8 @@ func TestReportsTraffic(t *testing.T) {
 	if first := vo.Series[0]; first.Time.Format(reportDayLayout) != today || first.Time.Hour() != 0 || len(first.Label) != 11 {
 		t.Fatalf("第一格应该是今天 0 点：%+v", first)
 	}
-	if vo.Totals.IngressBytes != 1000 || vo.Totals.EgressBytes != 1000 || vo.Totals.Requests != 3 || vo.Totals.Logins < 1 || vo.Totals.LoginFailed != 0 {
-		t.Fatalf("合计应该是上传 1000 字节、下载 1000 字节、3 个请求，登录至少 1 次且没有失败：得到 %+v", vo.Totals)
+	if vo.Totals.IngressBytes != 1000 || vo.Totals.EgressBytes != 1000 || vo.Totals.Requests != 3 {
+		t.Fatalf("合计应该是上传 1000 字节、下载 1000 字节、3 个请求：得到 %+v", vo.Totals)
 	}
 	if n := sumSeries(vo); n != 3 {
 		t.Fatalf("趋势各格加起来应该是 3 个请求，得到 %d", n)
@@ -192,13 +183,6 @@ func TestReportsOnlyShowsOwnBuckets(t *testing.T) {
 	if len(mineVO.Buckets) != 1 || len(mineVO.Ops) != 2 {
 		t.Fatalf("dev 只应该看到 team 一个桶、两种操作：桶 %+v，操作 %+v", mineVO.Buckets, mineVO.Ops)
 	}
-	if mineVO.Totals.Logins < 2 || mineVO.Totals.LoginFailed != 0 {
-		t.Fatalf("dev 今天至少登录了两次、没有失败： %+v", mineVO.Totals)
-	}
-	if sumActions(mineVO) < 1 {
-		t.Fatalf("dev 建过一把密钥，操作记录里应该有：%+v", mineVO.Actions)
-	}
-
 	all := waitReports(t, en, tok, "", 4)
 	if all.Totals.Requests != 4 || sumSeries(all) != 4 || len(all.Buckets) != 2 {
 		t.Fatalf("超级管理员应该看到全部 4 个请求、两个桶：合计 %+v，桶 %+v", all.Totals, all.Buckets)
@@ -209,10 +193,6 @@ func TestReportsOnlyShowsOwnBuckets(t *testing.T) {
 	if b := reportBucketByName(all, "team"); b.Requests != 2 || b.Partial {
 		t.Fatalf("team 这一行不对：%+v", b)
 	}
-	if all.Totals.Logins < mineVO.Totals.Logins {
-		t.Fatalf("超级管理员的登录次数不应该少于 dev 的：全站 %d，dev %d", all.Totals.Logins, mineVO.Totals.Logins)
-	}
-
 	// 把时间范围拉长，dev 还是看不到 secret。
 	weekAgo := time.Now().AddDate(0, 0, -6).Format(reportDayLayout)
 	mineVO = waitReports(t, en, dt, "?from="+weekAgo, 2)

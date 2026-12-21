@@ -517,12 +517,4 @@ func init() {
 		list, err := root.QueryTrafficDetail(r, a.Since)
 		return list, true, err
 	})
-	register("CountLogins", func(r *shard.Reader, a *countArgs) ([]model.LoginCount, bool, error) {
-		list, err := root.CountLogins(r, a.ID, a.From, a.Until, a.Offset)
-		return list, true, err
-	})
-	register("CountActions", func(r *shard.Reader, a *countArgs) ([]model.ActionCount, bool, error) {
-		list, err := root.CountActions(r, a.ID, a.From, a.Until)
-		return list, true, err
-	})
 }

@@ -284,16 +284,3 @@ type TrafficDetail struct {
 	EgressBytes  int64  `json:"egressBytes"`
 	Requests     int64  `json:"requests"`
 }
-
-// LoginCount 是某一天的登录次数：Total 含失败的，Failed 是其中失败的。
-type LoginCount struct {
-	Day    string `json:"day"` // 2006-01-02
-	Total  int64  `json:"total"`
-	Failed int64  `json:"failed"`
-}
-
-// ActionCount 是管理口的某个操作在一段时间里出现的次数。
-type ActionCount struct {
-	Action string `json:"action"`
-	Count  int64  `json:"count"`
-}

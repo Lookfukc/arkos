@@ -1,4 +1,4 @@
-import { Button, Card, Col, DatePicker, Dropdown, Empty, Row, Segmented, Space, Table, Tag, message } from "antd";
+import { Button, Card, Col, DatePicker, Dropdown, Empty, Row, Segmented, Space, Table, Tag, Tooltip, message } from "antd";
 import {
   DownloadOutlined,
   FileExcelOutlined,
@@ -13,7 +13,15 @@ import EChart, { type EChartHandle } from "@/components/EChart";
 import { useI18n } from "@/contexts/I18nContext";
 import { useThemeContext } from "@/contexts/ThemeContext";
 import { formatSize } from "@/utils/formatSize";
-import { composeReportImage, exportReportExcel, saveBlob, type ChartImage } from "@/utils/reportExport";
+import {
+  bucketSheet,
+  composeReportImage,
+  exportReportExcel,
+  exportSheetExcel,
+  opSheet,
+  saveBlob,
+  type ChartImage,
+} from "@/utils/reportExport";
 import "../console.scss";
 
 const DAY = "YYYY-MM-DD";
@@ -44,7 +52,6 @@ const Reports: React.FC = () => {
   const requestRef = useRef<EChartHandle>(null);
   const bucketRef = useRef<EChartHandle>(null);
   const opRef = useRef<EChartHandle>(null);
-  const loginRef = useRef<EChartHandle>(null);
 
   // 今天不传日期，按服务器的日历算；其余按浏览器这里的今天往前数
   const query = useMemo<{ from?: string; to?: string } | null>(() => {
@@ -89,11 +96,11 @@ const Reports: React.FC = () => {
     textStyle: { color: isDark ? "#f4f4f5" : "#101828", fontSize: 12 },
   };
   const pageBg = isDark ? "#18191e" : "#ffffff";
+  const exportColors = { bg: pageBg, text: isDark ? "#f4f4f5" : "#101828", sub: axisColor };
 
   const series = data?.series ?? [];
   const buckets = data?.buckets ?? [];
   const ops = data?.ops ?? [];
-  const logins = data?.logins ?? [];
   const hasTraffic = series.some((p) => p.ingressBytes > 0 || p.egressBytes > 0);
 
   const trafficOption = useMemo<EChartsOption>(() => {
@@ -191,6 +198,8 @@ const Reports: React.FC = () => {
   const metricOf = (b: ReportBucket) =>
     metric === "requests" ? b.requests : metric === "ingressBytes" ? b.ingressBytes : b.egressBytes;
   const fmtMetric = (v: number) => (metric === "requests" ? v.toLocaleString(locale) : formatSize(v));
+  const metricLabel =
+    metric === "requests" ? t("reports.metricRequests") : metric === "ingressBytes" ? t("reports.metricUpload") : t("reports.metricDownload");
 
   const bucketOption = useMemo<EChartsOption>(() => {
     // 横向柱状图从下往上画，倒过来让排第一的在最上面
@@ -274,53 +283,20 @@ const Reports: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ops, axisColor, isDark, locale]);
 
-  const loginOption = useMemo<EChartsOption>(() => {
-    return {
-      tooltip: { trigger: "axis", ...tooltipBase },
-      legend: {
-        top: 0,
-        right: 0,
-        textStyle: { color: axisColor, fontSize: 12 },
-        itemWidth: 12,
-        itemHeight: 8,
-      },
-      grid: { top: 32, left: 12, right: 12, bottom: 8, containLabel: true },
-      xAxis: {
-        type: "category",
-        data: logins.map((l) => l.day),
-        axisLine: { lineStyle: { color: splitLineColor } },
-        axisLabel: { color: axisColor, fontSize: 11, hideOverlap: true },
-      },
-      yAxis: {
-        type: "value",
-        minInterval: 1,
-        splitLine: { lineStyle: { color: splitLineColor } },
-        axisLabel: { color: axisColor, fontSize: 11 },
-      },
-      series: [
-        {
-          name: t("reports.logins"),
-          type: "bar",
-          stack: "login",
-          barMaxWidth: 26,
-          data: logins.map((l) => l.total - l.failed),
-          itemStyle: { color: "#6366f1" },
-        },
-        {
-          name: t("reports.loginFailed"),
-          type: "bar",
-          stack: "login",
-          data: logins.map((l) => l.failed),
-          itemStyle: { color: "#f43f5e", borderRadius: [3, 3, 0, 0] },
-        },
-      ],
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [logins, axisColor, splitLineColor, isDark, t]);
-
   const num = (v: number) => v.toLocaleString(locale);
   const fileBase = data ? `arkos-report-${data.from.replace(/-/g, "")}-${data.to.replace(/-/g, "")}` : "arkos-report";
+  // 图下面的说明行：时间范围在前，每张图再带一两个自己的数
+  const periodLine = data ? `${t("reports.period")}: ${data.from} ~ ${data.to}` : "";
+  const requestSummary = data
+    ? data.peak
+      ? `${t("reports.requests")}: ${num(data.totals.requests)}    ${t("reports.peak")}: ${t("reports.peakAt", { n: data.peak.requests, time: data.peak.label })}`
+      : `${t("reports.requests")}: ${num(data.totals.requests)}`
+    : "";
+  const trafficSummary = data
+    ? `${t("reports.uploadTraffic")}: ${formatSize(data.totals.ingressBytes)}    ${t("reports.downloadTraffic")}: ${formatSize(data.totals.egressBytes)}`
+    : "";
 
+  /** 整份报表存成一张长图：四张图连同标题、时间范围和合计 */
   const exportImage = async () => {
     if (!data) return;
     const take = (title: string, ref: React.RefObject<EChartHandle | null>): ChartImage | null => {
@@ -332,7 +308,6 @@ const Reports: React.FC = () => {
       take(t("reports.requestVolume"), requestRef),
       take(t("reports.bucketRank"), bucketRef),
       take(t("reports.opDist"), opRef),
-      take(t("reports.loginChart"), loginRef),
     ].filter((c): c is ChartImage => c !== null);
     if (!charts.length) return;
     setExporting(true);
@@ -340,17 +315,10 @@ const Reports: React.FC = () => {
       const blob = await composeReportImage(
         {
           title: t("reports.imageTitle"),
-          lines: [
-            `${t("reports.period")}: ${data.from} ~ ${data.to}`,
-            `${t("reports.uploadTraffic")}: ${formatSize(data.totals.ingressBytes)}    ${t("reports.downloadTraffic")}: ${formatSize(data.totals.egressBytes)}`,
-            data.peak
-              ? `${t("reports.requests")}: ${num(data.totals.requests)}    ${t("reports.peak")}: ${t("reports.peakAt", { n: data.peak.requests, time: data.peak.label })}`
-              : `${t("reports.requests")}: ${num(data.totals.requests)}`,
-            `${t("reports.logins")}: ${num(data.totals.logins)}    ${t("reports.loginFailed")}: ${num(data.totals.loginFailed)}`,
-          ],
+          lines: [periodLine, trafficSummary, requestSummary],
         },
         charts,
-        { bg: pageBg, text: isDark ? "#f4f4f5" : "#101828", sub: axisColor },
+        exportColors,
       );
       saveBlob(blob, `${fileBase}.png`);
     } catch {
@@ -360,6 +328,7 @@ const Reports: React.FC = () => {
     }
   };
 
+  /** 整份报表存成一个 Excel */
   const exportExcel = () => {
     if (!data) return;
     try {
@@ -369,6 +338,52 @@ const Reports: React.FC = () => {
     }
   };
 
+  /** 单独下载一张图：标题、时间范围、一两行说明，加上这张图 */
+  const saveChart = async (title: string, ref: React.RefObject<EChartHandle | null>, slug: string, lines: string[]) => {
+    const url = ref.current?.getImage({ backgroundColor: pageBg });
+    if (!url) {
+      message.error(t("reports.exportFailed"));
+      return;
+    }
+    setExporting(true);
+    try {
+      const blob = await composeReportImage({ title: t("reports.imageTitle"), lines: [periodLine, ...lines] }, [{ title, url }], exportColors);
+      saveBlob(blob, `${fileBase}-${slug}.png`);
+    } catch {
+      message.error(t("reports.exportFailed"));
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  /** 单独下载一张明细表：Excel 里只有这一个工作表 */
+  const saveTable = (kind: "buckets" | "ops") => {
+    if (!data) return;
+    try {
+      exportSheetExcel(
+        kind === "buckets" ? bucketSheet(data, t) : opSheet(data, t),
+        t(kind === "buckets" ? "reports.bucketTable" : "reports.opTable"),
+        `${fileBase}-${kind}.xlsx`,
+      );
+    } catch {
+      message.error(t("reports.exportFailed"));
+    }
+  };
+
+  // 放在每张卡片右上角的下载按钮：图存成 PNG，表存成 Excel
+  const downloadBtn = (chart: boolean, disabled: boolean, onClick: () => void) => (
+    <Tooltip title={chart ? t("reports.downloadChart") : t("reports.downloadTable")}>
+      <Button
+        type="text"
+        size="small"
+        aria-label={chart ? t("reports.downloadChart") : t("reports.downloadTable")}
+        icon={chart ? <FileImageOutlined /> : <FileExcelOutlined />}
+        disabled={disabled || exporting}
+        onClick={onClick}
+      />
+    </Tooltip>
+  );
+
   const tiles: { label: string; value: string; sub?: string }[] = [
     { label: t("reports.uploadTraffic"), value: data ? formatSize(data.totals.ingressBytes) : "—" },
     { label: t("reports.downloadTraffic"), value: data ? formatSize(data.totals.egressBytes) : "—" },
@@ -376,11 +391,6 @@ const Reports: React.FC = () => {
       label: t("reports.requests"),
       value: data ? num(data.totals.requests) : "—",
       sub: data?.peak ? t("reports.peakAt", { n: data.peak.requests, time: data.peak.label }) : undefined,
-    },
-    {
-      label: t("reports.logins"),
-      value: data ? num(data.totals.logins) : "—",
-      sub: data ? t("reports.loginFailedOf", { n: data.totals.loginFailed }) : undefined,
     },
   ];
 
@@ -446,7 +456,15 @@ const Reports: React.FC = () => {
 
       <Row gutter={[14, 14]}>
         <Col xs={24} lg={14}>
-          <Card title={t("reports.trafficTrend")} size="small" loading={loading && !data} style={{ marginBottom: 14 }}>
+          <Card
+            title={t("reports.trafficTrend")}
+            size="small"
+            loading={loading && !data}
+            style={{ marginBottom: 14 }}
+            extra={downloadBtn(true, !data || !hasTraffic, () =>
+              void saveChart(t("reports.trafficTrend"), trafficRef, "traffic", [trafficSummary]),
+            )}
+          >
             {hasTraffic || !data ? (
               <EChart ref={trafficRef} option={trafficOption} height={250} />
             ) : (
@@ -455,7 +473,14 @@ const Reports: React.FC = () => {
           </Card>
         </Col>
         <Col xs={24} lg={10}>
-          <Card title={t("reports.requestVolume")} size="small" loading={loading && !data} style={{ marginBottom: 14 }}>
+          <Card
+            title={t("reports.requestVolume")}
+            size="small"
+            loading={loading && !data}
+            extra={downloadBtn(true, !data, () =>
+              void saveChart(t("reports.requestVolume"), requestRef, "requests", [requestSummary]),
+            )}
+          >
             <EChart ref={requestRef} option={requestOption} height={250} />
           </Card>
         </Col>
@@ -468,16 +493,21 @@ const Reports: React.FC = () => {
             size="small"
             loading={loading && !data}
             extra={
-              <Segmented
-                size="small"
-                value={metric}
-                onChange={(v) => setMetric(v as Metric)}
-                options={[
-                  { label: t("reports.metricRequests"), value: "requests" },
-                  { label: t("reports.metricUpload"), value: "ingressBytes" },
-                  { label: t("reports.metricDownload"), value: "egressBytes" },
-                ]}
-              />
+              <Space size={4}>
+                <Segmented
+                  size="small"
+                  value={metric}
+                  onChange={(v) => setMetric(v as Metric)}
+                  options={[
+                    { label: t("reports.metricRequests"), value: "requests" },
+                    { label: t("reports.metricUpload"), value: "ingressBytes" },
+                    { label: t("reports.metricDownload"), value: "egressBytes" },
+                  ]}
+                />
+                {downloadBtn(true, !buckets.length, () =>
+                  void saveChart(t("reports.bucketRank"), bucketRef, "buckets", [`${t("reports.metric")}: ${metricLabel}`]),
+                )}
+              </Space>
             }
           >
             {buckets.length ? (
@@ -488,7 +518,12 @@ const Reports: React.FC = () => {
           </Card>
         </Col>
         <Col xs={24} lg={12}>
-          <Card title={t("reports.opDist")} size="small" loading={loading && !data}>
+          <Card
+            title={t("reports.opDist")}
+            size="small"
+            loading={loading && !data}
+            extra={downloadBtn(true, !ops.length, () => void saveChart(t("reports.opDist"), opRef, "ops", [requestSummary]))}
+          >
             {ops.length ? (
               <EChart ref={opRef} option={opOption} height={270} />
             ) : (
@@ -498,22 +533,16 @@ const Reports: React.FC = () => {
         </Col>
       </Row>
 
-      <Row gutter={[14, 14]} style={{ marginBottom: 14 }}>
-        <Col xs={24}>
-          <Card title={t("reports.loginChart")} size="small" loading={loading && !data}>
-            {logins.length ? (
-              <EChart ref={loginRef} option={loginOption} height={220} />
-            ) : (
-              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t("reports.noData")} style={{ margin: "48px 0" }} />
-            )}
-          </Card>
-        </Col>
-      </Row>
-
       {/* 明细表两列排：1280 宽的窗口里每张表也有 490 左右，操作名不会被截断 */}
       <Row gutter={[14, 14]}>
         <Col xs={24} lg={12}>
-          <Card title={t("reports.bucketTable")} size="small" loading={loading && !data} style={{ marginBottom: 14 }}>
+          <Card
+            title={t("reports.bucketTable")}
+            size="small"
+            loading={loading && !data}
+            style={{ marginBottom: 14 }}
+            extra={downloadBtn(false, !buckets.length, () => saveTable("buckets"))}
+          >
             <Table
               rowKey="name"
               size="small"
@@ -542,30 +571,12 @@ const Reports: React.FC = () => {
           </Card>
         </Col>
         <Col xs={24} lg={12}>
-          <Card title={t("reports.loginTable")} size="small" loading={loading && !data} style={{ marginBottom: 14 }}>
-            <Table
-              rowKey="day"
-              size="small"
-              dataSource={logins}
-              pagination={logins.length > 8 ? { pageSize: 8, hideOnSinglePage: true } : false}
-              columns={[
-                { title: t("reports.day"), dataIndex: "day" },
-                { title: t("reports.logins"), dataIndex: "total", align: "right", render: (v: number) => num(v) },
-                {
-                  title: t("reports.loginFailed"),
-                  dataIndex: "failed",
-                  align: "right",
-                  render: (v: number) => (v > 0 ? <span style={{ color: "#ef4444" }}>{num(v)}</span> : "0"),
-                },
-              ]}
-            />
-          </Card>
-        </Col>
-      </Row>
-
-      <Row gutter={[14, 14]}>
-        <Col xs={24} lg={12}>
-          <Card title={t("reports.opTable")} size="small" loading={loading && !data}>
+          <Card
+            title={t("reports.opTable")}
+            size="small"
+            loading={loading && !data}
+            extra={downloadBtn(false, !ops.length, () => saveTable("ops"))}
+          >
             <Table
               rowKey="op"
               size="small"
@@ -576,20 +587,6 @@ const Reports: React.FC = () => {
                 { title: t("reports.requests"), dataIndex: "requests", align: "right", render: (v: number) => num(v) },
                 { title: t("reports.uploadTraffic"), dataIndex: "ingressBytes", align: "right", render: (v: number) => formatSize(v) },
                 { title: t("reports.downloadTraffic"), dataIndex: "egressBytes", align: "right", render: (v: number) => formatSize(v) },
-              ]}
-            />
-          </Card>
-        </Col>
-        <Col xs={24} lg={12}>
-          <Card title={t("reports.adminTable")} size="small" loading={loading && !data}>
-            <Table
-              rowKey="action"
-              size="small"
-              dataSource={data?.actions ?? []}
-              pagination={{ pageSize: 10, hideOnSinglePage: true }}
-              columns={[
-                { title: t("common.actions"), dataIndex: "action" },
-                { title: t("reports.count"), dataIndex: "count", align: "right", render: (v: number) => num(v) },
               ]}
             />
           </Card>

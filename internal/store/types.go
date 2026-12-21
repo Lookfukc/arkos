@@ -27,8 +27,6 @@ type (
 	Page[T any]   = model.Page[T]
 	TrafficBucket = model.TrafficBucket
 	TrafficDetail = model.TrafficDetail
-	LoginCount    = model.LoginCount
-	ActionCount   = model.ActionCount
 	ListResult    = model.ListResult
 	S3Error       = model.S3Error
 	QuotaError    = model.QuotaError
@@ -121,13 +119,6 @@ type VolumeView struct {
 	Length int64 `json:"length"` // 这一份现在有多长
 }
 
-// countArgs 是数日志的参数：ID 为 0 数所有人的，否则只数这个人的；时间范围是 [From, Until)。
-type countArgs struct {
-	ID          int64
-	From, Until time.Time
-	Offset      int
-}
-
 // Meta 是元数据的读写口。上层（S3 接口、管理接口）只认这个接口，不碰 Raft，也不碰卷。
 //
 // 写在哪台节点上调用都行：命令会被送到对应分区的主节点上；读之前自动对齐，调用方不用关心自己在哪个节点上。
@@ -197,12 +188,10 @@ type Meta interface {
 	DeleteSetting(ctx context.Context, key string) error
 	TouchKey(ctx context.Context, accessKey string, t time.Time) error
 	// RecordTraffic 把一次 S3 请求的字节数记到「这个小时」和「这个小时的这个桶的这种操作」两处。
-	// 查流量都只看 since（CountLogs 是 from 含、until 不含）之后的记录；offset 是分天用的时区相对 UTC 的秒数。
+	// 查流量都只看 since 之后的记录。
 	RecordTraffic(ctx context.Context, at time.Time, bucket, op string, ingressBytes, egressBytes int64) error
 	QueryTraffic(ctx context.Context, since time.Time) ([]TrafficBucket, error)
 	QueryTrafficDetail(ctx context.Context, since time.Time) ([]TrafficDetail, error)
-	CountLogins(ctx context.Context, adminID int64, from, until time.Time, offset int) ([]LoginCount, error)
-	CountActions(ctx context.Context, adminID int64, from, until time.Time) ([]ActionCount, error)
 	UpsertNode(ctx context.Context, n Node) error
 	GetNode(ctx context.Context, id string) (Node, error)
 	ListNodes(ctx context.Context) ([]Node, error)

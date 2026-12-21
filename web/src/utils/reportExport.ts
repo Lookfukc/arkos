@@ -99,7 +99,47 @@ function sheet(rows: Cell[][], widths: number[]): XLSX.WorkSheet {
 /** 字节数两列并排：一列原样（拿去算），一列带单位（给人看） */
 const bytesPair = (n: number): Cell[] => [n, formatSize(n)];
 
-/** 把报表整理成一个工作簿：概览、趋势、各存储桶、S3 操作、登录、管理口操作各一张表 */
+/** 趋势那张表：每一格时间的上传、下载和请求数 */
+export function trendSheet(r: Report, t: Text): XLSX.WorkSheet {
+  return sheet(
+    [
+      [t("reports.time"), t("reports.ingressBytes"), t("reports.uploadTraffic"), t("reports.egressBytes"), t("reports.downloadTraffic"), t("reports.requests")],
+      ...r.series.map((p): Cell[] => [p.label, ...bytesPair(p.ingressBytes), ...bytesPair(p.egressBytes), p.requests]),
+    ],
+    [16, 18, 16, 18, 16, 12],
+  );
+}
+
+/** 各存储桶那张表：这段时间的流量，和它现在的对象数、占用 */
+export function bucketSheet(r: Report, t: Text): XLSX.WorkSheet {
+  return sheet(
+    [
+      [t("nav.buckets"), t("reports.requests"), t("reports.ingressBytes"), t("reports.uploadTraffic"), t("reports.egressBytes"), t("reports.downloadTraffic"), t("overview.objectCount"), t("reports.sizeBytes"), t("reports.size")],
+      ...r.buckets.map((b): Cell[] => [
+        b.name + (b.partial ? ` (${t("只统计你有权限查看的部分")})` : ""),
+        b.requests,
+        ...bytesPair(b.ingressBytes),
+        ...bytesPair(b.egressBytes),
+        b.objects,
+        ...bytesPair(b.size),
+      ]),
+    ],
+    [28, 12, 18, 16, 18, 16, 12, 18, 14],
+  );
+}
+
+/** S3 操作那张表 */
+export function opSheet(r: Report, t: Text): XLSX.WorkSheet {
+  return sheet(
+    [
+      [t("reports.opTable"), t("reports.requests"), t("reports.ingressBytes"), t("reports.egressBytes")],
+      ...r.ops.map((o): Cell[] => [o.op, o.requests, o.ingressBytes, o.egressBytes]),
+    ],
+    [26, 12, 18, 18],
+  );
+}
+
+/** 把报表整理成一个工作簿：概览、趋势、各存储桶、S3 操作各一张表 */
 export function buildReportWorkbook(r: Report, t: Text): XLSX.WorkBook {
   const wb = XLSX.utils.book_new();
   const peak = r.peak;
@@ -117,85 +157,27 @@ export function buildReportWorkbook(r: Report, t: Text): XLSX.WorkBook {
         [t("reports.downloadTraffic"), ...bytesPair(r.totals.egressBytes)],
         [t("reports.requests"), r.totals.requests],
         [t("reports.peak"), peak?.requests ?? 0, peak?.label ?? "-"],
-        [t("reports.logins"), r.totals.logins],
-        [t("reports.loginFailed"), r.totals.loginFailed],
       ],
       [26, 20, 16],
     ),
     t("overview.title"),
   );
 
-  XLSX.utils.book_append_sheet(
-    wb,
-    sheet(
-      [
-        [t("reports.time"), t("reports.ingressBytes"), t("reports.uploadTraffic"), t("reports.egressBytes"), t("reports.downloadTraffic"), t("reports.requests")],
-        ...r.series.map((p): Cell[] => [p.label, ...bytesPair(p.ingressBytes), ...bytesPair(p.egressBytes), p.requests]),
-      ],
-      [16, 18, 16, 18, 16, 12],
-    ),
-    t("reports.sheet.trend"),
-  );
-
-  XLSX.utils.book_append_sheet(
-    wb,
-    sheet(
-      [
-        [t("nav.buckets"), t("reports.requests"), t("reports.ingressBytes"), t("reports.uploadTraffic"), t("reports.egressBytes"), t("reports.downloadTraffic"), t("overview.objectCount"), t("reports.sizeBytes"), t("reports.size")],
-        ...r.buckets.map((b): Cell[] => [
-          b.name + (b.partial ? ` (${t("只统计你有权限查看的部分")})` : ""),
-          b.requests,
-          ...bytesPair(b.ingressBytes),
-          ...bytesPair(b.egressBytes),
-          b.objects,
-          ...bytesPair(b.size),
-        ]),
-      ],
-      [28, 12, 18, 16, 18, 16, 12, 18, 14],
-    ),
-    t("nav.buckets"),
-  );
-
-  XLSX.utils.book_append_sheet(
-    wb,
-    sheet(
-      [
-        [t("reports.opTable"), t("reports.requests"), t("reports.ingressBytes"), t("reports.egressBytes")],
-        ...r.ops.map((o): Cell[] => [o.op, o.requests, o.ingressBytes, o.egressBytes]),
-      ],
-      [26, 12, 18, 18],
-    ),
-    t("reports.opTable"),
-  );
-
-  XLSX.utils.book_append_sheet(
-    wb,
-    sheet(
-      [
-        [t("reports.day"), t("reports.logins"), t("reports.loginFailed")],
-        ...r.logins.map((l): Cell[] => [l.day, l.total, l.failed]),
-      ],
-      [14, 14, 14],
-    ),
-    t("reports.sheet.logins"),
-  );
-
-  XLSX.utils.book_append_sheet(
-    wb,
-    sheet(
-      [
-        [t("common.actions"), t("reports.count")],
-        ...r.actions.map((a): Cell[] => [a.action, a.count]),
-      ],
-      [28, 12],
-    ),
-    t("reports.adminTable"),
-  );
+  XLSX.utils.book_append_sheet(wb, trendSheet(r, t), t("reports.sheet.trend"));
+  XLSX.utils.book_append_sheet(wb, bucketSheet(r, t), t("nav.buckets"));
+  XLSX.utils.book_append_sheet(wb, opSheet(r, t), t("reports.opTable"));
 
   return wb;
 }
 
-/** 把报表存成 Excel 文件 */
+/** 把整份报表存成 Excel 文件 */
 export function exportReportExcel(r: Report, t: Text, fileName: string): void {
   XLSX.writeFile(buildReportWorkbook(r, t), fileName);
+}
+
+/** 单独把一张表存成 Excel 文件：工作簿里只有这一张表 */
+export function exportSheetExcel(ws: XLSX.WorkSheet, name: string, fileName: string): void {
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, name);
+  XLSX.writeFile(wb, fileName);
 }

@@ -254,14 +254,6 @@ func (m *meta) QueryTrafficDetail(ctx context.Context, since time.Time) ([]Traff
 	return queryRoot[struct{ Since time.Time }, []model.TrafficDetail](ctx, m.e, "QueryTrafficDetail", &struct{ Since time.Time }{Since: since})
 }
 
-func (m *meta) CountLogins(ctx context.Context, adminID int64, from, until time.Time, offset int) ([]LoginCount, error) {
-	return queryRoot[countArgs, []model.LoginCount](ctx, m.e, "CountLogins", &countArgs{ID: adminID, From: from, Until: until, Offset: offset})
-}
-
-func (m *meta) CountActions(ctx context.Context, adminID int64, from, until time.Time) ([]ActionCount, error) {
-	return queryRoot[countArgs, []model.ActionCount](ctx, m.e, "CountActions", &countArgs{ID: adminID, From: from, Until: until})
-}
-
 func (m *meta) QueryTraffic(ctx context.Context, since time.Time) ([]TrafficBucket, error) {
 	return queryRoot[struct{ Since time.Time }, []model.TrafficBucket](ctx, m.e, "QueryTraffic", &struct{ Since time.Time }{Since: since})
 }
