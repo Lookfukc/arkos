@@ -377,7 +377,7 @@ const Reports: React.FC = () => {
         type="text"
         size="small"
         aria-label={chart ? t("reports.downloadChart") : t("reports.downloadTable")}
-        icon={chart ? <FileImageOutlined /> : <FileExcelOutlined />}
+        icon={<DownloadOutlined />}
         disabled={disabled || exporting}
         onClick={onClick}
       />
