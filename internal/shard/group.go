@@ -218,12 +218,17 @@ func (g *Group) isLeader() bool { return g.r != nil && g.r.State() == raft.Leade
 
 // Progress 是本机在这个分区上的进度：状态机真正应用到了哪一条、日志里最后一条是哪一条。
 // 给人看「还差多少条没应用」用这个，不用 Applied()：那个取的是和 Raft 库自己记的位置里靠后的一个。
+// 主节点上台时补的空日志库不交给状态机：没应用的只剩这种空日志时，进度算跟上了。
 func (g *Group) Progress() (applied, last uint64) {
 	applied = g.applied.Load()
 	if g.r == nil {
 		return applied, applied
 	}
-	return applied, g.r.LastIndex()
+	last = g.r.LastIndex()
+	for i := applied + 1; i <= last && g.m.logs.isNoop(g.ID(), i); i++ {
+		applied = i
+	}
+	return applied, last
 }
 
 // openGroup 起一个分区的 Raft 组。引擎里的数据要先和盘上的日志核对过（见 reconcile）。

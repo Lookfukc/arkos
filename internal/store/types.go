@@ -119,6 +119,13 @@ type VolumeView struct {
 	Length int64 `json:"length"` // 这一份现在有多长
 }
 
+// BucketStat 是一个桶在对象分区上的那一条记录：用量和配额。配额记在对象分区上，根分区里的桶记录不带它，
+// 所以要把桶连配额一起列出来时从这里取。QuotaBytes 为 0 表示不限制。
+type BucketStat struct {
+	Usage
+	QuotaBytes int64 `json:"quotaBytes"`
+}
+
 // Meta 是元数据的读写口。上层（S3 接口、管理接口）只认这个接口，不碰 Raft，也不碰卷。
 //
 // 写在哪台节点上调用都行：命令会被送到对应分区的主节点上；读之前自动对齐，调用方不用关心自己在哪个节点上。
@@ -136,7 +143,7 @@ type Meta interface {
 	DeleteObject(ctx context.Context, bucket, key string) (freed []model.Run, ok bool, err error)
 	DeleteObjects(ctx context.Context, bucket string, keys []string) (n int, freed []model.Run, err error)
 	ListObjects(ctx context.Context, bucket, prefix, delimiter, after, token string, maxKeys int) (*ListResult, error)
-	BucketUsage(ctx context.Context) (map[string]Usage, error)
+	BucketUsage(ctx context.Context) (map[string]BucketStat, error)
 	PrefixUsage(ctx context.Context, bucket string, prefixes []string) (Usage, error)
 	NewUpload(ctx context.Context, u Upload) (Upload, error)
 	GetUpload(ctx context.Context, id string) (Upload, error)

@@ -214,7 +214,7 @@ func (s *Server) reports(c *gin.Context) {
 		if !me.IsSuperAdmin() && !visible[b.Name] {
 			continue
 		}
-		u, partial := usage[b.Name], false
+		u, partial := usage[b.Name].Usage, false
 		if !me.IsSuperAdmin() {
 			if u, partial, err = s.visibleUsage(ctx, me, grants, b.Name, u); err != nil {
 				s.fail(c, err)

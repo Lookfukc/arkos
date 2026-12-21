@@ -334,7 +334,8 @@ const Nodes: React.FC = () => {
       title: t("活数据"),
       dataIndex: "live",
       key: "live",
-      render: (n: number) => formatSize(n || 0),
+      // 活数据是封口时统计的，在写的卷还没有这个数
+      render: (n: number, record) => (record.state === "open" ? "-" : formatSize(n || 0)),
     },
     {
       title: t("本机这份"),
@@ -351,7 +352,8 @@ const Nodes: React.FC = () => {
       title: t("封口时间"),
       dataIndex: "sealedAt",
       key: "sealedAt",
-      render: (v?: string) => (v ? formatTime(v) : "-"),
+      // 没封口的卷，这个字段是零值时间（0001 年）
+      render: (v?: string) => (v && !v.startsWith("0001-") ? formatTime(v) : "-"),
     },
   ];
 

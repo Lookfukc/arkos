@@ -214,14 +214,14 @@ func (m *meta) DeleteBucket(ctx context.Context, name string) error {
 	return nil
 }
 
-func (m *meta) BucketUsage(ctx context.Context) (map[string]Usage, error) {
-	byID := map[string]model.Usage{}
+func (m *meta) BucketUsage(ctx context.Context) (map[string]BucketStat, error) {
+	byID := map[string]BucketStat{}
 	shards, err := m.e.objectShards(ctx)
 	if err != nil {
 		return nil, err
 	}
 	for _, s := range shards {
-		usage, _, err := query[struct{}, map[string]model.Usage](ctx, m.e, shardID(s), "ObjUsage", &struct{}{})
+		usage, _, err := query[struct{}, map[string]BucketStat](ctx, m.e, shardID(s), "ObjUsage", &struct{}{})
 		if err != nil {
 			if errors.Is(err, model.ErrUnavailable) || errors.Is(err, shard.ErrNotReady) {
 				continue // 这个分区暂时读不了：它的用量先不计
@@ -237,7 +237,7 @@ func (m *meta) BucketUsage(ctx context.Context) (map[string]Usage, error) {
 		return nil, err
 	}
 	// 没有用量记录的桶算 0。
-	out := make(map[string]Usage, len(buckets))
+	out := make(map[string]BucketStat, len(buckets))
 	for _, b := range buckets {
 		out[b.Name] = byID[strconv.FormatUint(b.ID, 10)]
 	}
@@ -519,10 +519,10 @@ func init() {
 		parts, err := objmeta.ListParts(r, a.B, a.Key, a.Upload)
 		return parts, true, err
 	})
-	register("ObjUsage", func(r *shard.Reader, _ *struct{}) (map[string]model.Usage, bool, error) {
-		out := map[string]model.Usage{}
+	register("ObjUsage", func(r *shard.Reader, _ *struct{}) (map[string]BucketStat, bool, error) {
+		out := map[string]BucketStat{}
 		err := objmeta.EachBucket(r, func(id uint64, info objmeta.BucketInfo) (bool, error) {
-			out[strconv.FormatUint(id, 10)] = info.Usage
+			out[strconv.FormatUint(id, 10)] = BucketStat{Usage: info.Usage, QuotaBytes: info.Quota}
 			return true, nil
 		})
 		return out, true, err

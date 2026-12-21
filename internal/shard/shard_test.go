@@ -615,3 +615,49 @@ func TestReadOnAFollowerThatCannotAlignIsRefused(t *testing.T) {
 		t.Fatalf("主节点没了，从节点该回「本机现在读不了」，却回了 %q（有=%v，%v）", v, ok, err)
 	}
 }
+
+// 主节点一上台会在日志末尾补空日志。库不把空日志交给状态机，状态机的进度停在它前一条；
+// 给人看的进度（控制台「集群节点」页的「本机这份」）不能因此一直显示落后几条。
+func TestProgressCountsNoopsAtTheTailAsApplied(t *testing.T) {
+	r := newRoster()
+	a1, a2, a3 := freeAddr(t), freeAddr(t), freeAddr(t)
+	peers := []InitialPeer{{ID: "n1", Addr: a1}, {ID: "n2", Addr: a2}, {ID: "n3", Addr: a3}}
+	n1 := newNode(t, r, "n1", a1, t.TempDir(), peers, true)
+	n2 := newNode(t, r, "n2", a2, t.TempDir(), peers, true)
+	n3 := newNode(t, r, "n3", a3, t.TempDir(), peers, true)
+	openShard(t, letters, n1, n2, n3)
+	put(t, n1.m, letters.ID, "pk", "yes")
+
+	var leader *node
+	for _, n := range []*node{n1, n2, n3} {
+		if n.m.Group(letters.ID).isLeader() {
+			leader = n
+		}
+	}
+	if leader == nil {
+		t.Fatal("三台里找不到主节点")
+	}
+	// 主节点没了，剩下两台里选出一台：它先把主节点留下的那条应用掉，再在日志末尾补上空日志
+	leader.close()
+	var g *Group
+	waitUntil(t, "另一台当选、应用完原来那条并在日志末尾补上空日志", func() bool {
+		for _, n := range []*node{n1, n2, n3} {
+			c := n.m.Group(letters.ID)
+			if c == nil || !c.isLeader() || c.r.CommitIndex() < c.r.LastIndex() {
+				continue
+			}
+			if v, ok := localValue(t, n.m, letters.ID, "pk"); ok && v == "yes" {
+				g = c
+				return true
+			}
+		}
+		return false
+	})
+	if fsm := g.applied.Load(); fsm >= g.r.LastIndex() {
+		t.Fatalf("主节点上台补的空日志该留在日志末尾：状态机到了第 %d 条，日志最后一条是第 %d 条", fsm, g.r.LastIndex())
+	}
+	applied, last := g.Progress()
+	if applied != last {
+		t.Fatalf("末尾只剩空日志时进度该是跟上的，却报应用到了第 %d 条、日志到最后第 %d 条", applied, last)
+	}
+}

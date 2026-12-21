@@ -45,6 +45,8 @@ func (s *Server) bucketVOs(ctx context.Context) ([]bucketVO, error) {
 	rows := make([]bucketVO, 0, len(bs))
 	for _, b := range bs {
 		u := usage[b.Name]
+		// 配额记在对象分区上，根分区里的桶记录不带它。
+		b.QuotaBytes = u.QuotaBytes
 		rows = append(rows, bucketVO{Bucket: b, Objects: u.Objects, Size: u.Size})
 	}
 	return rows, nil
@@ -154,7 +156,7 @@ func (s *Server) bucketDetail(c *gin.Context) {
 		return
 	}
 	// 只看得到桶里一部分路径的人，拿到的是那一部分的用量，不是整个桶的。
-	u, partial, err := s.visibleUsage(ctx, a, grants, name, usage[name])
+	u, partial, err := s.visibleUsage(ctx, a, grants, name, usage[name].Usage)
 	if err != nil {
 		s.fail(c, err)
 		return

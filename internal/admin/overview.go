@@ -60,10 +60,15 @@ func (s *Server) overview(c *gin.Context) {
 		s.fail(c, err)
 		return
 	}
-	usage, err := s.e.Meta.BucketUsage(ctx)
+	stats, err := s.e.Meta.BucketUsage(ctx)
 	if err != nil {
 		s.fail(c, err)
 		return
+	}
+	// 概览页只用得到用量；配额留在「存储桶」页。
+	usage := make(map[string]store.Usage, len(stats))
+	for name, st := range stats {
+		usage[name] = st.Usage
 	}
 	keys, err := s.e.Meta.ListKeys(ctx)
 	if err != nil {

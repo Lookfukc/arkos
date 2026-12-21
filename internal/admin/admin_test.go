@@ -1563,6 +1563,12 @@ func TestBucketQuota(t *testing.T) {
 	if b.QuotaBytes != 10 {
 		t.Fatalf("配额没存上：%+v", b)
 	}
+	// 桶的列表里也带着配额：「存储桶」页靠它显示配额和已用比例。
+	var list []bucketVO
+	en.do(http.MethodGet, "/api/v1/buckets", tok, nil).want(t, http.StatusOK, &list)
+	if len(list) != 1 || list[0].QuotaBytes != 10 {
+		t.Fatalf("列表里的配额不对：%+v", list)
+	}
 	en.upload(tok, "quota", "a.txt", "a.txt", []byte("1234"), "").want(t, http.StatusOK, nil)
 	en.upload(tok, "quota", "b.txt", "b.txt", []byte("1234"), "").want(t, http.StatusOK, nil)
 	r := en.upload(tok, "quota", "c.txt", "c.txt", []byte("123"), "")
@@ -1589,6 +1595,10 @@ func TestBucketQuota(t *testing.T) {
 	var k store.AccessKey
 	en.do(http.MethodPost, "/api/v1/keys", tok, map[string]any{"name": "k", "grants": []grantMap{{"bucket": "*", "perm": "readwrite"}}}).want(t, http.StatusOK, &k)
 	en.do(http.MethodPut, "/api/v1/buckets/quota", tok, map[string]any{"quotaBytes": 20}).want(t, http.StatusOK, nil)
+	en.do(http.MethodGet, "/api/v1/buckets", tok, nil).want(t, http.StatusOK, &list)
+	if len(list) != 1 || list[0].QuotaBytes != 20 {
+		t.Fatalf("改过配额之后列表里还是旧值：%+v", list)
+	}
 	body := "this is a long enough body to overflow the quota"
 	w := en.s3Do(http.MethodPut, "/quota/overflow.bin", k.AccessKey, k.SecretKey, body, nil)
 	en.wantCode(w, http.StatusForbidden)

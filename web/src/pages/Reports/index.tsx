@@ -583,7 +583,8 @@ const Reports: React.FC = () => {
               dataSource={ops}
               pagination={{ pageSize: 10, hideOnSinglePage: true }}
               columns={[
-                { title: t("common.name"), dataIndex: "op", ellipsis: true },
+                // 操作名有的很长（CompleteMultipartUpload），名称列占四成，放不下时换行，不截断
+                { title: t("common.name"), dataIndex: "op", width: "40%" },
                 { title: t("reports.requests"), dataIndex: "requests", align: "right", render: (v: number) => num(v) },
                 { title: t("reports.uploadTraffic"), dataIndex: "ingressBytes", align: "right", render: (v: number) => formatSize(v) },
                 { title: t("reports.downloadTraffic"), dataIndex: "egressBytes", align: "right", render: (v: number) => formatSize(v) },

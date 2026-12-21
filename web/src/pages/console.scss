@@ -367,17 +367,20 @@
   white-space: nowrap;
 }
 
-// 用户组编辑框里的「界面限制」：两项一排，每项名字下面一行小字说明关的是哪些按钮
+// 用户组编辑框里的「界面限制」：两项一排，每项是一行，名字后面跟着小字说明关的是哪些按钮
 .restriction-group {
   display: grid;
   grid-template-columns: 1fr 1fr;
   column-gap: 24px;
-  row-gap: 6px;
+  row-gap: 8px;
 }
 
 .restriction-option {
   display: flex;
-  flex-direction: column;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 8px;
+  row-gap: 2px;
 }
 
 .restriction-desc {
