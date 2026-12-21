@@ -164,6 +164,7 @@ type NameHead struct {
 
 type TrafficHead struct {
 	Buckets []model.TrafficBucket `json:"b"`
+	Details []model.TrafficDetail `json:"d"`
 }
 
 type NodeHead struct {
@@ -663,6 +664,20 @@ func (*Applier) Apply(tx *shard.Tx, _ uint64, cmd model.Command) (any, error) {
 				b.Requests += old.Requests
 			}
 			if err := save(tx, key, b); err != nil {
+				return nil, err
+			}
+		}
+		for i := range h.Details {
+			d := h.Details[i]
+			key := trafficByKey(d.Hour, d.Bucket, d.Op)
+			if old, ok, err := load[model.TrafficDetail](tx, key); err != nil {
+				return nil, err
+			} else if ok {
+				d.IngressBytes += old.IngressBytes
+				d.EgressBytes += old.EgressBytes
+				d.Requests += old.Requests
+			}
+			if err := save(tx, key, d); err != nil {
 				return nil, err
 			}
 		}

@@ -297,28 +297,48 @@ func (m *meta) TouchKey(_ context.Context, accessKey string, t time.Time) error 
 	return nil
 }
 
-// RecordTraffic 累加一次 S3 请求的字节数，同样只攒不提交。
-func (m *meta) RecordTraffic(_ context.Context, at time.Time, ingressBytes, egressBytes, requests int64) error {
+// RecordTraffic 累加一次 S3 请求的字节数：记到「这个小时」和「这个小时的这个桶的这种操作」两处，只攒不提交。
+func (m *meta) RecordTraffic(_ context.Context, at time.Time, bucket, op string, ingressBytes, egressBytes int64) error {
 	hour := at.UTC().Format(trafficHourLayout)
+	ingress, egress := max(ingressBytes, 0), max(egressBytes, 0)
 	m.e.tmu.Lock()
+	defer m.e.tmu.Unlock()
 	b := m.e.traffic[hour]
 	if b == nil {
-		if len(m.e.traffic) >= 2000 {
-			m.e.tmu.Unlock()
+		if len(m.e.traffic) >= maxTrafficHours {
 			return nil
 		}
 		b = &TrafficBucket{Hour: hour}
 		m.e.traffic[hour] = b
 	}
-	b.IngressBytes += max(ingressBytes, 0)
-	b.EgressBytes += max(egressBytes, 0)
-	b.Requests += requests
+	b.IngressBytes += ingress
+	b.EgressBytes += egress
+	b.Requests++
+
+	// 桶名里不会有 0，拿它当分隔符
+	by := hour + "\x00" + bucket + "\x00" + op
+	d := m.e.trafficBy[by]
+	if d == nil {
+		if len(m.e.trafficBy) >= maxTrafficDetails {
+			return nil
+		}
+		d = &model.TrafficDetail{Hour: hour, Bucket: bucket, Op: op}
+		m.e.trafficBy[by] = d
+	}
+	d.IngressBytes += ingress
+	d.EgressBytes += egress
+	d.Requests++
 	m.e.scheduleLocked()
-	m.e.tmu.Unlock()
 	return nil
 }
 
-const trafficHourLayout = "2006-01-02T15"
+const (
+	trafficHourLayout = "2006-01-02T15"
+
+	// 攒着的最多 2000 个小时、2 万条明细：再多说明一直没有提交成功，先不记新的
+	maxTrafficHours   = 2000
+	maxTrafficDetails = 20000
+)
 
 // touchDelay 是攒下的统计最多压多久。
 const touchDelay = 3 * time.Second
@@ -342,12 +362,12 @@ func (e *Engine) flushSoon() {
 // flush 把攒下的「最近使用时间」和流量合成两条命令提交；提交不了就还回去，下一轮再试。
 func (e *Engine) flush(ctx context.Context) {
 	e.tmu.Lock()
-	keys, traffic := e.touches, e.traffic
-	if len(keys) == 0 && len(traffic) == 0 {
+	keys, traffic, details := e.touches, e.traffic, e.trafficBy
+	if len(keys) == 0 && len(traffic) == 0 && len(details) == 0 {
 		e.tmu.Unlock()
 		return
 	}
-	e.touches, e.traffic = map[string]time.Time{}, map[string]*TrafficBucket{}
+	e.touches, e.traffic, e.trafficBy = map[string]time.Time{}, map[string]*TrafficBucket{}, map[string]*model.TrafficDetail{}
 	e.tmu.Unlock()
 
 	items := make([]root.TouchItem, 0, len(keys))
@@ -357,6 +377,10 @@ func (e *Engine) flush(ctx context.Context) {
 	buckets := make([]model.TrafficBucket, 0, len(traffic))
 	for _, b := range traffic {
 		buckets = append(buckets, *b)
+	}
+	list := make([]model.TrafficDetail, 0, len(details))
+	for _, d := range details {
+		list = append(list, *d)
 	}
 	back := func() {
 		e.tmu.Lock()
@@ -375,6 +399,15 @@ func (e *Engine) flush(ctx context.Context) {
 				cur.Requests += b.Requests
 			}
 		}
+		for k, d := range details {
+			if cur := e.trafficBy[k]; cur == nil {
+				e.trafficBy[k] = d
+			} else {
+				cur.IngressBytes += d.IngressBytes
+				cur.EgressBytes += d.EgressBytes
+				cur.Requests += d.Requests
+			}
+		}
 	}
 	if len(items) > 0 {
 		if err := proposeRoot(ctx, e, root.OpTouchKeys, root.TouchHead{Items: items}, nil); err != nil {
@@ -382,8 +415,8 @@ func (e *Engine) flush(ctx context.Context) {
 			return
 		}
 	}
-	if len(buckets) > 0 {
-		if err := proposeRoot(ctx, e, root.OpAddTraffic, root.TrafficHead{Buckets: buckets}, nil); err != nil {
+	if len(buckets) > 0 || len(list) > 0 {
+		if err := proposeRoot(ctx, e, root.OpAddTraffic, root.TrafficHead{Buckets: buckets, Details: list}, nil); err != nil {
 			back()
 		}
 	}
@@ -478,6 +511,18 @@ func init() {
 	})
 	register("QueryTraffic", func(r *shard.Reader, a *struct{ Since time.Time }) ([]model.TrafficBucket, bool, error) {
 		list, err := root.QueryTraffic(r, a.Since)
+		return list, true, err
+	})
+	register("QueryTrafficDetail", func(r *shard.Reader, a *struct{ Since time.Time }) ([]model.TrafficDetail, bool, error) {
+		list, err := root.QueryTrafficDetail(r, a.Since)
+		return list, true, err
+	})
+	register("CountLogins", func(r *shard.Reader, a *countArgs) ([]model.LoginCount, bool, error) {
+		list, err := root.CountLogins(r, a.ID, a.From, a.Until, a.Offset)
+		return list, true, err
+	})
+	register("CountActions", func(r *shard.Reader, a *countArgs) ([]model.ActionCount, bool, error) {
+		list, err := root.CountActions(r, a.ID, a.From, a.Until)
 		return list, true, err
 	})
 }

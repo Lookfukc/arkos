@@ -12,7 +12,7 @@ func TestKeyPrefixesStayInRootRange(t *testing.T) {
 		"桶": kBucket, "桶名": kBName, "账号": kAdmin, "登录名": kAName, "用户组": kGroup, "组名": kGName,
 		"组成员": kMember, "所在组": kInGroup, "访问密钥": kKey, "会话": kSession, "某人的会话": kSessBy,
 		"设置": kSetting, "节点": kNode, "分区": kShard, "卷": kVolume, "登录记录": kLogin, "某人的登录记录": kLoginBy,
-		"操作记录": kOp, "某人的操作记录": kOpBy, "流量": kTraffic, "上传索引": kUpload, "计数器": kCount,
+		"操作记录": kOp, "某人的操作记录": kOpBy, "流量": kTraffic, "流量明细": kTrafficBy, "上传索引": kUpload, "计数器": kCount,
 	}
 	seen := map[byte]string{}
 	for name, k := range kinds {

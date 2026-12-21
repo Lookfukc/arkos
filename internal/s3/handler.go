@@ -191,19 +191,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	handlerMs = time.Since(tFn).Milliseconds()
 	if err != nil {
 		h.writeError(rw, r, c, err)
-		h.recordTraffic(r, rw.bytes)
+		h.recordTraffic(r, c, rw.bytes)
 		return
 	}
-	h.recordTraffic(r, rw.bytes)
+	h.recordTraffic(r, c, rw.bytes)
 	h.logRequest(r, c, rw.status)
 }
 
-func (h *Handler) recordTraffic(r *http.Request, egress int64) {
+// recordTraffic 把这一次请求收发了多少字节记到这个小时、这个桶的这种操作名下。
+func (h *Handler) recordTraffic(r *http.Request, c *s3Req, egress int64) {
 	var ingress int64
 	if r.ContentLength > 0 {
 		ingress = r.ContentLength
 	}
-	_ = h.e.Meta.RecordTraffic(context.Background(), h.now(), ingress, egress, 1)
+	_ = h.e.Meta.RecordTraffic(context.Background(), h.now(), c.bucket, c.op, ingress, egress)
 }
 
 // respWriter 记下真正发出去的状态码与字节数，并保住 net/http 的零拷贝下载路径。

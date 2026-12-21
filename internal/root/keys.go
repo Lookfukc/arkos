@@ -28,33 +28,35 @@ import (
 //	L<倒序键>     l<账号编号><倒序键>  登录记录、某人的登录记录
 //	O<倒序键>     b<账号编号><倒序键>  操作记录、某人的操作记录
 //	T<小时>                         流量
+//	f<小时>0<桶名>0<操作名>          流量明细（某个桶的某种操作）
 //	U<上传号>                       上传号 → 桶编号 + 对象名
 //	#<名字>                         计数器（编号自增）
 //
 // 根分区管的键范围是 [0x00, 'o')：这里的第一个字节都必须小于 'o'（见 TestKeyPrefixesStayInRootRange）。
 const (
-	kBucket  = 'B'
-	kBName   = 'I'
-	kAdmin   = 'A'
-	kAName   = 'N'
-	kGroup   = 'G'
-	kGName   = 'g'
-	kMember  = 'M'
-	kInGroup = 'm'
-	kKey     = 'K'
-	kSession = 'S'
-	kSessBy  = 'c'
-	kSetting = 'C'
-	kNode    = 'D'
-	kShard   = 'H'
-	kVolume  = 'V'
-	kLogin   = 'L'
-	kLoginBy = 'l'
-	kOp      = 'O'
-	kOpBy    = 'b'
-	kTraffic = 'T'
-	kUpload  = 'U'
-	kCount   = '#'
+	kBucket    = 'B'
+	kBName     = 'I'
+	kAdmin     = 'A'
+	kAName     = 'N'
+	kGroup     = 'G'
+	kGName     = 'g'
+	kMember    = 'M'
+	kInGroup   = 'm'
+	kKey       = 'K'
+	kSession   = 'S'
+	kSessBy    = 'c'
+	kSetting   = 'C'
+	kNode      = 'D'
+	kShard     = 'H'
+	kVolume    = 'V'
+	kLogin     = 'L'
+	kLoginBy   = 'l'
+	kOp        = 'O'
+	kOpBy      = 'b'
+	kTraffic   = 'T'
+	kTrafficBy = 'f'
+	kUpload    = 'U'
+	kCount     = '#'
 )
 
 const hourLayout = "2006-01-02T15"
@@ -430,4 +432,116 @@ func QueryTraffic(r *shard.Reader, since time.Time) ([]model.TrafficBucket, erro
 		s.Lo = strKey(kTraffic, since.UTC().Format(hourLayout))
 	}
 	return each[model.TrafficBucket](r, s)
+}
+
+// trafficByKey 是一条流量明细的键：种类、小时、桶名、操作名，中间各隔一个 0（桶名里不会有 0）。
+func trafficByKey(hour, bucket, op string) []byte {
+	k := strKey(kTrafficBy, hour)
+	for _, s := range []string{bucket, op} {
+		k = append(append(k, 0), s...)
+	}
+	return k
+}
+
+// QueryTrafficDetail 取 since 之后每个「小时 · 桶 · 操作」的流量，按小时升序。
+func QueryTrafficDetail(r *shard.Reader, since time.Time) ([]model.TrafficDetail, error) {
+	s := rangeOf(kTrafficBy)
+	if !since.IsZero() {
+		s.Lo = strKey(kTrafficBy, since.UTC().Format(hourLayout))
+	}
+	return each[model.TrafficDetail](r, s)
+}
+
+// eachLog 按时间倒序走访某一类日志里时间落在 [from, until) 的记录。
+// adminID 为 0 走访所有人的；否则只看这个人的——那要顺着「某个人的」索引走，
+// 索引里只有键、没有值，记录本身拿键里那 16 字节回到主键去取。
+func eachLog[T any](r *shard.Reader, kind, by byte, adminID int64, from, until time.Time, fn func(T)) error {
+	prefix := []byte{kind}
+	if adminID != 0 {
+		prefix = idKey(by, uint64(adminID))
+	}
+	// 倒序键里时间越晚越靠前：这一段从「until 前一纳秒」的键起，到「from 前一纳秒」的键止（不含）
+	s := span{logKeyAt(prefix, until.Add(-time.Nanosecond)), logKeyAt(prefix, from.Add(-time.Nanosecond))}
+	return r.Scan(s.Lo, s.Hi, func(k []byte, val func() []byte) (bool, error) {
+		var (
+			v   T
+			err error
+		)
+		if adminID == 0 {
+			err = json.Unmarshal(val(), &v)
+		} else {
+			raw, ok, e := r.Get(append([]byte{kind}, k[len(prefix):]...))
+			if e != nil {
+				err = e
+			} else if ok {
+				err = json.Unmarshal(raw, &v)
+			} else {
+				return true, nil // 记录已经被清掉了
+			}
+		}
+		if err != nil {
+			return false, model.Fatal(err)
+		}
+		fn(v)
+		return true, nil
+	})
+}
+
+// logKeyAt 是 prefix 这一段里「时间正好是 t、编号最小」的键。1970 年以前的时间按最早算。
+func logKeyAt(prefix []byte, t time.Time) []byte {
+	n := t.UnixNano()
+	if n <= 0 {
+		n = 1
+	}
+	k := model.PutId(append([]byte(nil), prefix...), uint64(math.MaxInt64-n))
+	return model.PutId(k, 0)
+}
+
+// CountLogins 数 from（含）到 until（不含）之间的登录记录，按 offset 指定的时区（相对 UTC 的秒数）分天。
+// 没有登录的日子不列。adminID 为 0 数所有人的，否则只数这个人的。
+func CountLogins(r *shard.Reader, adminID int64, from, until time.Time, offset int) ([]model.LoginCount, error) {
+	loc := time.FixedZone("", offset)
+	days := map[string]*model.LoginCount{}
+	err := eachLog(r, kLogin, kLoginBy, adminID, from, until, func(l model.LoginLog) {
+		day := l.CreatedAt.In(loc).Format("2006-01-02")
+		c := days[day]
+		if c == nil {
+			c = &model.LoginCount{Day: day}
+			days[day] = c
+		}
+		c.Total++
+		if l.Status != 1 {
+			c.Failed++
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]model.LoginCount, 0, len(days))
+	for _, c := range days {
+		out = append(out, *c)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Day < out[j].Day })
+	return out, nil
+}
+
+// CountActions 数 from（含）到 until（不含）之间管理口的每种操作各出现了多少次，按次数从多到少。
+// adminID 为 0 数所有人的，否则只数这个人的。
+func CountActions(r *shard.Reader, adminID int64, from, until time.Time) ([]model.ActionCount, error) {
+	counts := map[string]int64{}
+	err := eachLog(r, kOp, kOpBy, adminID, from, until, func(l model.OpLog) { counts[l.Action]++ })
+	if err != nil {
+		return nil, err
+	}
+	out := make([]model.ActionCount, 0, len(counts))
+	for action, n := range counts {
+		out = append(out, model.ActionCount{Action: action, Count: n})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].Action < out[j].Action
+	})
+	return out, nil
 }

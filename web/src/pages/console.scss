@@ -151,6 +151,40 @@
   margin-bottom: 12px;
 }
 
+// ===== 「名称：值」一列一行的信息表 =====
+// 名称和值各占一列、同在 22px 高的一行里垂直居中，字号不同的值（比如等宽的地址）也不会错位。
+.kv-list {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 10px;
+  row-gap: 4px;
+  font-size: 13px;
+  line-height: 22px;
+
+  .kv-label {
+    color: var(--tl-text-2);
+    white-space: nowrap;
+
+    &::after {
+      content: ":";
+    }
+  }
+
+  .kv-value {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 2px 8px;
+    min-height: 22px;
+    color: var(--tl-text-1);
+    overflow-wrap: anywhere;
+  }
+}
+
+:lang(zh-CN) .kv-list .kv-label::after {
+  content: "：";
+}
+
 .kpi-tile {
   background: var(--tl-tile-bg);
   border: 1px solid var(--tl-border);

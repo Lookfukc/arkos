@@ -8,6 +8,8 @@ import NotFound from "@/pages/NotFound";
 
 // 页面懒加载，只有打开时才下载对应的那一块
 const Overview = lazy(() => import("@/pages/Overview"));
+// 报表：按时间段看流量、请求、登录，可以导出
+const Reports = lazy(() => import("@/pages/Reports"));
 const Buckets = lazy(() => import("@/pages/Buckets"));
 // 某个桶里的文件浏览：/buckets/:name
 const Browser = lazy(() => import("@/pages/Browser"));
@@ -30,6 +32,7 @@ const router = createBrowserRouter([
     children: [
       { index: true, element: <Navigate to="/overview" replace /> },
       { path: "overview", element: <Overview /> },
+      { path: "reports", element: <Reports /> },
       { path: "buckets", element: <Buckets /> },
       { path: "buckets/:name", element: <Browser /> },
       { path: "keys", element: <Keys /> },

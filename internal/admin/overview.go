@@ -72,6 +72,8 @@ func (s *Server) overview(c *gin.Context) {
 	}
 	me := currentAdmin(c)
 	var partial map[string]bool
+	// allowed 是普通用户看得到的桶；超级管理员为 nil，看全站
+	var allowed map[string]bool
 	if !me.IsSuperAdmin() {
 		grants, err := s.effectiveGrants(ctx, me)
 		if err != nil {
@@ -83,6 +85,10 @@ func (s *Server) overview(c *gin.Context) {
 			if canSeeBucket(me, grants, b.Name) {
 				vis = append(vis, b.Name)
 			}
+		}
+		allowed = make(map[string]bool, len(vis))
+		for _, n := range vis {
+			allowed[n] = true
 		}
 		buckets = filterBuckets(buckets, vis)
 		usage = filterUsage(usage, vis)
@@ -136,7 +142,7 @@ func (s *Server) overview(c *gin.Context) {
 	}
 	now := s.now()
 	rangeParam := c.DefaultQuery("range", "24h")
-	todayIn, todayOut, todayReq, series := s.buildTraffic(ctx, now, rangeParam)
+	todayIn, todayOut, todayReq, series := s.buildTraffic(ctx, now, rangeParam, allowed)
 	dist := make([]bucketDistItem, 0, len(buckets))
 	for _, b := range buckets {
 		u := usage[b.Name]
@@ -162,25 +168,51 @@ func (s *Server) overview(c *gin.Context) {
 	})
 }
 
-func (s *Server) buildTraffic(ctx context.Context, now time.Time, rangeParam string) (todayIn, todayOut, todayReq int64, series []trafficPoint) {
+// buildTraffic 出概览页的流量趋势（最近 24 小时按小时，最近 7 天按天）和「今天」的合计；
+// 「今天」按服务器本地的日历天算。allowed 不为 nil 时只算这些存储桶（普通用户），
+// 这时的数据取自按桶分开的流量明细。
+func (s *Server) buildTraffic(ctx context.Context, now time.Time, rangeParam string, allowed map[string]bool) (todayIn, todayOut, todayReq int64, series []trafficPoint) {
 	days := 1
 	if rangeParam == "7d" {
 		days = 7
 	}
+	loc := now.Location()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
 	since := now.UTC().Truncate(time.Hour).Add(-time.Duration(days*24) * time.Hour)
-	rows, err := s.e.Meta.QueryTraffic(ctx, since)
-	if err != nil {
-		s.log.Warn("查询流量统计失败", "err", err)
-		return 0, 0, 0, []trafficPoint{}
+	byHour := make(map[string]store.TrafficBucket, 64)
+	if allowed == nil {
+		rows, err := s.e.Meta.QueryTraffic(ctx, since)
+		if err != nil {
+			s.log.Warn("查询流量统计失败", "err", err)
+			return 0, 0, 0, []trafficPoint{}
+		}
+		for _, r := range rows {
+			byHour[r.Hour] = r
+		}
+	} else {
+		rows, err := s.e.Meta.QueryTrafficDetail(ctx, since)
+		if err != nil {
+			s.log.Warn("查询流量明细失败", "err", err)
+			return 0, 0, 0, []trafficPoint{}
+		}
+		for _, d := range rows {
+			// 不针对任何桶的请求分不出是谁发的，不算
+			if !allowed[d.Bucket] {
+				continue
+			}
+			h := byHour[d.Hour]
+			h.Hour = d.Hour
+			h.IngressBytes += d.IngressBytes
+			h.EgressBytes += d.EgressBytes
+			h.Requests += d.Requests
+			byHour[d.Hour] = h
+		}
 	}
-	byHour := make(map[string]store.TrafficBucket, len(rows))
-	todayPrefix := now.UTC().Format("2006-01-02")
-	for _, r := range rows {
-		byHour[r.Hour] = r
-		if len(r.Hour) >= 10 && r.Hour[:10] == todayPrefix {
-			todayIn += r.IngressBytes
-			todayOut += r.EgressBytes
-			todayReq += r.Requests
+	for hour, h := range byHour {
+		if t, err := time.ParseInLocation(trafficHourLayout, hour, time.UTC); err == nil && !t.In(loc).Before(today) {
+			todayIn += h.IngressBytes
+			todayOut += h.EgressBytes
+			todayReq += h.Requests
 		}
 	}
 	if days == 1 {
@@ -188,7 +220,7 @@ func (s *Server) buildTraffic(ctx context.Context, now time.Time, rangeParam str
 		series = make([]trafficPoint, 0, 24)
 		for i := 0; i < 24; i++ {
 			t := start.Add(time.Duration(i) * time.Hour)
-			b := byHour[t.UTC().Format("2006-01-02T15")]
+			b := byHour[t.UTC().Format(trafficHourLayout)]
 			series = append(series, trafficPoint{
 				Label:        t.Format("15:00"),
 				IngressBytes: b.IngressBytes,
@@ -200,12 +232,11 @@ func (s *Server) buildTraffic(ctx context.Context, now time.Time, rangeParam str
 	}
 	// 7 天按日汇总
 	series = make([]trafficPoint, 0, 7)
-	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	for i := 6; i >= 0; i-- {
 		dayStart := today.AddDate(0, 0, -i)
 		var inSum, outSum, reqSum int64
 		for h := 0; h < 24; h++ {
-			b := byHour[dayStart.Add(time.Duration(h)*time.Hour).UTC().Format("2006-01-02T15")]
+			b := byHour[dayStart.Add(time.Duration(h)*time.Hour).UTC().Format(trafficHourLayout)]
 			inSum += b.IngressBytes
 			outSum += b.EgressBytes
 			reqSum += b.Requests

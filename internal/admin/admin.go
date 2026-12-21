@@ -112,6 +112,7 @@ func (s *Server) Routes(console http.Handler) http.Handler {
 	a.POST("/auth/logout", s.logout)
 	a.POST("/auth/logout-all", s.logoutAll)
 	a.GET("/overview", s.overview)
+	a.GET("/reports", s.reports)
 
 	a.GET("/buckets", s.listBuckets)
 	a.POST("/buckets", s.requireSuperAdmin, s.createBucket)

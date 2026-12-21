@@ -78,7 +78,9 @@ type Engine struct {
 	tmu     sync.Mutex
 	touches map[string]time.Time
 	traffic map[string]*TrafficBucket
-	timer   *time.Timer
+	// trafficBy 是按「小时 · 桶 · 操作」分开的那一份，报表用。
+	trafficBy map[string]*model.TrafficDetail
+	timer     *time.Timer
 
 	// 写卷：本机现在往里写的那个卷和它的副本地址。换卷的时候才换。
 	wmu   sync.Mutex
@@ -206,7 +208,7 @@ func Open(dir string, o Options, log *slog.Logger) (*Engine, error) {
 
 	e := &Engine{
 		dir: dir, id: o.NodeID, adv: o.Advertise, join: o.Join, version: o.Version, log: log, lock: lock,
-		wake: make(chan struct{}, 1), touches: map[string]time.Time{}, traffic: map[string]*TrafficBucket{},
+		wake: make(chan struct{}, 1), touches: map[string]time.Time{}, traffic: map[string]*TrafficBucket{}, trafficBy: map[string]*model.TrafficDetail{},
 		peerAddrs: map[string]string{},
 		voidq:     make(chan []model.Run, 1024), seals: map[string]bool{}, idx: map[string]*os.File{},
 		inflight: map[string]int{}, badv: map[string]bool{}, started: time.Now(),

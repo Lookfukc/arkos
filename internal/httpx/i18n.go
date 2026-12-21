@@ -113,6 +113,9 @@ var enMessages = map[string]string{
 	"除最后一片外，每个分片不能小于 5 MB":       "Every part except the last must be at least 5 MB",
 	"文件内容与声明的校验值不一致":             "Content doesn't match the declared checksum",
 	"上传内容不完整，请重试":                "Upload body incomplete. Try again",
+	// 报表
+	"开始日期不对：请写成 YYYY-MM-DD":                         "Invalid start date: use YYYY-MM-DD",
+	"时间范围不对：结束日期写成 YYYY-MM-DD，开始不能晚于结束，一次最多看 366 天": "Invalid range: the end date must be YYYY-MM-DD, the start can't be after the end, and a range covers at most 366 days",
 	// 其它
 	"参数不合法":    "Invalid argument",
 	"记录不存在":    "Record not found",

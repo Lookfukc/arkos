@@ -1,4 +1,4 @@
-import { Button, Card, Col, Descriptions, Empty, Progress, Row, Segmented, Space, Table, Tag, Tooltip } from "antd";
+import { Button, Card, Col, Empty, Progress, Row, Segmented, Space, Table, Tag, Tooltip } from "antd";
 import {
   ApiOutlined,
   CloudServerOutlined,
@@ -317,16 +317,22 @@ const Overview: React.FC = () => {
                 style={{ marginBottom: 12 }}
               />
             )}
-            <Descriptions
-              column={1}
-              size="small"
-              items={[
-                { key: "used", label: t("overview.usedFree"), children: data ? `${formatSize(data.usedBytes)} / ${data.freeBytes > 0 ? formatSize(data.freeBytes) : "—"}` : "—" },
-                { key: "endpoint", label: t("overview.s3Endpoint"), children: <span className="mono">{data?.s3Endpoint || t("overview.s3EndpointUnset")}</span> },
-                { key: "version", label: t("overview.versionRegion"), children: data ? `${data.version} · ${data.region}` : "—" },
-                { key: "uptime", label: t("overview.uptime"), children: data ? `${formatUptime(data.uptime)} (${t("overview.startedAt")} ${formatTime(data.startedAt)})` : "—" },
-              ]}
-            />
+            <div className="kv-list">
+              <span className="kv-label">{t("overview.usedFree")}</span>
+              <span className="kv-value">
+                {data ? `${formatSize(data.usedBytes)} / ${data.freeBytes > 0 ? formatSize(data.freeBytes) : "—"}` : "—"}
+              </span>
+              <span className="kv-label">{t("overview.s3Endpoint")}</span>
+              <span className="kv-value">
+                {data?.s3Endpoint ? <span className="mono">{data.s3Endpoint}</span> : t("overview.s3EndpointUnset")}
+              </span>
+              <span className="kv-label">{t("overview.versionRegion")}</span>
+              <span className="kv-value">{data ? `${data.version} · ${data.region}` : "—"}</span>
+              <span className="kv-label">{t("overview.uptime")}</span>
+              <span className="kv-value">
+                {data ? `${formatUptime(data.uptime)} (${t("overview.startedAt")} ${formatTime(data.startedAt)})` : "—"}
+              </span>
+            </div>
           </Card>
         </Col>
 

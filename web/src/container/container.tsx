@@ -6,6 +6,7 @@ import {
   DatabaseOutlined,
   FileSearchOutlined,
   KeyOutlined,
+  LineChartOutlined,
   LogoutOutlined,
   MenuFoldOutlined,
   MenuUnfoldOutlined,
@@ -40,6 +41,7 @@ const Container: React.FC = () => {
   const menuItems = useMemo<MenuProps["items"]>(() => {
     const items: { key: string; label: string; icon: React.ReactNode; superOnly?: boolean }[] = [
       { key: "/overview", label: t("nav.overview"), icon: <DashboardOutlined /> },
+      { key: "/reports", label: t("nav.reports"), icon: <LineChartOutlined /> },
       { key: "/buckets", label: t("nav.buckets"), icon: <DatabaseOutlined /> },
       { key: "/keys", label: t("nav.keys"), icon: <KeyOutlined /> },
       { key: "/groups", label: t("nav.groups"), icon: <UsergroupAddOutlined />, superOnly: true },
