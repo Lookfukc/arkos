@@ -105,7 +105,7 @@ func (e *Engine) step(name string, fn func()) {
 	started := time.Now()
 	fn()
 	if d := time.Since(started); d >= slowStep {
-		e.log.Warn("后台整理的一步很慢", "step", name, "took", d.Round(time.Millisecond).String())
+		e.log.Debug("后台整理的一步很慢", "step", name, "took", d.Round(time.Millisecond).String())
 	}
 }
 
@@ -122,7 +122,7 @@ func (e *Engine) liveness(ctx context.Context) {
 		started := time.Now()
 		e.beat(ctx)
 		if d := time.Since(started); d >= slowStep {
-			e.log.Warn("一拍心跳很慢", "took", d.Round(time.Millisecond).String())
+			e.log.Debug("一拍心跳很慢", "took", d.Round(time.Millisecond).String())
 		}
 		select {
 		case <-ctx.Done():

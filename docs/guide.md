@@ -37,16 +37,19 @@ docker compose logs arkos
 首次启动且未在环境变量中指定 `ARKOS_ADMIN_PASSWORD` 时，会随机生成超级管理员（`admin`）的密码并打到启动日志里。这个密码在改掉之前每次启动都会再显示一次，错过第一次也不会登不进去。一次正常的启动，日志只有这几行：
 
 ```text
-time=2026-12-16T08:30:31.216+08:00 level=INFO msg="arkos 启动" version=0.1.0 go="go1.26.12 linux/amd64" api=http://127.0.0.1:9000 apiNics=[http://172.23.0.2:9000] console=http://127.0.0.1:9001 consoleNics=[http://172.23.0.2:9001] data=/data region=us-east-1 docs=https://gitee.com/xie-fanlei/arkos
-time=2026-12-16T08:30:31.225+08:00 level=INFO msg=元数据集群已创建 members=1
-time=2026-12-16T08:30:31.230+08:00 level=INFO msg=管理员已创建，初始密码如下 user=admin password=xxxxxxxxxxxxxxxx
-time=2026-12-16T08:30:31.231+08:00 level=INFO msg=开始监听 service="S3 数据口" addr=[::]:9000
-time=2026-12-16T08:30:31.232+08:00 level=INFO msg=开始监听 service=管理口 addr=[::]:9001
+time=2026-12-21T11:31:52.310+08:00 level=INFO msg="arkos 启动" version=0.1.0 go="go1.26.0 linux/amd64" data=/data region=us-east-1
+time=2026-12-21T11:31:52.310+08:00 level=INFO msg="S3 数据口：http://127.0.0.1:9000  http://172.23.0.2:9000"
+time=2026-12-21T11:31:52.311+08:00 level=INFO msg="管理口：http://127.0.0.1:9001  http://172.23.0.2:9001"
+time=2026-12-21T11:31:52.311+08:00 level=INFO msg=arkos操作文档：https://gitee.com/xie-fanlei/arkos
+time=2026-12-21T11:31:52.320+08:00 level=INFO msg=根分区已创建 members=1
+time=2026-12-21T11:31:52.330+08:00 level=INFO msg="管理员已创建，初始密码如下" user=admin password=xxxxxxxxxxxxxxxx
+time=2026-12-21T11:31:52.331+08:00 level=INFO msg=开始监听 service="S3 数据口" addr=[::]:9000
+time=2026-12-21T11:31:52.332+08:00 level=INFO msg=开始监听 service=管理口 addr=[::]:9001
 ```
 
-「元数据集群已创建」和「管理员已创建」只在第一次启动时有；之后重启时只有第一行、密码那一行和两行「开始监听」，密码不变。密码改掉后，这份初始密码从元数据里删除，启动日志里不再出现。设置了 `ARKOS_ADMIN_PASSWORD`，就用自己指定的那个密码登录，不强制修改，日志里也不会有密码。
+「根分区已创建」和「管理员已创建」只在第一次启动时有；之后重启时只有前四行和两行「开始监听」，密码不变。密码改掉后，这份初始密码从元数据里删除，启动日志里不再出现。设置了 `ARKOS_ADMIN_PASSWORD`，就用自己指定的那个密码登录，不强制修改，日志里也不会有密码。
 
-第一行「arkos 启动」里有各项服务的地址：`api`、`console` 是本机地址，`apiNics`、`consoleNics` 是这个服务在本机各块网卡上的地址（只有监听在所有网卡上的口才有），`data` 是数据目录。日志级别设成 `json`（`ARKOS_LOG_FORMAT=json`）时字段一样，只是整行是一个 JSON 对象。要排查问题时把 `ARKOS_LOG_LEVEL` 设成 `debug`，会多出存储内部的过程记录（元数据集群的选举和复制、每一步用了多久）；默认的 `info` 级别下这些不显示。
+前四行是启动信息：「arkos 启动」带着版本、数据目录和区域；「S3 数据口」「管理口」两行是这两个口的地址，先是本机地址，后面接着本机各块网卡上的地址（只有监听在所有网卡上的口才有）；最后一行是操作文档的地址。日志格式设成 `json`（`ARKOS_LOG_FORMAT=json`）时内容一样，只是每行是一个 JSON 对象。要排查问题时把 `ARKOS_LOG_LEVEL` 设成 `debug`，会多出存储内部的过程记录（元数据集群的选举和复制、每一步用了多久）；默认的 `info` 级别下这些不显示。
 
 > **端口说明**
 > - **数据口 `0.0.0.0:9000`**：仅提供 S3 API 与公开读对象访问，浏览器直接访问根路径返回 `403`。

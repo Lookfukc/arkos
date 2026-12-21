@@ -172,7 +172,7 @@ func (e *Engine) measureAndSplit(ctx context.Context, s model.Shard, fresh bool)
 		e.log.Warn("量分区大小失败", "shard", id, "err", err)
 		return
 	}
-	e.log.Info("量了分区大小", "shard", id, "bytes", total, "objects", keys, "took", time.Since(started).Round(time.Millisecond))
+	e.log.Debug("量了分区大小", "shard", id, "bytes", total, "objects", keys, "took", time.Since(started).Round(time.Millisecond))
 	// 顺手把大小记到分区表里给控制台看：差得不多就不写，省得每分钟都提交一条；刚分裂出来的两半
 	// 表里是旧数字，一定要写。量出来和表里一样的（比如都是空的）不写。
 	if d := total - s.Bytes; total != s.Bytes && (fresh || d > total/20 || -d > total/20) {

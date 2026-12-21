@@ -234,7 +234,7 @@ func run() int {
 	gin.SetMode(gin.ReleaseMode)
 
 	// 启动信息最先记：打开数据目录、建集群时记下的日志都排在它后面。
-	logStartup(log, newStartupInfo(cfg, version, console.Ready()))
+	logStartup(log, newStartupInfo(cfg, version))
 
 	a, err := newApp(context.Background(), cfg, version, log)
 	if err != nil {
@@ -272,24 +272,23 @@ const docsURL = "https://gitee.com/xie-fanlei/arkos"
 type startupInfo struct {
 	version     string
 	goVersion   string
-	apiURL      string   // S3 数据口的对外地址
-	apiNICs     []string // 数据口在本机网卡上的地址，别的机器用它们连进来；没有就是空
-	consoleURL  string   // 管理口的地址
-	consoleNICs []string // 管理口在本机网卡上的地址，没有就是空
-	consoleNote string   // 管理口的可达性说明，可以为空
+	apiURL      string   // S3 数据口的本机地址
+	apiNICs     []string // S3 数据口在本机网卡上的地址，别的机器用它们连进来；没有就是空
+	consoleURL  string   // 管理口的本机地址
+	consoleNICs []string // 管理口在本机网卡上的地址；没有就是空
 	dataDir     string
 	region      string
 }
 
-// newStartupInfo 按配置算出要打印的内容。
+// newStartupInfo 按配置算出要打出来的内容。
 // 地址是按监听地址推出来的：宿主机把端口映射成多少，程序自己不知道，以 docker run / compose 里的为准。
 // 设了 ARKOS_PUBLIC_URL 就显示它，那也是预签名链接开头的地址。
-func newStartupInfo(cfg *config.Config, version string, consoleReady bool) startupInfo {
-	return buildStartupInfo(cfg, version, consoleReady, nicIPv4())
+func newStartupInfo(cfg *config.Config, version string) startupInfo {
+	return buildStartupInfo(cfg, version, nicIPv4())
 }
 
 // buildStartupInfo 是 newStartupInfo 的主体。本机的网卡地址由调用方给，这样测试不用依赖跑测试的那台机器。
-func buildStartupInfo(cfg *config.Config, version string, consoleReady bool, nics []string) startupInfo {
+func buildStartupInfo(cfg *config.Config, version string, nics []string) startupInfo {
 	info := startupInfo{
 		version:    version,
 		goVersion:  runtime.Version() + " " + runtime.GOOS + "/" + runtime.GOARCH,
@@ -304,12 +303,6 @@ func buildStartupInfo(cfg *config.Config, version string, consoleReady bool, nic
 		info.apiNICs = nicURLs(cfg.Address, nics)
 	}
 	info.consoleNICs = nicURLs(cfg.ConsoleAddress, nics)
-	switch {
-	case !consoleReady:
-		info.consoleNote = "控制台页面没有构建进来，只有管理接口"
-	case isLoopback(listenHost(cfg.ConsoleAddress)):
-		info.consoleNote = "只监听本机，别的机器连不上：走 SSH 隧道或反向代理，在容器里要改成监听 :9001"
-	}
 	return info
 }
 
@@ -388,40 +381,22 @@ func nicIPv4() []string {
 	return out
 }
 
-// listenHost 取出监听地址里的主机部分；不是「主机:端口」的写法返回空串。
-func listenHost(addr string) string {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return ""
-	}
-	return host
-}
-
 func isWildcard(host string) bool {
 	return host == "" || net.ParseIP(host).IsUnspecified()
 }
 
-func isLoopback(host string) bool {
-	return strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
+// logStartup 把启动信息记成四行日志，和其余日志同一个格式、同一个输出，text 和 json 两种格式下内容相同：
+// 版本一行，S3 数据口、管理口的地址各一行，操作文档的地址一行。
+func logStartup(log *slog.Logger, info startupInfo) {
+	log.Info("arkos 启动", "version", info.version, "go", info.goVersion, "data", info.dataDir, "region", info.region)
+	log.Info(addressLine("S3 数据口", info.apiURL, info.apiNICs))
+	log.Info(addressLine("管理口", info.consoleURL, info.consoleNICs))
+	log.Info("arkos操作文档：" + docsURL)
 }
 
-// logStartup 把启动信息记成一条日志：和其余日志同一个格式、同一个输出，text 和 json 两种格式下内容相同。
-// 服务刚起来时最先要找的就是这些。
-func logStartup(log *slog.Logger, info startupInfo) {
-	attrs := []any{"version", info.version, "go", info.goVersion, "api", info.apiURL}
-	// 网卡地址紧跟在它那个口的地址后面；没有网卡地址、没有要提示的事，就不带这几个字段。
-	if len(info.apiNICs) > 0 {
-		attrs = append(attrs, "apiNics", info.apiNICs)
-	}
-	attrs = append(attrs, "console", info.consoleURL)
-	if len(info.consoleNICs) > 0 {
-		attrs = append(attrs, "consoleNics", info.consoleNICs)
-	}
-	if info.consoleNote != "" {
-		attrs = append(attrs, "consoleNote", info.consoleNote)
-	}
-	attrs = append(attrs, "data", info.dataDir, "region", info.region, "docs", docsURL)
-	log.Info("arkos 启动", attrs...)
+// addressLine 把一个口的地址写成一行：先是本机地址，后面接着本机各块网卡上的地址，用空格隔开。
+func addressLine(name, addr string, nics []string) string {
+	return name + "：" + strings.Join(append([]string{addr}, nics...), "  ")
 }
 
 type listener struct {
