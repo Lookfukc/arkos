@@ -8,109 +8,64 @@
 
 ---
 
-## 一、各语言如何下载依赖 / 引入到你的项目
+## 一、安装
 
-### 1. Go（`sdk/go`）
+### 1. Go（`sdk/go`，Go 1.26+）
 
-**方式 A：从 Git 仓库直接引入（推荐）**
-将本仓库推送到 Gitee（如 `gitee.com/xie-fanlei/arkos`）并打上 tag（如 `v0.1.0`）后，在你的业务 Go 项目中执行：
 ```bash
 go get gitee.com/xie-fanlei/arkos@v0.1.0
 ```
-代码里直接引入：
+
+代码里这样引入：
+
 ```go
 import arkos "gitee.com/xie-fanlei/arkos/sdk/go"
 ```
 
-**方式 B：本地开发 / 内网离线引入**
-在业务项目的 `go.mod` 中添加 `replace`：
-```go
-require arkos v0.1.0
-replace arkos => ../arkos
-```
-
----
-
 ### 2. TypeScript / JavaScript（`sdk/js`，Node.js 18+）
 
-**方式 A：打包成 `.tgz` 离线依赖包引入（无需私服，最省事）**
 ```bash
-cd sdk/js
-npx tsc          # 生成 dist/（含 .js 和 .d.ts 类型声明）
-npm pack         # 生成 arkos-sdk-0.1.0.tgz
-```
-在你的业务项目中安装：
-```bash
-npm install ./path/to/arkos-sdk-0.1.0.tgz
-```
-
-**方式 B：发布到公司私有 npm / Verdaccio 后引入**
-```bash
-cd sdk/js && npx tsc && npm publish --registry https://your-npm-registry
-# 业务项目：
 npm install @arkos/sdk
 ```
 
----
-
 ### 3. NestJS（`sdk/nestjs`）
 
-**方式 A：本地路径或 `.tgz` 引入**
-先编译 `sdk/js` 与 `sdk/nestjs`，再在 NestJS 业务项目中安装：
 ```bash
-# 方式 1：直接指向本地目录
-npm install ../arkos/sdk/js ../arkos/sdk/nestjs
-
-# 方式 2：npm pack 打成 .tgz 后安装
-cd sdk/nestjs && npm pack
-npm install ./path/to/arkos-sdk-0.1.0.tgz ./path/to/arkos-nestjs-0.1.0.tgz
+npm install @arkos/sdk @arkos/nestjs
 ```
-
----
 
 ### 4. Python（`sdk/python`，Python 3.9+）
 
-**方式 A：直接从 Git 仓库安装（推荐）**
 ```bash
-pip install "git+https://gitee.com/xie-fanlei/arkos.git#subdirectory=sdk/python"
+pip install arkos-sdk
 ```
-
-**方式 B：本地目录安装 / 离线安装**
-```bash
-pip install ./path/to/arkos/sdk/python
-```
-
----
 
 ### 5. Java / Spring Boot（`sdk/java` 与 `sdk/spring-boot-starter`，兼容 Java 8+ / Spring Boot 2.x & 3.x）
 
-**方式 A：安装到本地 Maven 仓库（`~/.m2`）**
-```bash
-cd sdk/java && mvn clean install
-cd ../spring-boot-starter && mvn clean install
-```
-**方式 B：发布到公司私有 Maven / Nexus**
-```bash
-cd sdk/java && mvn clean deploy
-cd ../spring-boot-starter && mvn clean deploy
-```
-在 Spring Boot 业务项目 `pom.xml` 中直接引入 Starter（会自动传递引入 `arkos-sdk`）：
+Maven 坐标：
+
 ```xml
+<!-- 纯 Java 项目 -->
+<dependency>
+  <groupId>io.arkos</groupId>
+  <artifactId>arkos-sdk</artifactId>
+  <version>0.1.0</version>
+</dependency>
+
+<!-- Spring Boot 项目：Starter 会自动传递引入 arkos-sdk -->
 <dependency>
   <groupId>io.arkos</groupId>
   <artifactId>arkos-spring-boot-starter</artifactId>
   <version>0.1.0</version>
 </dependency>
 ```
-如果是非 Spring 的纯 Java 项目，仅引入 `io.arkos:arkos-sdk:0.1.0` 即可。
 
 ---
-
 ## 二、快速使用示例
 
 ### 1. Go
 ```go
-import arkos "arkos/sdk/go"
+import arkos "gitee.com/xie-fanlei/arkos/sdk/go"
 
 // 1) 常规读写（连数据口 :9000）
 client, err := arkos.New("http://127.0.0.1:9000", "ACCESS_KEY", "SECRET_KEY")

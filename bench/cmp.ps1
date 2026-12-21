@@ -1,7 +1,7 @@
 # Per-round comparison for one label set made by mtx.ps1 (files are linux-<label>-<variant>-<round>-<scenario>.txt).
 # Usage: .\cmp.ps1 -Label fx -Scen mixed-c32 [-Ops put,get,head]
 # Print one line per round, variant and operation: throughput, p50, p99, the slowest request, errors.
-# Compare lines of the same round only: the machine drifts between rounds (see docs/bench-cluster.md).
+# Compare lines of the same round only: the machine drifts between rounds.
 # NOTE: keep this file ASCII only. Windows PowerShell 5.1 reads BOM-less files as ANSI.
 param(
   [Parameter(Mandatory = $true)][string]$Label,

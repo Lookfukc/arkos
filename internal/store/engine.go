@@ -34,7 +34,7 @@ type Options struct {
 	Join      string // 要加入的集群里任意一个节点的内部地址
 	Replicas  int    // 目标副本数：分区和数据卷各存几份，1 到 3；0 表示 2
 	Version   string
-	// MemTableBytes 是元数据库内存表的大小；0 用默认的 64 MiB。要不要调见 docs/bench-cluster-v2.md 第 5 节。
+	// MemTableBytes 是元数据库内存表的大小；0 用默认的 64 MiB。
 	MemTableBytes int64
 }
 
@@ -68,9 +68,11 @@ type Engine struct {
 	diskFree  atomic.Int64
 
 	// shards 是根分区里登记的对象分区，按起点排好；shardsAt 是它刷新的时刻。
-	smu      sync.Mutex
-	shards   []model.Shard
-	shardsAt time.Time
+	// shardsFresh 为真时缓存不算数，下一次刷新要先对齐再读（见 forgetShards）。
+	smu         sync.Mutex
+	shards      []model.Shard
+	shardsAt    time.Time
+	shardsFresh bool
 	// wake 请控制循环马上跑一轮（容量 1，重复触发只算一次）。
 	wake chan struct{}
 
@@ -363,28 +365,53 @@ func (e *Engine) refreshDisk() {
 // ---- 分区表 ----
 
 // objectShards 给出对象分区的名单：根分区里登记的全部对象分区，按起点排好。最多缓存一秒。
+// 缓存被标成「要重新对齐读」过（刚吃过 ErrMoved、或在等新的一段转为可用）就先对齐再读。
 func (e *Engine) objectShards(ctx context.Context) ([]model.Shard, error) {
 	e.smu.Lock()
-	if time.Since(e.shardsAt) < time.Second && len(e.shards) > 0 {
-		list := e.shards
-		e.smu.Unlock()
+	cached := time.Since(e.shardsAt) < time.Second && len(e.shards) > 0 && !e.shardsFresh
+	list := e.shards
+	e.smu.Unlock()
+	if cached {
 		return list, nil
 	}
-	e.smu.Unlock()
+	if e.freshWanted() {
+		return e.loadShardsFresh(ctx)
+	}
 	return e.loadShards(ctx)
 }
 
-// loadShards 不用缓存，直接从根分区读。
+// loadShards 不用缓存，直接读根分区，不对齐。给控制循环用（控制循环不能等对齐）；
+// 平时的请求也走它，最多旧一秒。
 func (e *Engine) loadShards(ctx context.Context) ([]model.Shard, error) {
 	list, err := localRoot(e, root.ListShards)
 	if err != nil {
 		return nil, err
 	}
+	return e.keepShards(list), nil
+}
+
+// loadShardsFresh 不用缓存，对齐之后再读根分区，读到的分区表不会比刚才提交的旧。
+// 刚分裂过的时候必须用它：本机那份根分区可能还没应用到「把范围切开」的那一条，
+// 不对齐读到的还是分裂之前的分区表，按它去找分区，状态机只会一直回 ErrMoved。
+// 本机对齐不上（刚起来、主节点刚换人）就请别的节点代读。
+func (e *Engine) loadShardsFresh(ctx context.Context) ([]model.Shard, error) {
+	list, err := alignedRoot(ctx, e, root.ListShards)
+	if errors.Is(err, shard.ErrNotReady) {
+		list, _, err = query[struct{}, []model.Shard](ctx, e, shard.Root, "ListShards", &struct{}{})
+	}
+	if err != nil {
+		return nil, err
+	}
+	return e.keepShards(list), nil
+}
+
+// keepShards 记下刚读到的分区表（按起点排好），并去掉「要重新对齐读」的标记。
+func (e *Engine) keepShards(list []model.Shard) []model.Shard {
 	sort.Slice(list, func(i, j int) bool { return bytes.Compare(list[i].Start, list[j].Start) < 0 })
 	e.smu.Lock()
-	e.shards, e.shardsAt = list, time.Now()
+	e.shards, e.shardsAt, e.shardsFresh = list, time.Now(), false
 	e.smu.Unlock()
-	return list, nil
+	return list
 }
 
 // bucketShardWait 是给请求用的，等到管着这个桶的对象分区可以用为止：
@@ -415,11 +442,19 @@ func (e *Engine) bucketShardWait(ctx context.Context, id uint64) (model.Shard, e
 	}
 }
 
-// forgetShards 让缓存的分区表作废，下一次读分区表重新去根分区拿。
+// forgetShards 让缓存的分区表作废，下一次读分区表先对齐、再去根分区拿。
+// 调用它的人都是刚发现手里的分区表是旧的（状态机回了 ErrMoved，或者要等的那一段还没登记）：
+// 紧接着不对齐再读一次，读到的多半还是本机那份没跟上的旧表，所以这一次必须对齐着读。
 func (e *Engine) forgetShards() {
 	e.smu.Lock()
-	e.shardsAt = time.Time{}
+	e.shardsAt, e.shardsFresh = time.Time{}, true
 	e.smu.Unlock()
+}
+
+func (e *Engine) freshWanted() bool {
+	e.smu.Lock()
+	defer e.smu.Unlock()
+	return e.shardsFresh
 }
 
 // shardOf 找出一个键归哪个对象分区管。
@@ -447,7 +482,7 @@ func (e *Engine) bucketShard(ctx context.Context, id uint64) (model.Shard, error
 	s, ok := shardOf(list, lo)
 	if !ok {
 		// 名册可能是分裂之前的：重新读一次再找。
-		if list, err = e.loadShards(ctx); err != nil {
+		if list, err = e.loadShardsFresh(ctx); err != nil {
 			return model.Shard{}, err
 		}
 		if s, ok = shardOf(list, lo); !ok {

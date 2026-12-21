@@ -49,8 +49,7 @@ type Options struct {
 	Advert string // 告诉其它节点的内部地址 host:port；空则自动探测本机 IP
 	Token  string // 内部接口的口令
 	Root   string // 数据目录
-	// MemTableBytes 是元数据库内存表的大小（写进来的数据先攒在这里，满了才整份落盘）；0 用默认的 64 MiB。
-	// 要不要调见 docs/bench-cluster-v2.md 第 5 节；默认值在 memTableBytes。
+	// MemTableBytes 是元数据库内存表的大小（写进来的数据先攒在这里，满了才整份落盘）；0 用默认的 64 MiB，默认值在 memTableBytes。
 	MemTableBytes int64
 	Peers         []InitialPeer // 首次启动建群用的初始成员
 	Join          string        // 加入已有集群：任意一个节点的内部地址
