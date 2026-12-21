@@ -7,8 +7,8 @@ import (
 	"net/http"
 	"strings"
 
-	"arkos/internal/httpx"
-	"arkos/internal/store"
+	"gitee.com/xie-fanlei/arkos/internal/httpx"
+	"gitee.com/xie-fanlei/arkos/internal/store"
 )
 
 // storeError 把错误翻译成管理接口的响应：接口层自己给出的错误（*httpx.Error）原样透出；

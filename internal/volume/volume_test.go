@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"arkos/internal/model"
+	"gitee.com/xie-fanlei/arkos/internal/model"
 )
 
 // sameLength 等到两个节点上这个卷的记录一样长，或者超时。

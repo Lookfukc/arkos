@@ -6,8 +6,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"arkos/internal/httpx"
-	"arkos/internal/store"
+	"gitee.com/xie-fanlei/arkos/internal/httpx"
+	"gitee.com/xie-fanlei/arkos/internal/store"
 )
 
 // trafficPoint 是概览页流量趋势图的单个时间点。

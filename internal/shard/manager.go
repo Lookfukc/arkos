@@ -21,7 +21,7 @@ import (
 	hclog "github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/raft"
 
-	"arkos/internal/model"
+	"gitee.com/xie-fanlei/arkos/internal/model"
 )
 
 // ErrNotReady 表示本机此刻没有这个分区的数据：它不是这个分区的副本，或者正在从快照恢复。

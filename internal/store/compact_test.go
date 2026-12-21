@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"arkos/internal/model"
+	"gitee.com/xie-fanlei/arkos/internal/model"
 )
 
 // 一批对象传完又全删了，卷没写满、还开着：闲置一阵之后要被封口、压实、删掉，地方腾出来；

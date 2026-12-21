@@ -8,8 +8,8 @@ import (
 	"sort"
 	"strings"
 
-	"arkos/internal/model"
-	"arkos/internal/shard"
+	"gitee.com/xie-fanlei/arkos/internal/model"
+	"gitee.com/xie-fanlei/arkos/internal/shard"
 )
 
 // 对象分区里的记录长这样（键都以 o/ 开头，后面是 8 字节的桶编号，再跟一个 0）：

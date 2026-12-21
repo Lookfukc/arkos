@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"arkos/internal/model"
-	"arkos/internal/root"
+	"gitee.com/xie-fanlei/arkos/internal/model"
+	"gitee.com/xie-fanlei/arkos/internal/root"
 )
 
 // 量大小的、补副本的、改状态的、切范围的都是整行提交。谁拿着读出来的旧行写回来，就把别人刚写的盖掉了

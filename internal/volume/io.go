@@ -18,7 +18,7 @@ import (
 	"strings"
 	"time"
 
-	"arkos/internal/model"
+	"gitee.com/xie-fanlei/arkos/internal/model"
 )
 
 // unreachableFor 是一台连不上的节点被记多久。这段时间里读数据把它排到最后，过了再试一次。

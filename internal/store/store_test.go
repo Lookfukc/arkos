@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"arkos/internal/root"
-	"arkos/internal/shard"
+	"gitee.com/xie-fanlei/arkos/internal/root"
+	"gitee.com/xie-fanlei/arkos/internal/shard"
 )
 
 // objectShardReady 等到管这个桶的对象分区分出来了。集群刚建起来的时候第一个对象分区要一两秒才建好。

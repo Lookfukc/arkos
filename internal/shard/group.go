@@ -16,7 +16,7 @@ import (
 
 	"github.com/hashicorp/raft"
 
-	"arkos/internal/model"
+	"gitee.com/xie-fanlei/arkos/internal/model"
 )
 
 const (

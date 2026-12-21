@@ -8,9 +8,9 @@ import (
 	"net/http"
 	"time"
 
-	"arkos/internal/model"
-	"arkos/internal/root"
-	"arkos/internal/shard"
+	"gitee.com/xie-fanlei/arkos/internal/model"
+	"gitee.com/xie-fanlei/arkos/internal/root"
+	"gitee.com/xie-fanlei/arkos/internal/shard"
 )
 
 // meta 是 Meta 的实现：每个方法自己判断这条数据归哪个分区，再把读或写送过去。

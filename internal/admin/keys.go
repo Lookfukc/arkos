@@ -7,8 +7,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"arkos/internal/httpx"
-	"arkos/internal/store"
+	"gitee.com/xie-fanlei/arkos/internal/httpx"
+	"gitee.com/xie-fanlei/arkos/internal/store"
 )
 
 const (

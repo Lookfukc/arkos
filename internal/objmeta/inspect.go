@@ -1,8 +1,8 @@
 package objmeta
 
 import (
-	"arkos/internal/model"
-	"arkos/internal/shard"
+	"gitee.com/xie-fanlei/arkos/internal/model"
+	"gitee.com/xie-fanlei/arkos/internal/shard"
 )
 
 // ScanFunc 在一个分区里从头到尾扫一遍（本机扫或者请别的节点扫都行），每条记录调一次 fn；fn 返回 false 就停。

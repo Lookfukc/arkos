@@ -3,8 +3,8 @@ package store
 import (
 	"time"
 
-	"arkos/internal/model"
-	"arkos/internal/root"
+	"gitee.com/xie-fanlei/arkos/internal/model"
+	"gitee.com/xie-fanlei/arkos/internal/root"
 )
 
 // rootApplier 是根分区的状态机，外加一步：名单一有变动就请控制循环马上来看。

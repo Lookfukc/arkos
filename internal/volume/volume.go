@@ -34,7 +34,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"arkos/internal/model"
+	"gitee.com/xie-fanlei/arkos/internal/model"
 )
 
 // 记录头 32 字节：魔数 2、版本 1、标志 1、保留 4、数据偏移 8、长度 8、校验值 4、保留 4。

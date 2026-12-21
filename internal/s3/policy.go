@@ -3,7 +3,7 @@ package s3
 import (
 	"strings"
 
-	"arkos/internal/store"
+	"gitee.com/xie-fanlei/arkos/internal/store"
 )
 
 // 策略动作。密钥的授权是「桶 + 前缀 + 权限」，这里把每个 S3 操作归到其中一个动作上。

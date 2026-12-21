@@ -17,11 +17,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"arkos/internal/model"
-	"arkos/internal/objmeta"
-	"arkos/internal/root"
-	"arkos/internal/shard"
-	"arkos/internal/volume"
+	"gitee.com/xie-fanlei/arkos/internal/model"
+	"gitee.com/xie-fanlei/arkos/internal/objmeta"
+	"gitee.com/xie-fanlei/arkos/internal/root"
+	"gitee.com/xie-fanlei/arkos/internal/shard"
+	"gitee.com/xie-fanlei/arkos/internal/volume"
 )
 
 // Options 是打开存储核心的参数。

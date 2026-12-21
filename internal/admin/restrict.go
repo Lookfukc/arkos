@@ -6,8 +6,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"arkos/internal/httpx"
-	"arkos/internal/store"
+	"gitee.com/xie-fanlei/arkos/internal/httpx"
+	"gitee.com/xie-fanlei/arkos/internal/store"
 )
 
 // 用户组的「界面限制」：勾了哪一项，组内成员在控制台里就没有对应的按钮，管理接口也一并拒绝。

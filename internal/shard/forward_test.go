@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"arkos/internal/model"
+	"gitee.com/xie-fanlei/arkos/internal/model"
 )
 
 // 一条命令被节点转手的次数有上限。以前「转来的」只分是与不是：本机自己发起的命令发往加入地址时

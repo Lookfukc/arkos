@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"arkos/internal/model"
+	"gitee.com/xie-fanlei/arkos/internal/model"
 )
 
 // 一台连不上的副本：读数据时先问别的节点，过一会儿才再试它。

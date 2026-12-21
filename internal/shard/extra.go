@@ -13,7 +13,7 @@ import (
 
 	"github.com/hashicorp/raft"
 
-	"arkos/internal/model"
+	"gitee.com/xie-fanlei/arkos/internal/model"
 )
 
 // AfterCommitter 是状态机可以实现的一个扩展：一条命令提交成功之后（引擎已经记下应用位置）再调一次，

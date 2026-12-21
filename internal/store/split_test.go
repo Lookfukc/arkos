@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"arkos/internal/model"
-	"arkos/internal/objmeta"
-	"arkos/internal/shard"
+	"gitee.com/xie-fanlei/arkos/internal/model"
+	"gitee.com/xie-fanlei/arkos/internal/objmeta"
+	"gitee.com/xie-fanlei/arkos/internal/shard"
 )
 
 func objectShards(e *Engine) []model.Shard {

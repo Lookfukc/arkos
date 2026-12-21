@@ -6,7 +6,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"arkos/internal/store"
+	"gitee.com/xie-fanlei/arkos/internal/store"
 )
 
 // 操作记录里「做了什么」存固定的代码，「涉及了什么」存 JSON 数据（授权、字节数、目标路径……），

@@ -13,7 +13,7 @@ import (
 
 	"github.com/hashicorp/raft"
 
-	"arkos/internal/model"
+	"gitee.com/xie-fanlei/arkos/internal/model"
 )
 
 // ---- 一个端口，两种流量 ----

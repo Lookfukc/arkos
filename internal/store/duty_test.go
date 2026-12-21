@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"arkos/internal/model"
+	"gitee.com/xie-fanlei/arkos/internal/model"
 )
 
 // 每台节点每一轮对每张卷做什么，只看卷表那一行、本机是不是它的副本、本机有没有这一份这几样。

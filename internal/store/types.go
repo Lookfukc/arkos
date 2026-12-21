@@ -4,9 +4,9 @@ import (
 	"context"
 	"time"
 
-	"arkos/internal/model"
-	"arkos/internal/objmeta"
-	"arkos/internal/volume"
+	"gitee.com/xie-fanlei/arkos/internal/model"
+	"gitee.com/xie-fanlei/arkos/internal/objmeta"
+	"gitee.com/xie-fanlei/arkos/internal/volume"
 )
 
 // 对外只认这些名字；定义都在 model 里（控制台和 S3 接口拿到的 JSON 也是 model 里的字段名）。
