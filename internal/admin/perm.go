@@ -6,8 +6,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"gitee.com/xie-fanlei/arkos/internal/httpx"
-	"gitee.com/xie-fanlei/arkos/internal/store"
+	"github.com/Lookfukc/arkos/internal/httpx"
+	"github.com/Lookfukc/arkos/internal/store"
 )
 
 func permRank(p string) int {

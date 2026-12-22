@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"gitee.com/xie-fanlei/arkos/internal/model"
+	"github.com/Lookfukc/arkos/internal/model"
 )
 
 // 大分区的快照会把整个分区导出一遍（内联对象多的分区有好几个 GB）。这个测试盯着的是导出期间提交有没有被卡住：
@@ -94,7 +94,7 @@ func stacks() string {
 	}
 	var keep []string
 	for _, g := range strings.Split(b.String(), "\n\n") {
-		if strings.Contains(g, "gitee.com/xie-fanlei/arkos/internal/shard.") || strings.Contains(g, "pebble.") {
+		if strings.Contains(g, "github.com/Lookfukc/arkos/internal/shard.") || strings.Contains(g, "pebble.") {
 			keep = append(keep, g)
 		}
 	}

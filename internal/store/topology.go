@@ -9,9 +9,9 @@ import (
 	"strconv"
 	"strings"
 
-	"gitee.com/xie-fanlei/arkos/internal/model"
-	"gitee.com/xie-fanlei/arkos/internal/root"
-	"gitee.com/xie-fanlei/arkos/internal/shard"
+	"github.com/Lookfukc/arkos/internal/model"
+	"github.com/Lookfukc/arkos/internal/root"
+	"github.com/Lookfukc/arkos/internal/shard"
 )
 
 // ---- 改集群的拓扑（控制台「集群节点」页用）----

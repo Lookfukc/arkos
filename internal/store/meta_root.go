@@ -7,9 +7,9 @@ import (
 	"slices"
 	"time"
 
-	"gitee.com/xie-fanlei/arkos/internal/model"
-	"gitee.com/xie-fanlei/arkos/internal/root"
-	"gitee.com/xie-fanlei/arkos/internal/shard"
+	"github.com/Lookfukc/arkos/internal/model"
+	"github.com/Lookfukc/arkos/internal/root"
+	"github.com/Lookfukc/arkos/internal/shard"
 )
 
 // 这个文件里的数据都在根分区上：账号、用户组、会话、密钥、设置、日志、流量、名册。

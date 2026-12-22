@@ -8,11 +8,11 @@ import (
 	"testing"
 	"time"
 
-	"gitee.com/xie-fanlei/arkos/internal/admin"
-	"gitee.com/xie-fanlei/arkos/internal/config"
-	"gitee.com/xie-fanlei/arkos/internal/s3"
-	"gitee.com/xie-fanlei/arkos/internal/store"
-	arkos "gitee.com/xie-fanlei/arkos/sdk/go"
+	"github.com/Lookfukc/arkos/internal/admin"
+	"github.com/Lookfukc/arkos/internal/config"
+	"github.com/Lookfukc/arkos/internal/s3"
+	"github.com/Lookfukc/arkos/internal/store"
+	arkos "github.com/Lookfukc/arkos/sdk/go"
 )
 
 func TestGoSDK_CreateBucketWithKey(t *testing.T) {

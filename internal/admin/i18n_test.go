@@ -12,7 +12,7 @@ import (
 	"testing"
 	"unicode"
 
-	"gitee.com/xie-fanlei/arkos/internal/httpx"
+	"github.com/Lookfukc/arkos/internal/httpx"
 )
 
 // 管理接口的提示要能跟着请求的语言切换：代码里直接写出来的中文提示，都得在英文表里登记过，

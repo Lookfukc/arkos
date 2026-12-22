@@ -10,7 +10,7 @@ import (
 	"log/slog"
 	"os"
 
-	"gitee.com/xie-fanlei/arkos/internal/model"
+	"github.com/Lookfukc/arkos/internal/model"
 
 	"github.com/cockroachdb/pebble"
 )

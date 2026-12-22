@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"gitee.com/xie-fanlei/arkos/internal/model"
-	"gitee.com/xie-fanlei/arkos/internal/root"
-	"gitee.com/xie-fanlei/arkos/internal/shard"
+	"github.com/Lookfukc/arkos/internal/model"
+	"github.com/Lookfukc/arkos/internal/root"
+	"github.com/Lookfukc/arkos/internal/shard"
 )
 
 func rosterRow(t *testing.T, e *Engine, id string) model.Node {

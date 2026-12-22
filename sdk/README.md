@@ -13,13 +13,13 @@
 ### 1. Go（`sdk/go`，Go 1.26+）
 
 ```bash
-go get gitee.com/xie-fanlei/arkos@v0.1.0
+go get github.com/Lookfukc/arkos@v0.1.0
 ```
 
 代码里这样引入：
 
 ```go
-import arkos "gitee.com/xie-fanlei/arkos/sdk/go"
+import arkos "github.com/Lookfukc/arkos/sdk/go"
 ```
 
 ### 2. TypeScript / JavaScript（`sdk/js`，Node.js 18+）
@@ -65,7 +65,7 @@ Maven 坐标：
 
 ### 1. Go
 ```go
-import arkos "gitee.com/xie-fanlei/arkos/sdk/go"
+import arkos "github.com/Lookfukc/arkos/sdk/go"
 
 // 1) 常规读写（连数据口 :9000）
 client, err := arkos.New("http://127.0.0.1:9000", "ACCESS_KEY", "SECRET_KEY")

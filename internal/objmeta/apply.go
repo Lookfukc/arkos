@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"gitee.com/xie-fanlei/arkos/internal/model"
-	"gitee.com/xie-fanlei/arkos/internal/shard"
+	"github.com/Lookfukc/arkos/internal/model"
+	"github.com/Lookfukc/arkos/internal/shard"
 )
 
 // 操作码。一个对象分区就是一台只认这些命令的状态机，每个副本照同样的顺序执行一遍。

@@ -22,7 +22,7 @@ import (
 	"testing"
 	"time"
 
-	"gitee.com/xie-fanlei/arkos/internal/store"
+	"github.com/Lookfukc/arkos/internal/store"
 )
 
 const (

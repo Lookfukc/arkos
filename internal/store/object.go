@@ -15,9 +15,9 @@ import (
 	"sync"
 	"time"
 
-	"gitee.com/xie-fanlei/arkos/internal/model"
-	"gitee.com/xie-fanlei/arkos/internal/root"
-	"gitee.com/xie-fanlei/arkos/internal/volume"
+	"github.com/Lookfukc/arkos/internal/model"
+	"github.com/Lookfukc/arkos/internal/root"
+	"github.com/Lookfukc/arkos/internal/volume"
 )
 
 // traceOn：设了环境变量 ARKOS_TRACE 就把每个对象、每一批落盘的各段用时记进日志（查性能用）。

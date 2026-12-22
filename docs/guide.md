@@ -38,7 +38,7 @@
 需要 Docker 和 Docker Compose。在项目根目录一条命令启动，元数据和文件内容都存在数据目录 `/data` 里，不用另外安装数据库：
 
 ```bash
-git clone https://gitee.com/xie-fanlei/arkos.git
+git clone https://github.com/Lookfukc/arkos.git
 cd arkos
 docker compose up -d --build
 docker compose logs arkos
@@ -50,7 +50,7 @@ docker compose logs arkos
 time=2026-12-21T11:31:52.310+08:00 level=INFO msg="arkos 启动" version=0.1.0 go="go1.26.0 linux/amd64" data=/data region=us-east-1
 time=2026-12-21T11:31:52.310+08:00 level=INFO msg="S3 数据口： http://127.0.0.1:9000  http://172.23.0.2:9000"
 time=2026-12-21T11:31:52.311+08:00 level=INFO msg="管理口： http://127.0.0.1:9001  http://172.23.0.2:9001"
-time=2026-12-21T11:31:52.311+08:00 level=INFO msg=arkos操作文档： https://gitee.com/xie-fanlei/arkos
+time=2026-12-21T11:31:52.311+08:00 level=INFO msg=arkos操作文档： https://github.com/Lookfukc/arkos
 time=2026-12-21T11:31:52.320+08:00 level=INFO msg=根分区已创建 members=1
 time=2026-12-21T11:31:52.330+08:00 level=INFO msg="管理员已创建，初始密码如下" user=admin password=xxxxxxxxxxxxxxxx
 time=2026-12-21T11:31:52.331+08:00 level=INFO msg=开始监听 service="S3 数据口" addr=[::]:9000
@@ -471,7 +471,7 @@ mc cp ./hello.txt arkos/assets/docs/hello.txt
 以 Go 为例：
 
 ```go
-import arkos "gitee.com/xie-fanlei/arkos/sdk/go"
+import arkos "github.com/Lookfukc/arkos/sdk/go"
 
 client, err := arkos.New("http://127.0.0.1:9000", "<YOUR_ACCESS_KEY>", "<YOUR_SECRET_KEY>")
 _, err = client.PutFile(ctx, "assets", "docs/hello.txt", "./hello.txt")

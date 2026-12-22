@@ -9,10 +9,10 @@ import (
 	"strconv"
 	"time"
 
-	"gitee.com/xie-fanlei/arkos/internal/model"
-	"gitee.com/xie-fanlei/arkos/internal/objmeta"
-	"gitee.com/xie-fanlei/arkos/internal/root"
-	"gitee.com/xie-fanlei/arkos/internal/shard"
+	"github.com/Lookfukc/arkos/internal/model"
+	"github.com/Lookfukc/arkos/internal/objmeta"
+	"github.com/Lookfukc/arkos/internal/root"
+	"github.com/Lookfukc/arkos/internal/shard"
 )
 
 // 这个文件里的数据在对象分区上：桶的配额和用量、对象、分片上传。桶本身（名字、公开读）在根分区。

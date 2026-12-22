@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"gitee.com/xie-fanlei/arkos/internal/config"
-	"gitee.com/xie-fanlei/arkos/internal/s3"
+	"github.com/Lookfukc/arkos/internal/config"
+	"github.com/Lookfukc/arkos/internal/s3"
 )
 
 // tlsProxy 扮演 README「HTTPS 与反向代理」里那个终结 TLS 的反向代理（Nginx / Caddy）：

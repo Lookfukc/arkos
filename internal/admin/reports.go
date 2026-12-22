@@ -6,8 +6,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"gitee.com/xie-fanlei/arkos/internal/httpx"
-	"gitee.com/xie-fanlei/arkos/internal/store"
+	"github.com/Lookfukc/arkos/internal/httpx"
+	"github.com/Lookfukc/arkos/internal/store"
 )
 
 // 这个文件是「报表」页的数据：一段时间里的流量和请求量（趋势、按存储桶、按操作）。

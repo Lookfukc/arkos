@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"gitee.com/xie-fanlei/arkos/internal/model"
+	"github.com/Lookfukc/arkos/internal/model"
 )
 
 // 这一层下面已经没有存储业务了，所以用一个最简单的键值状态机来试：

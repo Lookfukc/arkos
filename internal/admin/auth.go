@@ -13,8 +13,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
 
-	"gitee.com/xie-fanlei/arkos/internal/httpx"
-	"gitee.com/xie-fanlei/arkos/internal/store"
+	"github.com/Lookfukc/arkos/internal/httpx"
+	"github.com/Lookfukc/arkos/internal/store"
 )
 
 // 登录防爆破：同一个「账号 + 来源 IP」在窗口期内失败达到上限后，窗口内剩下的时间一律拒绝。

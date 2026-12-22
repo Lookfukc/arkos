@@ -38,7 +38,7 @@ FROM scratch
 # 镜像信息，docker inspect 和镜像仓库都会显示
 ARG VERSION=0.1.0
 ARG VCS_REF=unknown
-ARG SOURCE_URL=https://gitee.com/xie-fanlei/arkos
+ARG SOURCE_URL=https://github.com/Lookfukc/arkos
 LABEL org.opencontainers.image.title="arkos" \
       org.opencontainers.image.description="S3 兼容的对象存储：单机和集群是同一个程序，数据口与管理口分开" \
       org.opencontainers.image.source="${SOURCE_URL}" \

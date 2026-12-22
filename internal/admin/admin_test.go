@@ -26,9 +26,9 @@ import (
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
 
-	"gitee.com/xie-fanlei/arkos/internal/config"
-	"gitee.com/xie-fanlei/arkos/internal/s3"
-	"gitee.com/xie-fanlei/arkos/internal/store"
+	"github.com/Lookfukc/arkos/internal/config"
+	"github.com/Lookfukc/arkos/internal/s3"
+	"github.com/Lookfukc/arkos/internal/store"
 )
 
 const (

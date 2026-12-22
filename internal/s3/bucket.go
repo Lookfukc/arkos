@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"gitee.com/xie-fanlei/arkos/internal/store"
+	"github.com/Lookfukc/arkos/internal/store"
 )
 
 // bucketSubresources 是桶上会被查询参数点名的子资源（S3 用 ?acl、?policy 这类参数区分操作）。

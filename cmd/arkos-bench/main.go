@@ -35,7 +35,7 @@ import (
 	"text/tabwriter"
 	"time"
 
-	arkos "gitee.com/xie-fanlei/arkos/sdk/go"
+	arkos "github.com/Lookfukc/arkos/sdk/go"
 )
 
 type opKind int

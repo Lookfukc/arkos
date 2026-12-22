@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"gitee.com/xie-fanlei/arkos/internal/model"
+	"github.com/Lookfukc/arkos/internal/model"
 )
 
 func quietLog() *slog.Logger {

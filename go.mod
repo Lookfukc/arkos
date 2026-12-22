@@ -1,4 +1,4 @@
-module gitee.com/xie-fanlei/arkos
+module github.com/Lookfukc/arkos
 
 go 1.26.0
 

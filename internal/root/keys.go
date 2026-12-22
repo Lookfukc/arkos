@@ -7,8 +7,8 @@ import (
 	"sort"
 	"time"
 
-	"gitee.com/xie-fanlei/arkos/internal/model"
-	"gitee.com/xie-fanlei/arkos/internal/shard"
+	"github.com/Lookfukc/arkos/internal/model"
+	"github.com/Lookfukc/arkos/internal/shard"
 )
 
 // 根分区存的是整个集群共用的那部分：账号、用户组、密钥、会话、桶目录、节点名册、分区表、卷表、设置、日志、流量。

@@ -45,7 +45,7 @@ arkos 将 S3 数据平面与控制台管理平面拆分为**两个独立的监�
 需要 Docker 和 Docker Compose。
 
 ```bash
-git clone https://gitee.com/xie-fanlei/arkos.git
+git clone https://github.com/Lookfukc/arkos.git
 cd arkos
 docker compose up -d --build
 ```

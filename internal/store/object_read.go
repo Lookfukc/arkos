@@ -7,7 +7,7 @@ import (
 	"io"
 	"os"
 
-	"gitee.com/xie-fanlei/arkos/internal/model"
+	"github.com/Lookfukc/arkos/internal/model"
 )
 
 // ---- 数据怎么读 ----

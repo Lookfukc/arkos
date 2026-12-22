@@ -24,13 +24,13 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"gitee.com/xie-fanlei/arkos/internal/admin"
-	"gitee.com/xie-fanlei/arkos/internal/config"
-	"gitee.com/xie-fanlei/arkos/internal/console"
-	"gitee.com/xie-fanlei/arkos/internal/logging"
-	"gitee.com/xie-fanlei/arkos/internal/model"
-	"gitee.com/xie-fanlei/arkos/internal/s3"
-	"gitee.com/xie-fanlei/arkos/internal/store"
+	"github.com/Lookfukc/arkos/internal/admin"
+	"github.com/Lookfukc/arkos/internal/config"
+	"github.com/Lookfukc/arkos/internal/console"
+	"github.com/Lookfukc/arkos/internal/logging"
+	"github.com/Lookfukc/arkos/internal/model"
+	"github.com/Lookfukc/arkos/internal/s3"
+	"github.com/Lookfukc/arkos/internal/store"
 )
 
 // version 是版本号。构建时可以用 -ldflags "-X main.version=..." 覆盖，Dockerfile 里就是这样做的。
@@ -266,7 +266,7 @@ func run() int {
 }
 
 // docsURL 是仓库地址，启动时打出来给运维看。
-const docsURL = "https://gitee.com/xie-fanlei/arkos"
+const docsURL = "https://github.com/Lookfukc/arkos"
 
 // startupInfo 是启动时打印给运维看的几项：服务刚起来时最先要找的就是这些。
 type startupInfo struct {
