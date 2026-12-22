@@ -1,0 +1,167 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- arkos Java SDK 的父 POM：arkos-sdk 和 arkos-spring-boot-starter 两个模块共用的元数据和插件配置。
+
+     日常构建：   mvn clean install        编译、打包，并附带源码包和文档包
+     发布：       mvn clean deploy -Prelease   用 GPG 密钥签名后上传到 Maven Central -->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <groupId>io.github.lookfukc</groupId>
+  <artifactId>arkos-sdk-parent</artifactId>
+  <version>0.1.0</version>
+  <packaging>pom</packaging>
+
+  <name>arkos Java SDK (parent)</name>
+  <description>Java SDK for arkos object storage: a zero-dependency client and a Spring Boot starter.</description>
+  <url>https://github.com/Lookfukc/arkos</url>
+
+  <licenses>
+    <license>
+      <name>Apache License, Version 2.0</name>
+      <url>https://www.apache.org/licenses/LICENSE-2.0</url>
+      <distribution>repo</distribution>
+    </license>
+  </licenses>
+
+  <developers>
+    <developer>
+      <id>lookfukc</id>
+      <name>lookfukc</name>
+      <url>https://github.com/Lookfukc</url>
+    </developer>
+  </developers>
+
+  <scm>
+    <connection>scm:git:https://github.com/Lookfukc/arkos.git</connection>
+    <developerConnection>scm:git:ssh://git@github.com/Lookfukc/arkos.git</developerConnection>
+    <url>https://github.com/Lookfukc/arkos/tree/sdk/java/v0.1.0/sdk</url>
+    <tag>sdk/java/v0.1.0</tag>
+  </scm>
+
+  <modules>
+    <module>java</module>
+    <module>spring-boot-starter</module>
+  </modules>
+
+  <properties>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
+    <!-- 产物是 Java 8 的字节码，并且在 Java 8 的 API 上编译 -->
+    <maven.compiler.release>8</maven.compiler.release>
+  </properties>
+
+  <build>
+    <pluginManagement>
+      <plugins>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-compiler-plugin</artifactId>
+          <version>3.13.0</version>
+        </plugin>
+
+        <!-- 源码包（-sources.jar） -->
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-source-plugin</artifactId>
+          <version>3.3.1</version>
+          <executions>
+            <execution>
+              <id>attach-sources</id>
+              <goals>
+                <goal>jar-no-fork</goal>
+              </goals>
+            </execution>
+          </executions>
+        </plugin>
+
+        <!-- 文档包（-javadoc.jar）。注释是中文写的，固定用中文生成，不随构建机器的语言变 -->
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-javadoc-plugin</artifactId>
+          <version>3.12.0</version>
+          <configuration>
+            <release>8</release>
+            <locale>zh_CN</locale>
+            <charset>UTF-8</charset>
+            <docencoding>UTF-8</docencoding>
+            <!-- 不去网上取 JDK 文档的链接表，离线也能生成 -->
+            <detectJavaApiLink>false</detectJavaApiLink>
+            <!-- 源码里没有写注释的成员不报警，其余检查照常 -->
+            <doclint>all,-missing</doclint>
+          </configuration>
+          <executions>
+            <execution>
+              <id>attach-javadocs</id>
+              <goals>
+                <goal>jar</goal>
+              </goals>
+            </execution>
+          </executions>
+        </plugin>
+
+        <!-- 签名：每个文件旁边生成一个 .asc -->
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-gpg-plugin</artifactId>
+          <version>3.2.8</version>
+        </plugin>
+
+        <!-- 把所有模块打成一个包上传到 Maven Central -->
+        <plugin>
+          <groupId>org.sonatype.central</groupId>
+          <artifactId>central-publishing-maven-plugin</artifactId>
+          <version>0.12.0</version>
+          <extensions>true</extensions>
+          <configuration>
+            <!-- 凭据取自 settings.xml 里 id 为 central 的 server -->
+            <publishingServerId>central</publishingServerId>
+            <deploymentName>arkos-sdk ${project.version}</deploymentName>
+            <autoPublish>true</autoPublish>
+            <waitUntil>published</waitUntil>
+          </configuration>
+        </plugin>
+      </plugins>
+    </pluginManagement>
+
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-source-plugin</artifactId>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-javadoc-plugin</artifactId>
+      </plugin>
+    </plugins>
+  </build>
+
+  <profiles>
+    <!-- 发布时才签名和上传。平时不带 -Prelease 的构建不会动用 GPG 密钥，也不联系 Maven Central -->
+    <profile>
+      <id>release</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-gpg-plugin</artifactId>
+            <executions>
+              <execution>
+                <id>sign-artifacts</id>
+                <phase>verify</phase>
+                <goals>
+                  <goal>sign</goal>
+                </goals>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.sonatype.central</groupId>
+            <artifactId>central-publishing-maven-plugin</artifactId>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+  </profiles>
+</project>

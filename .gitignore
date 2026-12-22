@@ -14,6 +14,7 @@
 /sdk/nestjs/dist/
 /sdk/java/target/
 /sdk/spring-boot-starter/target/
+/sdk/target/
 /sdk/python/build/
 /sdk/python/*.egg-info/
 __pycache__/

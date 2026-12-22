@@ -49,14 +49,14 @@ Maven 坐标：
 ```xml
 <!-- 纯 Java 项目 -->
 <dependency>
-  <groupId>io.arkos</groupId>
+  <groupId>io.github.lookfukc</groupId>
   <artifactId>arkos-sdk</artifactId>
   <version>0.1.0</version>
 </dependency>
 
 <!-- Spring Boot 项目：Starter 会自动传递引入 arkos-sdk -->
 <dependency>
-  <groupId>io.arkos</groupId>
+  <groupId>io.github.lookfukc</groupId>
   <artifactId>arkos-spring-boot-starter</artifactId>
   <version>0.1.0</version>
 </dependency>
