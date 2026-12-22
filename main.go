@@ -391,12 +391,13 @@ func logStartup(log *slog.Logger, info startupInfo) {
 	log.Info("arkos 启动", "version", info.version, "go", info.goVersion, "data", info.dataDir, "region", info.region)
 	log.Info(addressLine("S3 数据口", info.apiURL, info.apiNICs))
 	log.Info(addressLine("管理口", info.consoleURL, info.consoleNICs))
-	log.Info("arkos操作文档：" + docsURL)
+	log.Info("arkos操作文档： " + docsURL)
 }
 
 // addressLine 把一个口的地址写成一行：先是本机地址，后面接着本机各块网卡上的地址，用空格隔开。
+// 名称和第一个地址之间也空一格：终端和日志窗口只把前面是空格的地址认成可以点的链接。
 func addressLine(name, addr string, nics []string) string {
-	return name + "：" + strings.Join(append([]string{addr}, nics...), "  ")
+	return name + "： " + strings.Join(append([]string{addr}, nics...), "  ")
 }
 
 type listener struct {

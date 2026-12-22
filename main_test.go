@@ -414,9 +414,9 @@ func TestLogStartup(t *testing.T) {
 	info := buildStartupInfo(cfg, "0.1.0", []string{"192.168.1.5", "10.0.0.8"})
 	wantMsgs := []string{
 		"arkos 启动",
-		"S3 数据口：http://127.0.0.1:9000  http://192.168.1.5:9000  http://10.0.0.8:9000",
-		"管理口：http://127.0.0.1:9001",
-		"arkos操作文档：" + docsURL,
+		"S3 数据口： http://127.0.0.1:9000  http://192.168.1.5:9000  http://10.0.0.8:9000",
+		"管理口： http://127.0.0.1:9001",
+		"arkos操作文档： " + docsURL,
 	}
 
 	t.Run("text", func(t *testing.T) {
@@ -468,7 +468,7 @@ func TestLogStartup(t *testing.T) {
 		var out bytes.Buffer
 		logStartup(slog.New(slog.NewTextHandler(&out, nil)), buildStartupInfo(
 			&config.Config{Address: ":9000", ConsoleAddress: ":9001"}, "0.1.0", []string{"192.168.1.5"}))
-		if want := `msg="管理口：http://127.0.0.1:9001  http://192.168.1.5:9001"`; !strings.Contains(out.String(), want) {
+		if want := `msg="管理口： http://127.0.0.1:9001  http://192.168.1.5:9001"`; !strings.Contains(out.String(), want) {
 			t.Errorf("输出里缺少 %q：%s", want, out.String())
 		}
 	})
@@ -477,7 +477,7 @@ func TestLogStartup(t *testing.T) {
 		var out bytes.Buffer
 		logStartup(slog.New(slog.NewTextHandler(&out, nil)), buildStartupInfo(
 			&config.Config{Address: ":9000", ConsoleAddress: "127.0.0.1:9001", PublicURL: "https://files.example.com"}, "0.1.0", []string{"192.168.1.5"}))
-		if want := `msg="S3 数据口：https://files.example.com"`; !strings.Contains(out.String(), want) {
+		if want := `msg="S3 数据口： https://files.example.com"`; !strings.Contains(out.String(), want) {
 			t.Errorf("输出里缺少 %q：%s", want, out.String())
 		}
 	})
