@@ -22,11 +22,14 @@ web:
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/arkos .
 
+# Go SDK 是一个独立的模块（sdk/go/go.mod），要进到目录里单独跑
 test:
 	go test ./internal/... .
+	cd sdk/go && go test ./...
 
 vet:
 	go vet ./internal/... .
+	cd sdk/go && go vet ./...
 
 dev:
 	go run .

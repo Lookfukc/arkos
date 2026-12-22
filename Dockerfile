@@ -20,6 +20,8 @@ WORKDIR /src
 ARG GOPROXY=https://proxy.golang.org,direct
 ENV GOPROXY=${GOPROXY} GOFLAGS=-mod=readonly CGO_ENABLED=0
 COPY go.mod go.sum ./
+# 主模块通过 replace 引用 Go SDK（sdk/go），它的 go.mod 要先到位，go mod download 才读得到
+COPY sdk/go/go.mod ./sdk/go/go.mod
 RUN go mod download
 COPY . .
 COPY --from=web /src/internal/console/dist ./internal/console/dist

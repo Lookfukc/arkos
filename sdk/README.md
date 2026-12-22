@@ -10,10 +10,10 @@
 
 ## 一、安装
 
-### 1. Go（`sdk/go`，Go 1.26+）
+### 1. Go（`sdk/go`，Go 1.21+）
 
 ```bash
-go get github.com/Lookfukc/arkos@v0.1.0
+go get github.com/Lookfukc/arkos/sdk/go@v0.1.0
 ```
 
 代码里这样引入：
@@ -21,6 +21,8 @@ go get github.com/Lookfukc/arkos@v0.1.0
 ```go
 import arkos "github.com/Lookfukc/arkos/sdk/go"
 ```
+
+Go SDK 是一个独立的模块，只依赖标准库：安装时只下载 SDK 自己，不会带上 arkos 服务端的依赖。它的版本号是 SDK 自己的，和服务端的版本各自推进。
 
 ### 2. TypeScript / JavaScript（`sdk/js`，Node.js 18+）
 

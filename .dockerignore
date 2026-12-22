@@ -12,14 +12,15 @@ bin
 /web/dist
 /internal/console/dist
 
-# 与镜像无关的文件
+# 与镜像无关的文件（sdk/go 除外：主模块引用它，编译服务端要用）
 *.md
 Makefile
 docker-compose.yml
 docker-compose.cluster.yml
 .dockerignore
 docs
-sdk
+sdk/*
+!sdk/go
 bench
 
 # 本地部署设置，里面有密码，不进构建目录

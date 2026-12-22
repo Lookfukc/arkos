@@ -1,4 +1,4 @@
-package arkos_test
+package sdke2e
 
 import (
 	"bytes"
