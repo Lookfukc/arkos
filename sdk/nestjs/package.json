@@ -1,6 +1,6 @@
 {
   "name": "@arkos/nestjs",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "NestJS module wrapper for @arkos/sdk object storage client",
   "type": "module",
   "main": "./dist/index.js",

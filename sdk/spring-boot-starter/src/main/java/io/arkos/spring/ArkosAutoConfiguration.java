@@ -2,6 +2,7 @@ package io.arkos.spring;
 
 import io.arkos.ArkosAdminClient;
 import io.arkos.ArkosClient;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -45,5 +46,12 @@ public class ArkosAutoConfiguration {
     public ArkosAdminClient arkosAdminClient(ArkosProperties props) {
         ArkosProperties.Admin adm = props.getAdmin();
         return new ArkosAdminClient(adm.getEndpoint(), adm.getUsername(), adm.getPassword());
+    }
+
+    // 启动时检查 arkos.bucket-name。没有配置任何 arkos.* 的模块（比如只引了依赖的公共包）在这里直接返回，不会去连 arkos。
+    @Bean
+    public ArkosBucketInitializer arkosBucketInitializer(ArkosProperties props, ObjectProvider<ArkosClient> client,
+                                                         ObjectProvider<ArkosAdminClient> admin) {
+        return new ArkosBucketInitializer(props, client.getIfAvailable(), admin.getIfAvailable());
     }
 }

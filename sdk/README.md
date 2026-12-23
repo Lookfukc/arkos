@@ -4,7 +4,8 @@
 
 - **零第三方依赖**：不依赖外部对象存储 SDK，全部基于各语言标准库实现 SigV4 签名与 HTTP 通信；
 - **大文件自动分片**：`Put` / `PutFile` 超过阈值（默认 16 MB，可配置）自动走分片上传（Multipart Upload），失败自动中止清理残余分片；
-- **一步建桶并授权**：在 `Options` 中传入管理口地址与管理员账号后，即可直接调用 `CreateKey` / `CreateBucketWithKey` 一步完成建桶 + 签发专属访问密钥。
+- **一步建桶并授权**：在 `Options` 中传入管理口地址与管理员账号后，即可直接调用 `CreateKey` / `CreateBucketWithKey` 一步完成建桶 + 签发专属访问密钥；
+- **启动时准备好存储桶**：Java（Spring Boot）和 NestJS 可以配置一个默认存储桶，应用启动时检查它，不存在就创建。
 
 ---
 
@@ -51,14 +52,14 @@ Maven 坐标：
 <dependency>
   <groupId>io.github.lookfukc</groupId>
   <artifactId>arkos-sdk</artifactId>
-  <version>0.1.0</version>
+  <version>0.1.1</version>
 </dependency>
 
 <!-- Spring Boot 项目：Starter 会自动传递引入 arkos-sdk -->
 <dependency>
   <groupId>io.github.lookfukc</groupId>
   <artifactId>arkos-spring-boot-starter</artifactId>
-  <version>0.1.0</version>
+  <version>0.1.1</version>
 </dependency>
 ```
 
@@ -122,6 +123,14 @@ const key = await admin.createBucketWithKey("app-uploads", { perm: "readwrite", 
       endpoint: process.env.ARKOS_ENDPOINT!,
       accessKey: process.env.ARKOS_ACCESS_KEY!,
       secretKey: process.env.ARKOS_SECRET_KEY!,
+      bucketName: "assets",       // 可选：默认存储桶
+      autoCreateBucket: true,     // 可选，默认 false：启动时存储桶不存在就创建
+      bucketPublicRead: false,    // 可选，默认 false：新建的存储桶是否公开读
+      admin: {                    // 可选：通过管理口建桶、签发密钥
+        endpoint: process.env.ARKOS_ADMIN_ENDPOINT!,
+        username: process.env.ARKOS_ADMIN_USER!,
+        password: process.env.ARKOS_ADMIN_PASSWORD!,
+      },
     }),
   ],
 })
@@ -133,10 +142,17 @@ export class FileService {
   constructor(private readonly arkos: ArkosService) {}
 
   upload(key: string, buf: Buffer) {
-    return this.arkos.put("assets", key, buf, { contentType: "image/png" });
+    return this.arkos.put(this.arkos.bucketName ?? "assets", key, buf, { contentType: "image/png" });
   }
 }
 ```
+
+启动时对存储桶的处理：
+
+- `autoCreateBucket` 打开后，启动时检查 `bucketName`，不存在就创建。新建的存储桶默认私有，`bucketPublicRead: true` 时建成公开读（这一项需要通过管理口设置，所以要配置 `admin`）。
+- 创建需要「管理」权限：配置了 `admin` 就走管理口；没有配置 `admin` 时用上面的访问密钥，它需要有「管理」权限。
+- 创建失败（没有权限、管理口密码不对、连不上 arkos）时应用启动失败，日志里写明原因。
+- `autoCreateBucket` 关着时只检查：配置了 `bucketName` 而它不存在，打一条警告，启动照常。
 
 ### 4. Python
 ```python
@@ -164,7 +180,10 @@ arkos:
   region: us-east-1            # 可选，默认 us-east-1
   part-size-mb: 8              # 可选，默认 8
   multipart-threshold-mb: 16   # 可选，默认 16
-  # 可选：需要通过代码建桶或签发密钥时再配置
+  bucket-name: assets          # 可选：默认存储桶
+  auto-create-bucket: true     # 可选，默认 false：启动时存储桶不存在就创建
+  bucket-public-read: false    # 可选，默认 false：新建的存储桶是否公开读
+  # 可选：需要通过管理口建桶或签发密钥时再配置
   admin:
     endpoint: http://127.0.0.1:9001
     username: admin
@@ -179,8 +198,31 @@ public class FileService {
     public void upload(String key, Path file) throws IOException {
         arkosClient.putFile("assets", key, file, "application/octet-stream");
     }
+
+    // 下载给浏览器的响应流：边读边写，占用的内存与文件大小无关
+    public ObjectInfo download(String key, OutputStream out) throws IOException {
+        return arkosClient.get("assets", key, out);
+    }
+
+    // 自己按流处理（例如边读边计算）：用完必须 close
+    public void scan(String key) throws IOException {
+        try (ArkosClient.StreamedObject obj = arkosClient.open("assets", key)) {
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = obj.in.read(buf)) >= 0) {
+                // 处理 buf[0..n)
+            }
+        }
+    }
 }
 ```
+
+启动时对存储桶的处理：
+
+- `auto-create-bucket` 打开后，启动时检查 `bucket-name`，不存在就创建。新建的存储桶默认私有，`bucket-public-read: true` 时建成公开读（这一项需要通过管理口设置，所以要配置 `admin`）。
+- 创建需要「管理」权限：配置了 `admin` 就走管理口；没有配置 `admin` 时用上面的访问密钥，它需要有「管理」权限。
+- 创建失败（没有权限、管理口密码不对、连不上 arkos）时应用启动失败，日志里写明原因。
+- `auto-create-bucket` 关着时只检查：配置了 `bucket-name` 而它不存在，打一条警告，启动照常。
 
 **纯 Java**
 ```java
@@ -191,6 +233,8 @@ import java.nio.file.Paths;
 ArkosClient client = new ArkosClient("http://127.0.0.1:9000", "ACCESS_KEY", "SECRET_KEY");
 client.putFile("assets", "docs/report.pdf", Paths.get("./report.pdf"), "application/pdf");
 byte[] data = client.get("assets", "docs/report.pdf");
+// 流式下载：写进任意输出流，不把整个文件读进内存
+client.get("assets", "docs/report.pdf", new FileOutputStream("./report.pdf"));
 String url = client.presignGet("assets", "docs/report.pdf", 3600);
 
 // 一步建桶 + 签发密钥（连管理口 :9001）

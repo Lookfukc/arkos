@@ -3,6 +3,7 @@ package io.arkos;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.io.ByteArrayOutputStream;
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -27,7 +28,8 @@ import java.util.regex.Pattern;
 
 /**
  * arkos 对象存储官方 Java 8+ SDK，仅依赖 JDK 标准库（HttpURLConnection），零第三方依赖。
- * 兼容 Java 8 / 11 / 17 / 21，支持小文件直传、大文件自动分片上传（Multipart Upload）、下载、删除、列举与临时预签名链接。
+ * 兼容 Java 8 / 11 / 17 / 21，支持小文件直传、大文件自动分片上传（Multipart Upload）、下载（整块读入或按流写出）、
+ * 存储桶检查与创建、删除、列举与临时预签名链接。
  */
 public class ArkosClient {
     public static final String DEFAULT_REGION = "us-east-1";
@@ -79,16 +81,54 @@ public class ArkosClient {
         }
     }
 
+    /**
+     * 按流读取的下载结果：{@link #getContent()} 是对象内容，{@link #getInfo()} 是对象的元数据。
+     * 用完必须调用 {@link #close()} 归还连接。
+     */
+    public static final class StreamedObject implements Closeable {
+        private final HttpURLConnection conn;
+        private final ObjectInfo info;
+        private final InputStream in;
+
+        StreamedObject(HttpURLConnection conn, ObjectInfo info, InputStream in) {
+            this.conn = conn;
+            this.info = info;
+            this.in = in;
+        }
+
+        /** 对象的键、大小、ETag、类型和最后修改时间。 */
+        public ObjectInfo getInfo() {
+            return info;
+        }
+
+        /** 对象内容，只能从头到尾读一遍。读完或者不再读的时候调用 {@link #close()}。 */
+        public InputStream getContent() {
+            return in;
+        }
+
+        /** 关闭内容流并归还连接。 */
+        @Override
+        public void close() throws IOException {
+            try {
+                in.close();
+            } finally {
+                conn.disconnect();
+            }
+        }
+    }
+
     private static class HttpResp {
         final int status;
+        final String message;
         final String etag;
         final String contentType;
         final String contentLength;
         final String lastModified;
         final byte[] body;
 
-        HttpResp(int status, String etag, String contentType, String contentLength, String lastModified, byte[] body) {
+        HttpResp(int status, String message, String etag, String contentType, String contentLength, String lastModified, byte[] body) {
             this.status = status;
+            this.message = message == null ? "" : message;
             this.etag = etag;
             this.contentType = contentType;
             this.contentLength = contentLength;
@@ -123,6 +163,17 @@ public class ArkosClient {
 
     public void createBucket(String bucket) throws IOException {
         ensureOk(send("PUT", "/" + awsEncode(bucket), Collections.<String, String>emptyMap(), Collections.<String, String>emptyMap(), new byte[0]));
+    }
+
+    /**
+     * 存储桶是否存在。
+     * 返回 false 只有一种情况：服务端明确回答“没有这个桶”。没有权限访问这个桶、服务端连不上等其它情况都抛出 IOException。
+     */
+    public boolean bucketExists(String bucket) throws IOException {
+        HttpResp resp = send("HEAD", "/" + awsEncode(bucket), Collections.<String, String>emptyMap(), Collections.<String, String>emptyMap(), new byte[0]);
+        if (resp.status == 404) return false;
+        ensureOk(resp);
+        return true;
     }
 
     public void deleteBucket(String bucket) throws IOException {
@@ -168,10 +219,48 @@ public class ArkosClient {
         }
     }
 
+    /** 把整个对象读进内存。文件大的时候用下面两个按流处理的方法。 */
     public byte[] get(String bucket, String key) throws IOException {
         HttpResp resp = send("GET", objectPath(bucket, key), Collections.<String, String>emptyMap(), Collections.<String, String>emptyMap(), new byte[0]);
         ensureOk(resp);
         return resp.body;
+    }
+
+    /**
+     * 下载对象并写进 out：边读边写，占用的内存与文件大小无关。适合把文件转给浏览器的响应流、或者写进本地文件。
+     * 不关闭 out。返回对象的键、大小、ETag、类型和最后修改时间。
+     */
+    public ObjectInfo get(String bucket, String key, OutputStream out) throws IOException {
+        try (StreamedObject obj = open(bucket, key)) {
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = obj.in.read(buf)) >= 0) {
+                out.write(buf, 0, n);
+            }
+            return obj.info;
+        }
+    }
+
+    /**
+     * 打开一个按流读取的下载，不把内容读进内存。适合边读边处理的大文件。
+     * 用完必须调用 close()，否则连接不会归还。
+     */
+    public StreamedObject open(String bucket, String key) throws IOException {
+        HttpURLConnection conn = openConnection("GET", objectPath(bucket, key), Collections.<String, String>emptyMap(), Collections.<String, String>emptyMap(), new byte[0]);
+        try {
+            int status = conn.getResponseCode();
+            if (status < 200 || status >= 300) {
+                // 不是成功状态就在这里抛出 IOException
+                ensureOk(readResponse(conn, status));
+            }
+            ObjectInfo info = new ObjectInfo(key, parseLongOrZero(conn.getHeaderField("Content-Length")),
+                    stripQuotes(conn.getHeaderField("ETag")), nullToEmpty(conn.getHeaderField("Content-Type")),
+                    httpDateToIso(conn.getHeaderField("Last-Modified")));
+            return new StreamedObject(conn, info, conn.getInputStream());
+        } catch (IOException | RuntimeException e) {
+            conn.disconnect();
+            throw e;
+        }
     }
 
     public void delete(String bucket, String key) throws IOException {
@@ -269,6 +358,16 @@ public class ArkosClient {
     }
 
     private HttpResp send(String method, String rawPath, Map<String, String> query, Map<String, String> extraHeaders, byte[] body) throws IOException {
+        HttpURLConnection conn = openConnection(method, rawPath, query, extraHeaders, body);
+        try {
+            return readResponse(conn);
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    /** 发出请求，把还没读响应的连接交给调用方。 */
+    private HttpURLConnection openConnection(String method, String rawPath, Map<String, String> query, Map<String, String> extraHeaders, byte[] body) throws IOException {
         String payloadHash = sha256Hex(body);
         ZonedDateTime now = ZonedDateTime.now(ZoneOffset.UTC);
         String amzDate = AMZ_DATE_FMT.format(now);
@@ -299,21 +398,36 @@ public class ArkosClient {
                 if (body.length > 0) out.write(body);
             }
         }
-        int status = conn.getResponseCode();
+        return conn;
+    }
+
+    private static HttpResp readResponse(HttpURLConnection conn) throws IOException {
+        return readResponse(conn, conn.getResponseCode());
+    }
+
+    /** 读完整条响应。status 已经取过的时候直接传进来，不再请求第二次。 */
+    private static HttpResp readResponse(HttpURLConnection conn, int status) throws IOException {
         InputStream in = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
-        byte[] respBody = readAll(in);
+        byte[] respBody;
+        try {
+            respBody = readAll(in);
+        } catch (IOException e) {
+            conn.disconnect();
+            throw e;
+        }
         String etag = conn.getHeaderField("ETag");
         String contentType = conn.getHeaderField("Content-Type");
         String contentLength = conn.getHeaderField("Content-Length");
         String lastModified = conn.getHeaderField("Last-Modified");
-        conn.disconnect();
-        return new HttpResp(status, etag == null ? "" : etag, contentType == null ? "" : contentType,
+        return new HttpResp(status, conn.getResponseMessage(), etag == null ? "" : etag, contentType == null ? "" : contentType,
                 contentLength == null ? "" : contentLength, lastModified == null ? "" : lastModified, respBody);
     }
 
     private static void ensureOk(HttpResp resp) throws IOException {
         if (resp.status >= 200 && resp.status < 300) return;
-        throw new IOException("arkos: HTTP " + resp.status + ": " + new String(resp.body, StandardCharsets.UTF_8).trim());
+        String body = new String(resp.body, StandardCharsets.UTF_8).trim();
+        // HEAD 这类请求没有响应体，错误说明用状态行里的文字（例如 Forbidden）
+        throw new IOException("arkos: HTTP " + resp.status + ": " + (body.isEmpty() ? resp.message : body));
     }
 
     private static byte[] readAll(InputStream in) throws IOException {
@@ -457,6 +571,10 @@ public class ArkosClient {
 
     private static String emptyToNull(String s) {
         return s == null || s.trim().isEmpty() ? null : s.trim();
+    }
+
+    private static String nullToEmpty(String s) {
+        return s == null ? "" : s;
     }
 
     private static String xmlTag(String xml, String tag) {

@@ -19,6 +19,15 @@ public class ArkosProperties {
     private int partSizeMb = 8;
     /** 触发自动分片上传的文件阈值（MB），默认 16 */
     private int multipartThresholdMb = 16;
+    /**
+     * 存储桶名称，可选。配置后业务代码通过 {@link #getBucketName()} 取它，不必在项目里再配一份；
+     * 启动时会检查这个桶，配合 autoCreateBucket 可以在启动时创建它。
+     */
+    private String bucketName;
+    /** 启动时存储桶不存在是否自动创建，默认 false（只检查，不存在时打一条警告，不影响启动） */
+    private boolean autoCreateBucket = false;
+    /** 自动创建的存储桶是否公开读，默认 false（私有：读取需要签名或临时链接）。公开读需要配置管理口（{@link Admin}） */
+    private boolean bucketPublicRead = false;
     /** 可选：管理口配置（用于通过代码建桶或签发访问密钥） */
     private Admin admin = new Admin();
 
@@ -68,6 +77,31 @@ public class ArkosProperties {
 
     public void setMultipartThresholdMb(int multipartThresholdMb) {
         this.multipartThresholdMb = multipartThresholdMb;
+    }
+
+    /** 存储桶名称；没有配置时为 null 或空串。 */
+    public String getBucketName() {
+        return bucketName;
+    }
+
+    public void setBucketName(String bucketName) {
+        this.bucketName = bucketName;
+    }
+
+    public boolean isAutoCreateBucket() {
+        return autoCreateBucket;
+    }
+
+    public void setAutoCreateBucket(boolean autoCreateBucket) {
+        this.autoCreateBucket = autoCreateBucket;
+    }
+
+    public boolean isBucketPublicRead() {
+        return bucketPublicRead;
+    }
+
+    public void setBucketPublicRead(boolean bucketPublicRead) {
+        this.bucketPublicRead = bucketPublicRead;
     }
 
     public Admin getAdmin() {

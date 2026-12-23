@@ -10,7 +10,7 @@
 
   <groupId>io.github.lookfukc</groupId>
   <artifactId>arkos-sdk-parent</artifactId>
-  <version>0.1.0</version>
+  <version>0.1.1</version>
   <packaging>pom</packaging>
 
   <name>arkos Java SDK (parent)</name>
@@ -36,8 +36,8 @@
   <scm>
     <connection>scm:git:https://github.com/Lookfukc/arkos.git</connection>
     <developerConnection>scm:git:ssh://git@github.com/Lookfukc/arkos.git</developerConnection>
-    <url>https://github.com/Lookfukc/arkos/tree/sdk/java/v0.1.0/sdk</url>
-    <tag>sdk/java/v0.1.0</tag>
+    <url>https://github.com/Lookfukc/arkos/tree/sdk/java/v0.1.1/sdk</url>
+    <tag>sdk/java/v0.1.1</tag>
   </scm>
 
   <modules>

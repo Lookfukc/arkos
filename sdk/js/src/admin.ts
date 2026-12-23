@@ -57,8 +57,33 @@ export class ArkosAdminClient {
     await this.call("POST", "/api/v1/buckets", { name, publicRead, quotaBytes }, true);
   }
 
+  /**
+   * 存储桶是否存在。
+   * 只有服务端明确回答「没有这个桶」时返回 false；连不上、登录失败、没有权限等其它情况都会抛出异常。
+   */
+  async bucketExists(name: string): Promise<boolean> {
+    if (!this.token) {
+      await this.login();
+    }
+    const res = await fetch(`${this.endpoint}/api/v1/buckets/${encodeURIComponent(name)}`, {
+      headers: { Authorization: `Bearer ${this.token}` },
+    });
+    if (res.status === 404) return false;
+    const env = (await res.json().catch(() => null)) as { code: number; msg: string } | null;
+    if (!res.ok || !env || env.code !== 200) {
+      throw new Error(`arkos admin: HTTP ${res.status}: ${env?.msg || res.statusText}`);
+    }
+    return true;
+  }
+
   async createKey(req: CreateKeyRequest): Promise<CreatedKey> {
-    return this.call<CreatedKey>("POST", "/api/v1/keys", req, true);
+    const { expiresDays, ...rest } = req;
+    // 有效期换算成绝对的过期时间（ISO 8601，UTC）传给服务端。
+    const body =
+      expiresDays && expiresDays > 0
+        ? { ...rest, expiresAt: new Date(Date.now() + expiresDays * 86_400_000).toISOString() }
+        : rest;
+    return this.call<CreatedKey>("POST", "/api/v1/keys", body, true);
   }
 
   async deleteKey(accessKey: string): Promise<void> {

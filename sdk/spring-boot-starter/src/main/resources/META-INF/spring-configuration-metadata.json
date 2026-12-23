@@ -54,6 +54,26 @@
       "sourceType": "io.arkos.spring.ArkosProperties"
     },
     {
+      "name": "arkos.bucket-name",
+      "type": "java.lang.String",
+      "description": "存储桶名称。配置后业务代码从 ArkosProperties.getBucketName() 取它；启动时会检查这个桶。",
+      "sourceType": "io.arkos.spring.ArkosProperties"
+    },
+    {
+      "name": "arkos.auto-create-bucket",
+      "type": "java.lang.Boolean",
+      "description": "启动时存储桶不存在是否自动创建。开启后创建失败会使应用启动失败；关闭时只检查，不存在打一条警告。",
+      "defaultValue": false,
+      "sourceType": "io.arkos.spring.ArkosProperties"
+    },
+    {
+      "name": "arkos.bucket-public-read",
+      "type": "java.lang.Boolean",
+      "description": "自动创建的存储桶是否公开读。默认 false（私有）。设为 true 需要同时配置 arkos.admin.*。",
+      "defaultValue": false,
+      "sourceType": "io.arkos.spring.ArkosProperties"
+    },
+    {
       "name": "arkos.admin.endpoint",
       "type": "java.lang.String",
       "description": "管理口地址，例如 http://127.0.0.1:9001",

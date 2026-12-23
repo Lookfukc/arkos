@@ -3,6 +3,8 @@ import { open, stat } from "node:fs/promises";
 
 export { ArkosAdminClient } from "./admin.js";
 export type { ArkosAdminOptions, CreatedKey, CreateKeyRequest, Grant } from "./admin.js";
+export { prepareBucket } from "./bucket.js";
+export type { StartupBucketClients, StartupBucketLog, StartupBucketOptions } from "./bucket.js";
 
 export const DEFAULT_REGION = "us-east-1";
 export const DEFAULT_PART_SIZE = 8 * 1024 * 1024; // 8 MB
@@ -58,6 +60,17 @@ export class ArkosClient {
   async createBucket(bucket: string): Promise<void> {
     const res = await this.request("PUT", `/${awsEncode(bucket)}`);
     await ensureOk(res);
+  }
+
+  /**
+   * 存储桶是否存在。
+   * 只有服务端明确回答「没有这个桶」时返回 false；没有权限访问这个桶、服务端连不上等其它情况都会抛出异常。
+   */
+  async bucketExists(bucket: string): Promise<boolean> {
+    const res = await this.request("HEAD", `/${awsEncode(bucket)}`);
+    if (res.status === 404) return false;
+    await ensureOk(res);
+    return true;
   }
 
   async deleteBucket(bucket: string): Promise<void> {
@@ -308,7 +321,7 @@ export class ArkosClient {
 async function ensureOk(res: Response): Promise<void> {
   if (res.ok) return;
   const text = await res.text().catch(() => "");
-  throw new Error(`arkos: HTTP ${res.status}: ${text.trim()}`);
+  throw new Error(`arkos: HTTP ${res.status}: ${text.trim() || res.statusText}`);
 }
 
 function objectPath(bucket: string, key: string): string {
