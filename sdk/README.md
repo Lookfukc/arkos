@@ -15,7 +15,7 @@
 ### 1. Go（`sdk/go`，Go 1.21+）
 
 ```bash
-go get github.com/Lookfukc/arkos/sdk/go@v0.1.1
+go get github.com/Lookfukc/arkos/sdk/go@v0.1.2
 ```
 
 代码里这样引入：
@@ -99,6 +99,13 @@ adm, _ := arkos.New("", "", "", arkos.Options{
 })
 key, err := adm.CreateBucketWithKey(ctx, "app-uploads", "app-uploads-rw", "readwrite", false, 100*1024*1024, 30)
 // key.AccessKey / key.SecretKey 可直接传给 arkos.New(...) 使用
+
+// 3) 确认存储桶存在：不存在就创建，返回是否新建；已存在时什么都不改
+created, err := client.EnsureBucket(ctx, "assets")
+// 公开读的存储桶要通过管理口创建
+created, err = adm.EnsureBucket(ctx, "app-uploads-public", arkos.EnsureBucketOptions{PublicRead: true})
+// 只查不建
+exists, err := client.BucketExists(ctx, "assets")
 ```
 
 ### 2. TypeScript / JavaScript
@@ -174,6 +181,12 @@ url = client.presign_get("assets", "docs/report.pdf", expires_seconds=3600)
 # 一步建桶 + 签发密钥（连管理口 :9001）
 admin = ArkosAdminClient("http://127.0.0.1:9001", "admin", "...")
 key = admin.create_bucket_with_key("app-uploads", perm="readwrite", expires_days=30)
+
+# 确认存储桶存在：不存在就创建，返回是否新建；已存在时什么都不改
+client.ensure_bucket("assets")
+admin.ensure_bucket("app-uploads-public", public_read=True, quota_bytes=100 * 1024 * 1024)
+# 只查不建
+client.bucket_exists("assets")
 ```
 
 ### 5. Java / Spring Boot（Java 8+）

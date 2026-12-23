@@ -1,4 +1,4 @@
-"""arkos 管理口 Python 客户端：用于通过代码建桶与创建访问密钥。"""
+"""arkos 管理口 Python 客户端：用管理员账号建桶、确认存储桶存在、创建访问密钥。"""
 
 from __future__ import annotations
 
@@ -47,7 +47,40 @@ class ArkosAdminClient:
             self._login()
 
     def create_bucket(self, name: str, *, public_read: bool = False, quota_bytes: int = 0) -> None:
+        """创建存储桶。public_read 为 True 时允许匿名读取；quota_bytes 是容量配额的字节数，0 表示不限。
+
+        存储桶已经存在时抛出 status 为 409 的 ArkosError。
+        """
         self._call("POST", "/api/v1/buckets", {"name": name, "publicRead": public_read, "quotaBytes": quota_bytes})
+
+    def bucket_exists(self, name: str) -> bool:
+        """存储桶存在返回 True，不存在返回 False。
+
+        其它失败（没有权限、网络错误等）抛出 ArkosError，这时不能当作存储桶不存在。
+        """
+        try:
+            self._call("GET", f"/api/v1/buckets/{urllib.parse.quote(name, safe='')}")
+        except ArkosError as e:
+            if e.status == 404:
+                return False
+            raise
+        return True
+
+    def ensure_bucket(self, name: str, *, public_read: bool = False, quota_bytes: int = 0) -> bool:
+        """存储桶不存在时创建它并返回 True；已经存在时什么都不做并返回 False。
+
+        已经存在的存储桶保持原来的设置不变。多个进程同时对同一个存储桶调用它，只会建出一个存储桶。
+        public_read 和 quota_bytes 的含义同 create_bucket，只在创建时生效。
+        """
+        if self.bucket_exists(name):
+            return False
+        try:
+            self.create_bucket(name, public_read=public_read, quota_bytes=quota_bytes)
+        except ArkosError as e:
+            if e.status == 409:  # 另一个进程刚好建好了
+                return False
+            raise
+        return True
 
     def create_key(self, name: str, grants: List[Dict[str, str]], *, expires_days: int = 0) -> CreatedKey:
         """创建访问密钥，返回的 secret_key 只在这一次给出。expires_days 是有效天数，0 表示永不过期。"""

@@ -73,11 +73,7 @@ func (c *Client) CreateBucketWithKey(
 	if keyName == "" {
 		keyName = bucket + "-key"
 	}
-	if err := c.adminCall(ctx, http.MethodPost, "/api/v1/buckets", map[string]any{
-		"name":       bucket,
-		"publicRead": publicRead,
-		"quotaBytes": quotaBytes,
-	}, true, nil); err != nil {
+	if err := c.createBucketAdmin(ctx, bucket, publicRead, quotaBytes); err != nil {
 		return CreatedKey{}, err
 	}
 	return c.CreateKey(ctx, CreateKeyRequest{

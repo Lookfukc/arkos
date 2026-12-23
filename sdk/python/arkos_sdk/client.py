@@ -66,7 +66,37 @@ class ArkosClient:
         self._timeout = timeout
 
     def create_bucket(self, bucket: str) -> None:
+        """创建私有存储桶。存储桶已经存在时抛出 status 为 409 的 ArkosError。"""
         self._request("PUT", f"/{_aws_encode(bucket)}")
+
+    def bucket_exists(self, bucket: str) -> bool:
+        """存储桶存在返回 True，不存在返回 False。
+
+        其它失败（没有权限、网络错误等）抛出 ArkosError，这时不能当作存储桶不存在。
+        """
+        try:
+            self._request("HEAD", f"/{_aws_encode(bucket)}")
+        except ArkosError as e:
+            if e.status == 404:
+                return False
+            raise
+        return True
+
+    def ensure_bucket(self, bucket: str) -> bool:
+        """存储桶不存在时创建它并返回 True；已经存在时什么都不做并返回 False。
+
+        通过数据口完成：密钥需要有管理存储桶的权限，建出来的是私有存储桶。
+        需要公开读或容量配额时，改用 ArkosAdminClient.ensure_bucket。
+        """
+        if self.bucket_exists(bucket):
+            return False
+        try:
+            self.create_bucket(bucket)
+        except ArkosError as e:
+            if e.status == 409:  # 另一个进程刚好建好了
+                return False
+            raise
+        return True
 
     def delete_bucket(self, bucket: str) -> None:
         self._request("DELETE", f"/{_aws_encode(bucket)}")

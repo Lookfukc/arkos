@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +36,12 @@ type fakeAdmin struct {
 	renews        int // 续期成功的次数
 	renewAttempts int
 	password      string // 设成别的值相当于管理员改了密码
+
+	buckets      []string // 已经存在的存储桶
+	bucketBodies []string // 建存储桶接口收到的每一个请求体，被拒绝的也算
+	lookupStatus int      // 非 0 时查存储桶接口一律回这个状态码
+	createStatus int      // 非 0 时建存储桶接口一律回这个状态码
+	raceOnCreate bool     // 为 true 时查存储桶一律说不存在、建存储桶一律说已存在，模拟两个进程同时在建
 }
 
 type envelope struct {
@@ -105,7 +112,44 @@ func (f *fakeAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/api/v1/buckets/") {
+		if f.lookupStatus != 0 {
+			writeJSON(w, f.lookupStatus, f.lookupStatus, "没有权限", nil)
+			return
+		}
+		name := strings.TrimPrefix(r.URL.Path, "/api/v1/buckets/")
+		if !slices.Contains(f.buckets, name) || f.raceOnCreate {
+			writeJSON(w, http.StatusNotFound, 404, "存储桶不存在", nil)
+			return
+		}
+		writeJSON(w, http.StatusOK, 200, "操作成功", nil)
+		return
+	}
+	if r.Method == "POST" && r.URL.Path == "/api/v1/buckets" {
+		raw, _ := io.ReadAll(r.Body)
+		f.bucketBodies = append(f.bucketBodies, string(raw))
+		if f.createStatus != 0 {
+			writeJSON(w, f.createStatus, f.createStatus, "服务端出了点问题", nil)
+			return
+		}
+		if slices.Contains(f.buckets, nameOf(raw)) || f.raceOnCreate {
+			writeJSON(w, http.StatusConflict, 409, "桶已存在", nil)
+			return
+		}
+		f.buckets = append(f.buckets, nameOf(raw))
+		writeJSON(w, http.StatusOK, 200, "操作成功", nil)
+		return
+	}
 	writeJSON(w, http.StatusOK, 200, "操作成功", nil)
+}
+
+// nameOf 取出建存储桶请求体里的 name。
+func nameOf(body []byte) string {
+	var req struct {
+		Name string `json:"name"`
+	}
+	_ = json.Unmarshal(body, &req)
+	return req.Name
 }
 
 // expire 作废当前的访问令牌，相当于登录状态过期了。

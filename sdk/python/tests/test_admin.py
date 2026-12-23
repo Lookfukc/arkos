@@ -28,6 +28,11 @@ class FakeAdmin:
         self.renews = 0
         self.renew_attempts = 0
         self.password = PASSWORD
+        self.buckets = []  # 已经存在的存储桶
+        self.bucket_bodies = []  # 建存储桶接口收到的每一个请求体，被拒绝的也算
+        self.lookup_status = 0  # 非 0 时查存储桶接口一律回这个状态码
+        self.create_status = 0  # 非 0 时建存储桶接口一律回这个状态码
+        self.race_on_create = False  # 查存储桶一律说不存在、建存储桶一律说已存在，模拟两个进程同时在建
 
     def handle(self, method, path, body, authorization):
         """返回 (HTTP 状态码, 说明, data)。"""
@@ -51,6 +56,21 @@ class FakeAdmin:
             if method == "POST" and path == "/api/v1/keys":
                 self.key_bodies.append(json.dumps(body, ensure_ascii=False))
                 return 200, "操作成功", {"accessKey": "AKTEST00000000000002", "secretKey": "SKTEST00000000000002", "name": "app", "enabled": True}
+            if method == "GET" and path.startswith("/api/v1/buckets/"):
+                if self.lookup_status:
+                    return self.lookup_status, "没有权限", None
+                name = path[len("/api/v1/buckets/"):]
+                if name not in self.buckets or self.race_on_create:
+                    return 404, "存储桶不存在", None
+                return 200, "操作成功", None
+            if method == "POST" and path == "/api/v1/buckets":
+                self.bucket_bodies.append(json.dumps(body, ensure_ascii=False))
+                if self.create_status:
+                    return self.create_status, "服务端出了点问题", None
+                if body.get("name") in self.buckets or self.race_on_create:
+                    return 409, "桶已存在", None
+                self.buckets.append(body.get("name"))
+                return 200, "操作成功", None
             return 200, "操作成功", None
 
     def _issue(self):
@@ -210,6 +230,53 @@ class AdminClientTest(unittest.TestCase):
         self.assert_counts(logins=1, login_attempts=1, renews=1, renew_attempts=1)
         self.assertGreaterEqual(counts["key_hits"], 18)
         self.assertLessEqual(counts["key_hits"], 33)
+
+    def test_bucket_exists(self):
+        self.fake.buckets.append("photos")
+        self.assertTrue(self.client.bucket_exists("photos"))
+        self.assertFalse(self.client.bucket_exists("videos"))
+        self.assert_counts(logins=1)
+
+    def test_ensure_bucket_creates_then_does_nothing(self):
+        self.assertTrue(self.client.ensure_bucket("photos"))
+        self.assertFalse(self.client.ensure_bucket("photos"))
+        self.assertEqual(self.fake.bucket_bodies, ['{"name": "photos", "publicRead": false, "quotaBytes": 0}'])
+        self.assertEqual(self.fake.buckets, ["photos"])
+
+    def test_ensure_bucket_public_read_and_quota(self):
+        self.assertTrue(self.client.ensure_bucket("static-site", public_read=True, quota_bytes=1024))
+        body = json.loads(self.fake.bucket_bodies[0])
+        self.assertEqual(body, {"name": "static-site", "publicRead": True, "quotaBytes": 1024})
+
+    def test_ensure_bucket_keeps_existing_bucket(self):
+        self.fake.buckets.append("photos")
+        self.assertFalse(self.client.ensure_bucket("photos", public_read=True))
+        self.assertEqual(self.fake.bucket_bodies, [])
+
+    def test_ensure_bucket_when_another_process_created_it_first(self):
+        self.fake.race_on_create = True
+        self.assertFalse(self.client.ensure_bucket("photos"))
+        self.assertEqual(len(self.fake.bucket_bodies), 1)
+
+    def test_ensure_bucket_stops_when_lookup_fails(self):
+        self.fake.lookup_status = 403
+        with self.assertRaises(ArkosError) as caught:
+            self.client.ensure_bucket("photos")
+        self.assertEqual(caught.exception.status, 403)
+        self.assertEqual(self.fake.bucket_bodies, [])
+
+    def test_ensure_bucket_reports_create_failure(self):
+        self.fake.create_status = 500
+        with self.assertRaises(ArkosError) as caught:
+            self.client.ensure_bucket("photos")
+        self.assertEqual(caught.exception.status, 500)
+
+    def test_create_bucket_with_key_fails_on_existing_bucket(self):
+        self.fake.buckets.append("photos")
+        with self.assertRaises(ArkosError) as caught:
+            self.client.create_bucket_with_key("photos")
+        self.assertEqual(caught.exception.status, 409)
+        self.assert_counts(logins=1, key_hits=0)
 
 
 if __name__ == "__main__":
