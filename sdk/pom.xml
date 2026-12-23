@@ -10,7 +10,7 @@
 
   <groupId>io.github.lookfukc</groupId>
   <artifactId>arkos-sdk-parent</artifactId>
-  <version>0.1.1</version>
+  <version>0.1.2</version>
   <packaging>pom</packaging>
 
   <name>arkos Java SDK (parent)</name>
@@ -36,8 +36,8 @@
   <scm>
     <connection>scm:git:https://github.com/Lookfukc/arkos.git</connection>
     <developerConnection>scm:git:ssh://git@github.com/Lookfukc/arkos.git</developerConnection>
-    <url>https://github.com/Lookfukc/arkos/tree/sdk/java/v0.1.1/sdk</url>
-    <tag>sdk/java/v0.1.1</tag>
+    <url>https://github.com/Lookfukc/arkos/tree/sdk/java/v0.1.2/sdk</url>
+    <tag>sdk/java/v0.1.2</tag>
   </scm>
 
   <modules>
@@ -99,6 +99,13 @@
               </goals>
             </execution>
           </executions>
+        </plugin>
+
+        <!-- 跑测试 -->
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-surefire-plugin</artifactId>
+          <version>3.2.5</version>
         </plugin>
 
         <!-- 签名：每个文件旁边生成一个 .asc -->

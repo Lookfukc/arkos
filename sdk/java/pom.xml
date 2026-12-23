@@ -7,7 +7,7 @@
   <parent>
     <groupId>io.github.lookfukc</groupId>
     <artifactId>arkos-sdk-parent</artifactId>
-    <version>0.1.1</version>
+    <version>0.1.2</version>
     <relativePath>../pom.xml</relativePath>
   </parent>
 
@@ -15,4 +15,13 @@
 
   <name>arkos Java SDK</name>
   <description>Zero-dependency Java 8+ SDK for arkos object storage.</description>
+
+  <dependencies>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <version>5.10.2</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
 </project>

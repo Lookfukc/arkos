@@ -4,10 +4,18 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "arkos-sdk"
-version = "0.1.0"
+version = "0.1.1"
 description = "Zero-dependency Python SDK for arkos object storage"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+authors = [{name = "lookfukc"}]
 requires-python = ">=3.9"
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Lookfukc/arkos"
+Repository = "https://github.com/Lookfukc/arkos"
+Documentation = "https://github.com/Lookfukc/arkos/blob/main/sdk/README.md"
 
 [tool.setuptools.packages.find]
 include = ["arkos_sdk*"]

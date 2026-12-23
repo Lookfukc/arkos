@@ -1,22 +1,47 @@
 {
   "name": "@arkos/nestjs",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "NestJS module wrapper for @arkos/sdk object storage client",
   "type": "module",
-  "main": "./dist/index.js",
-  "types": "./dist/index.d.ts",
+  "main": "./dist/cjs/index.js",
+  "types": "./dist/cjs/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/esm/index.d.ts",
+      "import": "./dist/esm/index.js",
+      "require": "./dist/cjs/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
   "scripts": {
-    "build": "tsc"
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+    "build": "npm run clean && tsc -p tsconfig.esm.json && tsc -p tsconfig.cjs.json && node scripts/mark-cjs.mjs",
+    "test": "npm run build && node --test test/load.test.mjs test/load.test.cjs"
+  },
+  "keywords": [
+    "arkos",
+    "nestjs",
+    "object-storage",
+    "s3"
+  ],
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lookfukc/arkos.git",
+    "directory": "sdk/nestjs"
+  },
+  "dependencies": {
+    "@arkos/sdk": "^0.1.2"
+  },
+  "peerDependencies": {
+    "@nestjs/common": ">=9.0.0"
   },
   "devDependencies": {
     "@nestjs/common": "^9.0.0",
     "@types/node": "^18.19.0",
+    "reflect-metadata": "^0.2.2",
     "typescript": "^5.8.0"
-  },
-  "dependencies": {
-    "@arkos/sdk": "file:../js"
-  },
-  "peerDependencies": {
-    "@nestjs/common": ">=9.0.0"
   }
 }

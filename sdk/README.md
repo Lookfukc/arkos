@@ -6,6 +6,7 @@
 - **大文件自动分片**：`Put` / `PutFile` 超过阈值（默认 16 MB，可配置）自动走分片上传（Multipart Upload），失败自动中止清理残余分片；
 - **一步建桶并授权**：在 `Options` 中传入管理口地址与管理员账号后，即可直接调用 `CreateKey` / `CreateBucketWithKey` 一步完成建桶 + 签发专属访问密钥；
 - **启动时准备好存储桶**：Java（Spring Boot）和 NestJS 可以配置一个默认存储桶，应用启动时检查它，不存在就创建。
+- **登录状态自动续期**：通过管理员账号调用管理口时，登录状态失效会自动续期或重新登录，再重试原来的请求，调用方不用处理。
 
 ---
 
@@ -14,7 +15,7 @@
 ### 1. Go（`sdk/go`，Go 1.21+）
 
 ```bash
-go get github.com/Lookfukc/arkos/sdk/go@v0.1.0
+go get github.com/Lookfukc/arkos/sdk/go@v0.1.1
 ```
 
 代码里这样引入：
@@ -29,6 +30,13 @@ Go SDK 是一个独立的模块，只依赖标准库：安装时只下载 SDK �
 
 ```bash
 npm install @arkos/sdk
+```
+
+`import` 和 `require` 两种写法都可以：
+
+```ts
+import { ArkosClient, ArkosAdminClient } from "@arkos/sdk";
+// const { ArkosClient, ArkosAdminClient } = require("@arkos/sdk");
 ```
 
 ### 3. NestJS（`sdk/nestjs`）
@@ -52,14 +60,14 @@ Maven 坐标：
 <dependency>
   <groupId>io.github.lookfukc</groupId>
   <artifactId>arkos-sdk</artifactId>
-  <version>0.1.1</version>
+  <version>0.1.2</version>
 </dependency>
 
 <!-- Spring Boot 项目：Starter 会自动传递引入 arkos-sdk -->
 <dependency>
   <groupId>io.github.lookfukc</groupId>
   <artifactId>arkos-spring-boot-starter</artifactId>
-  <version>0.1.1</version>
+  <version>0.1.2</version>
 </dependency>
 ```
 
@@ -241,3 +249,16 @@ String url = client.presignGet("assets", "docs/report.pdf", 3600);
 ArkosAdminClient admin = new ArkosAdminClient("http://127.0.0.1:9001", "admin", "...");
 ArkosAdminClient.CreatedKey key = admin.createBucketWithKey("app-uploads", "app-uploads-rw", "readwrite", false, 0, 30);
 ```
+
+---
+
+## 三、管理口的登录状态
+
+用管理员账号调用管理口（建桶、签发密钥等）时，SDK 先登录，拿到访问令牌和刷新令牌。访问令牌默认 2 小时有效，刷新令牌默认 7 天，由服务端的 `ARKOS_ACCESS_TOKEN_TTL` 和 `ARKOS_REFRESH_TOKEN_TTL` 决定。
+
+登录状态失效时不用自己处理，五个 SDK 的管理口客户端做法一样：
+
+- 请求被回「登录已失效」：先用刷新令牌续期，再重试原来的请求，调用方感觉不到；
+- 续期不了（刷新令牌过期，或者这个会话已经在别处退出）：用配置的管理员账号重新登录，再重试原来的请求；
+- 用户名或密码不对：直接报错，不重试；
+- 同一时刻有多个请求撞上失效：只续期或重新登录一次，其余请求等它完成后用新的令牌重试。

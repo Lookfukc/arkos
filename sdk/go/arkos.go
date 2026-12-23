@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -57,7 +58,11 @@ type Client struct {
 	adminEndpoint      string
 	adminUser          string
 	adminPassword      string
-	adminToken         string
+
+	// 管理口的登录状态。adminMu 保护这两个字段，并保证同一时刻只有一个协程在登录或换令牌。
+	adminMu      sync.Mutex
+	adminToken   string
+	adminRefresh string
 }
 
 // ObjectInfo 是对象的元信息。

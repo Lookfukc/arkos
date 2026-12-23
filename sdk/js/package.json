@@ -1,25 +1,42 @@
 {
   "name": "@arkos/sdk",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Zero-dependency TypeScript/JavaScript SDK for arkos object storage (Node.js 18+)",
   "type": "module",
-  "main": "./dist/index.js",
-  "types": "./dist/index.d.ts",
+  "main": "./dist/cjs/index.js",
+  "types": "./dist/cjs/index.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js",
-      "default": "./dist/index.js"
+      "types": "./dist/esm/index.d.ts",
+      "import": "./dist/esm/index.js",
+      "require": "./dist/cjs/index.js"
     }
   },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "sideEffects": false,
   "scripts": {
-    "build": "tsc"
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+    "build": "npm run clean && tsc -p tsconfig.esm.json && tsc -p tsconfig.cjs.json && node scripts/mark-cjs.mjs",
+    "test": "npm run build && node --test test/admin.test.mjs test/admin.test.cjs"
+  },
+  "keywords": [
+    "arkos",
+    "object-storage",
+    "s3"
+  ],
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lookfukc/arkos.git",
+    "directory": "sdk/js"
   },
   "devDependencies": {
     "@types/node": "^18.19.0",
     "typescript": "^5.8.0"
-  },
-  "engines": {
-    "node": ">=18.0.0"
   }
 }

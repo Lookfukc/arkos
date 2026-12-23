@@ -14,6 +14,9 @@ import java.util.regex.Pattern;
 
 /**
  * arkos 管理口 Java 8+ 客户端：用于通过代码检查、创建存储桶与创建访问密钥（零第三方依赖，兼容 Java 8–21）。
+ *
+ * <p>用管理员账号登录后才能调用。登录状态失效时（接口回答 401）客户端会自动续期，续不回来就用账号密码重新登录，
+ * 再把这次的请求重试一次；同一个客户端可以被多个线程共用，同一时刻只会有一个线程去续期或登录。
  */
 public class ArkosAdminClient {
     private static final Pattern SUCCESS_CODE = Pattern.compile("\"code\"\\s*:\\s*200(?![0-9])");
@@ -29,16 +32,36 @@ public class ArkosAdminClient {
             this.message = message;
         }
 
-        /** 响应体；响应体为空时用 HTTP 状态文字（例如 Forbidden）。 */
+        /** 服务端的错误说明：优先取响应体里的 msg；响应体为空时用 HTTP 状态文字（例如 Forbidden）。 */
         String detail() {
-            return text.trim().isEmpty() ? (message == null ? "" : message) : text;
+            String msg = jsonStr(text, "msg");
+            if (!msg.isEmpty()) return msg;
+            return text.trim().isEmpty() ? (message == null ? "" : message) : text.trim();
+        }
+
+        boolean ok() {
+            // 业务码写在响应体里；不留死 JSON 的排版（冒号两边有没有空格都认）。
+            return status >= 200 && status < 300 && SUCCESS_CODE.matcher(text).find();
+        }
+    }
+
+    private static class Session {
+        final String accessToken;
+        final String refreshToken;
+
+        Session(String accessToken, String refreshToken) {
+            this.accessToken = accessToken;
+            this.refreshToken = refreshToken;
         }
     }
 
     private final String endpoint;
     private final String username;
     private final String password;
+    private final Object sessionLock = new Object();
+    /** 下面两个只在 sessionLock 里读写。 */
     private String token = "";
+    private String refreshToken = "";
 
     public static class CreatedKey {
         public final String accessKey;
@@ -63,11 +86,14 @@ public class ArkosAdminClient {
         this.password = password;
     }
 
+    /**
+     * 用账号密码登录。不调用也行：第一次调用需要登录的接口时会自动登录。
+     * 用户名或密码不对时抛出 IOException。
+     */
     public void login() throws IOException {
-        String body = "{\"username\":\"" + esc(username) + "\",\"password\":\"" + esc(password) + "\"}";
-        String json = call("POST", "/api/v1/auth/login", body, false);
-        this.token = jsonStr(json, "accessToken");
-        if (this.token.isEmpty()) throw new IOException("arkos admin: login failed");
+        synchronized (sessionLock) {
+            save(doLogin());
+        }
     }
 
     /**
@@ -75,17 +101,22 @@ public class ArkosAdminClient {
      * 返回 false 只有一种情况：服务端明确回答“没有这个桶”。管理口连不上、登录失败等其它情况都抛出 IOException。
      */
     public boolean bucketExists(String name) throws IOException {
-        HttpResp resp = send("GET", "/api/v1/buckets/" + URLEncoder.encode(name, "UTF-8"), null, true);
+        HttpResp resp = authed("GET", "/api/v1/buckets/" + URLEncoder.encode(name, "UTF-8"), null);
         if (resp.status == 404) return false;
-        if (resp.status >= 200 && resp.status < 300 && SUCCESS_CODE.matcher(resp.text).find()) return true;
-        throw new IOException("arkos admin: HTTP " + resp.status + ": " + resp.detail());
+        if (resp.ok()) return true;
+        throw failed(resp);
     }
 
     public void createBucket(String name, boolean publicRead, long quotaBytes) throws IOException {
         String body = "{\"name\":\"" + esc(name) + "\",\"publicRead\":" + publicRead + ",\"quotaBytes\":" + quotaBytes + "}";
-        call("POST", "/api/v1/buckets", body, true);
+        call("POST", "/api/v1/buckets", body);
     }
 
+    /**
+     * 创建访问密钥。
+     *
+     * @param expiresDays 有效期（天），从现在算起；传 0 表示永不过期
+     */
     public CreatedKey createKey(String name, String bucket, String prefix, String perm, int expiresDays) throws IOException {
         StringBuilder sb = new StringBuilder();
         sb.append("{\"name\":\"").append(esc(name)).append("\",\"grants\":[{\"bucket\":\"")
@@ -94,12 +125,12 @@ public class ArkosAdminClient {
         // 有效期换算成绝对的过期时间（RFC 3339，UTC）传给服务端。
         if (expiresDays > 0) sb.append(",\"expiresAt\":\"").append(Instant.now().plusSeconds(expiresDays * 86400L)).append('"');
         sb.append("}");
-        String json = call("POST", "/api/v1/keys", sb.toString(), true);
+        String json = call("POST", "/api/v1/keys", sb.toString());
         return new CreatedKey(jsonStr(json, "accessKey"), jsonStr(json, "secretKey"), name);
     }
 
     public void deleteKey(String accessKey) throws IOException {
-        call("DELETE", "/api/v1/keys/" + URLEncoder.encode(accessKey, "UTF-8"), null, true);
+        call("DELETE", "/api/v1/keys/" + URLEncoder.encode(accessKey, "UTF-8"), null);
     }
 
     /** 一步完成：创建存储桶 + 为该桶创建专属授权密钥。 */
@@ -115,30 +146,86 @@ public class ArkosAdminClient {
         );
     }
 
-    private String call(String method, String path, String jsonBody, boolean needAuth) throws IOException {
-        HttpResp resp = send(method, path, jsonBody, needAuth);
-        // 业务码写在响应体里；不留死 JSON 的排版（冒号两边有没有空格都认）。
-        boolean ok = SUCCESS_CODE.matcher(resp.text).find();
-        if (resp.status < 200 || resp.status >= 300 || !ok) {
-            throw new IOException("arkos admin: HTTP " + resp.status + ": " + resp.detail());
-        }
+    /** 发请求，不是成功的回答就抛出 IOException；成功时返回响应体。 */
+    private String call(String method, String path, String jsonBody) throws IOException {
+        HttpResp resp = authed(method, path, jsonBody);
+        if (!resp.ok()) throw failed(resp);
         return resp.text;
     }
 
-    private HttpResp send(String method, String path, String jsonBody, boolean needAuth) throws IOException {
-        if (needAuth && token.isEmpty()) login();
+    /** 带登录状态发一次请求；登录状态失效（401）就换新的再试一次。返回服务端最终的回答，由调用方判断成没成功。 */
+    private HttpResp authed(String method, String path, String jsonBody) throws IOException {
+        String used = accessToken();
+        HttpResp resp = send(method, path, jsonBody, used);
+        if (resp.status != 401) return resp;
+        return send(method, path, jsonBody, renew(used));
+    }
+
+    private String accessToken() throws IOException {
+        synchronized (sessionLock) {
+            if (token.isEmpty()) save(doLogin());
+            return token;
+        }
+    }
+
+    /**
+     * 登录状态失效后换一对新的令牌。别的线程已经换过就直接用它的；否则先用刷新令牌续期（不会产生新的登录记录），
+     * 续不回来再用账号密码登录。两种都不行时抛出 IOException，不会再重试。
+     */
+    private String renew(String stale) throws IOException {
+        synchronized (sessionLock) {
+            if (!token.isEmpty() && !token.equals(stale)) return token;
+            if (!refreshToken.isEmpty()) {
+                try {
+                    save(doRefresh());
+                    return token;
+                } catch (IOException e) {
+                    // 刷新令牌也过期了，或者登录状态被停用了：改用账号密码重新登录
+                }
+            }
+            save(doLogin());
+            return token;
+        }
+    }
+
+    private void save(Session s) throws IOException {
+        if (s.accessToken.isEmpty()) throw new IOException("arkos admin: login failed");
+        token = s.accessToken;
+        refreshToken = s.refreshToken;
+    }
+
+    private Session doLogin() throws IOException {
+        String body = "{\"username\":\"" + esc(username) + "\",\"password\":\"" + esc(password) + "\"}";
+        return session(send("POST", "/api/v1/auth/login", body, null));
+    }
+
+    private Session doRefresh() throws IOException {
+        String body = "{\"refreshToken\":\"" + esc(refreshToken) + "\"}";
+        return session(send("POST", "/api/v1/auth/refresh", body, null));
+    }
+
+    private static Session session(HttpResp resp) throws IOException {
+        if (!resp.ok()) throw failed(resp);
+        return new Session(jsonStr(resp.text, "accessToken"), jsonStr(resp.text, "refreshToken"));
+    }
+
+    private static IOException failed(HttpResp resp) {
+        return new IOException("arkos admin: HTTP " + resp.status + ": " + resp.detail());
+    }
+
+    private HttpResp send(String method, String path, String jsonBody, String bearer) throws IOException {
         URL url = new URL(endpoint + path);
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
         try {
             conn.setConnectTimeout(15_000);
             conn.setReadTimeout(30_000);
             conn.setRequestMethod(method);
-            if (needAuth) conn.setRequestProperty("Authorization", "Bearer " + token);
+            if (bearer != null) conn.setRequestProperty("Authorization", "Bearer " + bearer);
             if (jsonBody != null) {
                 byte[] bytes = jsonBody.getBytes(StandardCharsets.UTF_8);
                 conn.setRequestProperty("Content-Type", "application/json");
+                // 请求体很小，不设成流式：流式请求遇到 401 时 JDK 会丢掉响应体，服务端给的错误说明就读不到了
                 conn.setDoOutput(true);
-                conn.setFixedLengthStreamingMode(bytes.length);
                 try (OutputStream out = conn.getOutputStream()) {
                     out.write(bytes);
                 }
