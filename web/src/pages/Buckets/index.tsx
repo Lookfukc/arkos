@@ -252,14 +252,12 @@ const Buckets: React.FC = () => {
       title: t("overview.objectCount"),
       dataIndex: "objects",
       width: 90,
-      align: "right",
       render: (n: number, row) => usageCell(row, n.toLocaleString()),
     },
     {
       title: t("大小"),
       dataIndex: "size",
       width: 100,
-      align: "right",
       render: (n: number, row) => usageCell(row, formatSize(n)),
     },
     {

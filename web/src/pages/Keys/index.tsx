@@ -166,7 +166,6 @@ const Keys: React.FC = () => {
     {
       title: t("权限"),
       dataIndex: "grants",
-      width: 120,
       ellipsis: true,
       render: (grants: Grant[]) => <GrantTags grants={grants} />,
     },
@@ -192,7 +191,7 @@ const Keys: React.FC = () => {
     {
       title: t("有效期"),
       dataIndex: "expiresAt",
-      width: 180,
+      width: 100,
       render: (expiresAt: string | null) => {
         if (!expiresAt) return <Tag>{t("永不过期")}</Tag>;
         const expired = new Date(expiresAt).getTime() <= Date.now();
@@ -212,7 +211,6 @@ const Keys: React.FC = () => {
     {
       title: t("common.actions"),
       key: "actions",
-      width: 140,
       render: (_: unknown, row) => (
         <Space size={0}>
           <Button type="link" size="small" onClick={() => openEdit(row)}>
