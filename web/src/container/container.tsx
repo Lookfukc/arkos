@@ -17,7 +17,7 @@ import {
   UsergroupAddOutlined,
 } from "@ant-design/icons";
 import { Outlet, useLocation, useNavigate } from "react-router-dom";
-import { Suspense, useEffect, useMemo, useState } from "react";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import authService from "@/api/service/authService";
 import AvatarBar from "@/components/AvatarBar";
 import UploadPanel from "@/components/UploadPanel";
@@ -37,6 +37,12 @@ const Container: React.FC = () => {
   const setLogout = useAuthStore((s) => s.setLogout);
   const superUser = isSuperAdmin(user);
   const [collapsed, setCollapsed] = useState(false);
+  const contentRef = useRef<HTMLDivElement>(null);
+
+  // 内容区自己滚动，切换页面后把它拉回顶部
+  useEffect(() => {
+    contentRef.current?.scrollTo({ top: 0 });
+  }, [pathname]);
 
   const menuItems = useMemo<MenuProps["items"]>(() => {
     const items: { key: string; label: string; icon: React.ReactNode; superOnly?: boolean }[] = [
@@ -153,7 +159,7 @@ const Container: React.FC = () => {
             onClick={onMenuClick}
           />
         </Sider>
-        <Content className="container-content">
+        <Content className="container-content" ref={contentRef}>
           <div className="content-inner">
             <Suspense
               fallback={

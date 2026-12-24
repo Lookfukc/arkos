@@ -78,8 +78,10 @@ html.dark-theme {
   --tl-stamp-red: #ef4444;
 }
 
+// 整个控制台固定为一屏高：顶栏和侧边栏留在原位，只有内容区滚动
 .container-layout {
-  min-height: 100vh;
+  height: 100vh;
+  height: 100dvh;
   background: var(--tl-bg-layout) !important;
 
   > .ant-layout {
@@ -171,10 +173,14 @@ html.dark-theme {
   .ant-layout-sider-children {
     display: flex;
     flex-direction: column;
+    min-height: 0;
   }
 
+  // 窗口很矮时菜单在折叠按钮上方滚动
   .ant-menu {
     flex: 1;
+    min-height: 0;
+    overflow: hidden auto;
     border-inline-end: none !important;
     background: transparent !important;
   }
@@ -222,6 +228,7 @@ html.dark-theme {
 }
 
 // ===== 内容区 =====
+// 控制台唯一的滚动区域
 .container-content {
   position: relative;
   padding: 24px 28px;
