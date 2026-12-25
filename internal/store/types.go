@@ -87,6 +87,7 @@ type Checksum struct {
 // ClusterHealth 是集群概况。UnderReplicated / Unavailable 是分区里「副本少于目标数」和「一个在线副本都没有」的个数，
 // VolumesUnderReplicated / VolumesUnavailable 是卷里同样的两个数，
 // VolumesBehind 是「名单里写着有这份、实际却比主副本短」的卷数（按在线节点自己报上来的数加起来）。
+// 目标份数按节点数拿得到多少算多少（单机就是 1 份）：节点不够造成的「少」不算缺副本，Replicas 里仍是设置的数。
 type ClusterHealth struct {
 	Total                  int64  `json:"total"`
 	Online                 int64  `json:"online"`
@@ -188,6 +189,8 @@ type Meta interface {
 	ListOpLogs(ctx context.Context, page, pageSize int) (Page[OpLog], error)
 	ListOpLogsByAdmin(ctx context.Context, adminID int64, page, pageSize int) (Page[OpLog], error)
 	PruneLogs(ctx context.Context, before time.Time) (int64, error)
+	// PruneTraffic 删掉 before 之前的流量记录（合计和明细一起），返回删了几条
+	PruneTraffic(ctx context.Context, before time.Time) (int64, error)
 	GetSetting(ctx context.Context, key string) (string, error)
 	SetSetting(ctx context.Context, key, value string) error
 	// 没有这个设置才写入，返回库里最后留下的值

@@ -63,9 +63,11 @@ type Engine struct {
 	wg     sync.WaitGroup
 	lock   *dirLock
 
-	replicas  atomic.Int64
-	diskTotal atomic.Int64
-	diskFree  atomic.Int64
+	replicas atomic.Int64
+	// replicasSet 为真表示目标副本数是指定的（启动参数给了，或者在控制台设过），不再跟着节点数变；见 loadReplicas。
+	replicasSet atomic.Bool
+	diskTotal   atomic.Int64
+	diskFree    atomic.Int64
 
 	// shards 是根分区里登记的对象分区，按起点排好；shardsAt 是它刷新的时刻。
 	// shardsFresh 为真时缓存不算数，下一次刷新要先对齐再读（见 forgetShards）。
@@ -113,8 +115,13 @@ type Engine struct {
 	tick map[string]time.Time
 	// lag 记着哪些卷本机这一份比主副本短、是从什么时候看到的（见 checkTail）。归 lmu 管：
 	// 心跳要读它，不能跟着控制循环的其它状态一起被锁住。
-	lmu sync.Mutex
-	lag map[string]time.Time
+	lmu      sync.Mutex
+	lag      map[string]time.Time
+	watching map[string]bool // 哪些卷正有 watchTail 在核对，同一个卷同时只看一回
+	// noQuorum 记着哪些分区刚刚确认过「副本凑不够多数派，选不出主节点」、是什么时候确认的，
+	// 这之后一会儿之内的读写直接回「暂时不可用」（见 rpc.go 的 minorityMemo）。归 minmu 管。
+	minmu    sync.Mutex
+	noQuorum map[uint64]time.Time
 	// measured 记着上一次量各个分区大小时它的 Churn 是多少：量一次要把整个分区读一遍，
 	// 得靠它知道「自上次量过之后又写进来了多少」，够多了才再量（见 splitShards）。归 cmu 管。
 	measured map[string]int64
@@ -170,7 +177,8 @@ func Open(dir string, o Options, log *slog.Logger) (*Engine, error) {
 	needName := o.NodeID == ""
 	rep := o.Replicas
 	if rep == 0 {
-		rep = 2
+		// 没指定：按建群时的节点数定（单机 1 份、多节点 2 份），以后跟着名册变，见 syncReplicas。
+		rep = autoReplicas(len(o.Peers))
 	}
 	if rep < 1 || rep > 3 {
 		return nil, fmt.Errorf("目标副本数只能是 1 到 3，现在是 %d", rep)
@@ -218,6 +226,9 @@ func Open(dir string, o Options, log *slog.Logger) (*Engine, error) {
 	}
 	e.ctx, e.cancel = context.WithCancel(context.Background())
 	e.replicas.Store(int64(rep))
+	if o.Replicas != 0 {
+		e.replicasSet.Store(true) // 指定了就按指定的来，不跟着节点数变
+	}
 
 	peers := make([]shard.InitialPeer, 0, len(o.Peers))
 	for _, p := range o.Peers {

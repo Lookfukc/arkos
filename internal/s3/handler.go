@@ -451,7 +451,7 @@ func checkKey(key string) error {
 // writeError 把错误翻译成 S3 错误响应。响应头已经发出去（下载中途出错）时只能掐断连接，
 // 免得客户端把半截内容当成完整的。
 func (h *Handler) writeError(w *respWriter, r *http.Request, c *s3Req, err error) error {
-	e := asS3Error(err)
+	e := s3ErrorFor(err)
 	if e.Status >= http.StatusInternalServerError {
 		if r.Context().Err() != nil {
 			// 客户端自己断开的（超时、取消、关了连接）：不是服务端出错，只留一条调试日志。

@@ -38,6 +38,13 @@ const (
 	// 的时候要等新的主节点选出来（库默认一到两秒，磁盘慢的时候实测接近三秒），所以给到五秒：
 	// 等得到就读，等不到才回「暂时不可用」。
 	barrierWait = 5 * time.Second
+	// leaderGoneWait 是读对齐的时候问「提交到哪了」，一台都没答上来时最多问多久。主节点没了之后选新的通常
+	// 一两秒就完；问满还没有，多半是副本凑不够多数派、选不出来，这个读不用再等满 barrierWait。
+	leaderGoneWait = 3 * time.Second
+	// leaderGoneMemo 是一次「问满了也没有一台答上来」之后，组里还没有主节点时，再来的对齐直接回「没有主节点」
+	// 的时长。没有它，选不出主节点的时候每个请求开头的那次对齐都要各等一遍 leaderGoneWait。用一次就往后顺延，
+	// 直到组里记下主节点为止（见 leaderCommit）。
+	leaderGoneMemo = 2 * time.Second
 	// maxHops 是一条命令最多被节点转几手：发起的那台 → 加入地址 → 主节点，到顶就回「现在不行」。
 	maxHops = 3
 	// promoteWait 是等一个副本追上日志、再给它投票权的最长时间；没等到就报 ErrNotCaughtUp，下一轮再试。
@@ -179,6 +186,12 @@ type Group struct {
 	// commitCall 是正在进行的那一次「问主节点提交到哪了」，同时到的读请求共用。
 	commitMu   sync.Mutex
 	commitCall *commitCall
+	// leaderGone 是上一次「问满了也没有一台答上来」（ErrNoLeader）是什么时候，纳秒时间戳，0 表示还没有过。
+	leaderGone atomic.Int64
+	// opened 是本机这次打开这个组的时间；hadLeader 为真表示打开之后它有过主节点。刚打开还没有主节点是正常的
+	// （要一两秒才选得出来），不能当成选不出来（见 store 的 Engine.withoutLeader）。
+	opened    time.Time
+	hadLeader atomic.Bool
 
 	// notifyPending 表示有人要求主节点「马上把提交位置告诉从节点」。同一时刻只做一次通知，
 	// 做的过程中又来的要求并进去，见 notifyCommit。
@@ -243,7 +256,7 @@ func (m *Manager) openGroup(rng Range) (g *Group, err error) {
 			return nil, err
 		}
 	}
-	g = &Group{m: m, applier: applier, dir: dir, appliedCh: make(chan struct{}), done: make(chan struct{}), log: m.log.With("shard", rng.ID)}
+	g = &Group{m: m, applier: applier, dir: dir, opened: time.Now(), appliedCh: make(chan struct{}), done: make(chan struct{}), log: m.log.With("shard", rng.ID)}
 	g.rng.Store(&rng)
 	g.rs = shardLogStore{s: m.logs, id: rng.ID, ahead: &readAhead{}}
 	defer func() {
@@ -1074,11 +1087,21 @@ func (c *commitCall) result(ctx context.Context) (uint64, error) {
 // 可能还没算上我来之前那一刻刚提交的写，拿它当对齐目标会读到旧数据。然后再发起（或搭上）
 // 一次新的，这一次出发在我到之后，结果才作数。
 func (g *Group) leaderCommit(ctx context.Context) (uint64, error) {
+	// 刚问满了也没人答、组里到现在还没记下主节点：不用再问一遍。记下主节点了（选出新的了，或者原来的回来了）
+	// 就不走这条，照旧去问——问到的提交位置才是对齐要用的。
+	if gone := g.leaderGone.Load(); gone != 0 && g.Leader() == "" && time.Since(time.Unix(0, gone)) < leaderGoneMemo {
+		g.leaderGone.Store(time.Now().UnixNano())
+		return 0, ErrNoLeader
+	}
 	g.commitMu.Lock()
 	first := g.commitCall
 	g.commitMu.Unlock()
 	if first != nil {
-		_, _ = first.result(ctx)
+		_, err := first.result(ctx)
+		if errors.Is(err, ErrNoLeader) {
+			// 那一次已经问满 leaderGoneWait、一台都没答上来：再问一遍还是没人答，不用让这个请求再多等一轮。
+			return 0, err
+		}
 	}
 
 	g.commitMu.Lock()
@@ -1096,6 +1119,9 @@ func (g *Group) leaderCommit(ctx context.Context) (uint64, error) {
 	g.commitMu.Lock()
 	g.commitCall = nil
 	g.commitMu.Unlock()
+	if errors.Is(err, ErrNoLeader) {
+		g.leaderGone.Store(time.Now().UnixNano())
+	}
 	c.finish(index, err)
 	return index, err
 }
@@ -1106,16 +1132,21 @@ func (g *Group) leaderCommit(ctx context.Context) (uint64, error) {
 // 先问本机记着的主节点。主节点刚换人时这里记着的还是旧主节点，它已经不在了，所以问不到就按
 // 「各个副本、加入地址」挨个问：谁当上了主节点谁答，别的会替着去问一声（见 Manager.handleCommit）。
 // 每台最多等 askWait，一共不超过 barrierWait：主节点没了之后选新的要一到两秒，这段时间里一遍一遍地问，
-// 谁当上了谁答。
+// 谁当上了谁答。leaderGoneWait 之内一台都没答上来，就是选不出来（比如两台的集群停了一台），回 ErrNoLeader，
+// 不占着这个请求等到 barrierWait。
 func (g *Group) fetchCommit(ctx context.Context) (uint64, error) {
 	if g.isLeader() {
 		return max(g.r.CommitIndex(), g.r.AppliedIndex()), nil
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), barrierWait)
 	defer cancel()
+	asking := time.Now()
 	path := fmt.Sprintf("/v1/shard/%d/commit", g.ID())
 	var last error = model.ErrUnavailable
 	for round := 0; ctx.Err() == nil; round++ {
+		if time.Since(asking) >= leaderGoneWait {
+			return 0, ErrNoLeader
+		}
 		if round > 0 {
 			select {
 			case <-ctx.Done():
@@ -1128,6 +1159,9 @@ func (g *Group) fetchCommit(ctx context.Context) (uint64, error) {
 			addrs = append(addrs, g.otherTargets(ctx, addrs)...)
 		}
 		for _, addr := range addrs {
+			if time.Since(asking) >= leaderGoneWait {
+				return 0, ErrNoLeader
+			}
 			attempt, done := context.WithTimeout(ctx, askWait)
 			var body struct {
 				Index uint64 `json:"index"`
@@ -1193,8 +1227,19 @@ func (g *Group) leaderAddr() (string, bool) {
 // Leader 给出主节点的名字；还不知道时是空的。
 func (g *Group) Leader() string {
 	_, id := g.r.LeaderWithID()
+	if id != "" {
+		g.hadLeader.Store(true)
+	}
 	return string(id)
 }
+
+// HadLeader 说明本机这次打开这个组之后它有没有过主节点（自己当过也算）。OpenSince 是打开的时间。
+func (g *Group) HadLeader() bool {
+	return g.hadLeader.Load() || (g.r != nil && g.r.State() == raft.Leader)
+}
+
+// OpenSince 给出本机这次打开这个组的时间。
+func (g *Group) OpenSince() time.Time { return g.opened }
 
 // Peers 列出这个分区现在的成员。
 func (g *Group) Peers() []Peer {

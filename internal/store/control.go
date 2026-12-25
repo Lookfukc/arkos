@@ -40,6 +40,8 @@ const (
 	maxVoters    = 3                // 一个分区最多几个有投票权的副本
 	// assembleWait 是刚起群时「等根分区的成员都上线再建第一个对象分区」最多等多久。
 	assembleWait = time.Minute
+	// trafficKeepDays 是流量记录留多少天（见 tidyRoot）。
+	trafficKeepDays = 400
 	// shardRepairBudget 是一轮里补分区副本这件事总共最多花的时间，shardChangeBudget 是其中给一个分区的。
 	shardRepairBudget = 10 * time.Second
 	shardChangeBudget = 3 * time.Second
@@ -93,6 +95,8 @@ func (e *Engine) pass(ctx context.Context) {
 		e.log.Warn("本机正在被移出集群：手上的数据挪到别的节点之后进程会退出")
 	}
 	e.noteNodeChanges()
+	// 目标副本数：在别的节点上改过设置的、或者节点加减之后按节点数定的，都要在补副本之前对一遍（见 loadReplicas）。
+	e.loadReplicas(ctx)
 	e.step("reconcileShards", func() { e.reconcileShards(ctx) })
 	e.step("localDuties", func() { e.localDuties(ctx) })
 	if e.rootLeader() == e.id {
@@ -223,7 +227,7 @@ func (e *Engine) registerSelf(ctx context.Context) error {
 func (e *Engine) selfNode() model.Node {
 	return model.Node{
 		ID: e.id, Addr: e.m.Addr(), Hostname: hostname(), Version: e.version,
-		StartedAt: e.started, LastSeen: now(), Status: model.NodeOnline, Voter: e.voter,
+		StartedAt: e.started, LastSeen: now(), Status: model.NodeOnline, Voter: e.votesInRoot(),
 		DiskTotal: e.diskTotal.Load(), DiskFree: e.diskFree.Load(), VolBytes: e.vols.Bytes(),
 	}
 }
@@ -569,8 +573,12 @@ func (e *Engine) resyncVolume(ctx context.Context, v model.Volume, refit bool) {
 }
 
 const (
-	// tailWait 是「本机这一份比主副本短」要连续看到多久才当真：正在写的卷，一批记录推到副本要一点时间。
+	// tailWait 是「本机这一份比主副本短」要连续多久才算数：正在写的卷，一批记录推到副本要一点时间，
+	// 刚短的先不报。短满这么久还短，才随心跳报上去（见 lagging）。
 	tailWait = 15 * time.Second
+	// askWait 是短了多久就让主副本把差的推过来。比 tailWait 早：节点刚回来那一阵它的副本都是短的，
+	// 早一点补，多半补完了还没到该报的时候。
+	askWait = 5 * time.Second
 	// refitAfter 是短了多久还没补上就改成整卷重新拷。
 	refitAfter = 5 * time.Minute
 	// sealedCheck 是封了口的卷多久核对一次条数：不会再写进去，核对过一次就一直是对的。
@@ -580,8 +588,9 @@ const (
 // checkTail 核对名单里的副本是不是真的全：拿本机这一份和主副本比条数，短了就补。
 // 副本被换出去又换回来的时候，本机可能还留着换出去之前的那一份：文件是完好的，只是短了一截，
 // 既不算「没有」也不算「缺了一段」，不核对就一直短着——主副本这时坏了，短的那部分数据就没了。
-// 正在写的卷每轮核对一次（一个小请求）；先让主副本把缺的推过来（只传差的那一截），
-// 过了几分钟还短就整卷重新拷。短着的卷数随心跳报上去（见 lagging），集群概况里看得见。
+// 正在写的卷每一轮核对一次（一个小请求）；短了一小会儿就先让主副本把缺的推过来（只传差的那一截），
+// 补齐了马上把「短了」的记录去掉（见 watchTail）；过了几分钟还短就整卷重新拷。
+// 短着的卷数随心跳报上去（见 lagging），集群概况里看得见。
 func (e *Engine) checkTail(ctx context.Context, v model.Volume) {
 	if v.Primary == e.id {
 		e.noteLag(v.ID, 0) // 本机是主副本：不会比谁短
@@ -613,17 +622,58 @@ func (e *Engine) checkTail(ctx context.Context, v model.Volume) {
 		return
 	}
 	since := e.noteLag(v.ID, gap)
-	if time.Since(since) < tailWait || !e.every("catch:"+v.ID, time.Minute) {
+	if time.Since(since) >= askWait && e.every("catch:"+v.ID, time.Minute) {
+		e.log.Warn("本机的一份卷比主副本短，让主副本把差的推过来", "vol", v.ID, "from", src, "missing", gap, "since", time.Since(since).Round(time.Second))
+		if err := e.vols.CatchUp(ctx, src, v.ID); err != nil {
+			e.log.Warn("让主副本补推没办成，下一轮再试", "vol", v.ID, "from", src, "err", err)
+		} else if time.Since(since) >= refitAfter && e.every("refit:"+v.ID, refitAfter) {
+			e.log.Warn("补尾巴没用，整卷重新拷", "vol", v.ID, "from", src, "missing", gap)
+			e.resyncVolume(ctx, v, true)
+		}
+	}
+	e.watchTail(src, v.ID)
+}
+
+// watchTail 隔一会儿核对一次短着的卷，补齐了就把「短了」的记录去掉，不等下一轮核对
+// （正在写的卷两轮之间隔 tailWait）：节点刚回来那阵，卷其实已经补齐了，集群概况里不该还报着「落后」。
+// 推是对方在后台做的，这里只看结果。同一个卷同时只看一回；看到下一轮核对为止，还短就由下一轮接着看。
+func (e *Engine) watchTail(src, vol string) {
+	e.lmu.Lock()
+	if e.watching[vol] {
+		e.lmu.Unlock()
 		return
 	}
-	e.log.Warn("本机的一份卷比主副本短，让主副本把差的推过来", "vol", v.ID, "from", src, "missing", gap, "since", time.Since(since).Round(time.Second))
-	if err := e.vols.CatchUp(ctx, src, v.ID); err != nil {
-		e.log.Warn("让主副本补推没办成，下一轮再试", "vol", v.ID, "from", src, "err", err)
+	if e.watching == nil {
+		e.watching = map[string]bool{}
 	}
-	if time.Since(since) >= refitAfter && e.every("refit:"+v.ID, refitAfter) {
-		e.log.Warn("补尾巴没用，整卷重新拷", "vol", v.ID, "from", src, "missing", gap)
-		e.resyncVolume(ctx, v, true)
-	}
+	e.watching[vol] = true
+	e.lmu.Unlock()
+	go func() {
+		defer func() {
+			e.lmu.Lock()
+			delete(e.watching, vol)
+			e.lmu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), tailWait+2*time.Second)
+		defer cancel()
+		t := time.NewTicker(2 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+			gap, err := e.vols.Gap(ctx, src, vol)
+			if err != nil {
+				return
+			}
+			if gap == 0 {
+				e.noteLag(vol, 0)
+				return
+			}
+		}
+	}()
 }
 
 // noteLag 记下卷 v 这一份差了几条（0 就把记录去掉），返回「短了」是从什么时候看到的。
@@ -776,6 +826,11 @@ func (e *Engine) repairRootVoters(ctx context.Context) {
 			continue
 		}
 		voters++
+		// 名册里也记上：控制台显示的投票权、还有「再拿走一票就只剩两台」的把关，都照根分区的成员名单，
+		// 两边得一致。
+		if err := proposeRoot(ctx, e, root.OpSetNodeVoter, root.VoterHead{ID: n.ID, Voter: true}, nil); err != nil {
+			e.log.Debug("把名册里的投票权记上没办成", "node", n.ID, "err", err)
+		}
 	}
 }
 
@@ -823,13 +878,15 @@ func (e *Engine) forgetNodes(ctx context.Context, nodes map[string]model.Node) {
 	}
 }
 
-// tidyRoot 清过期的登录和太旧的操作记录（一天做一次就够）；顺手把移出集群满一天的节点从名册里删掉。
+// tidyRoot 清过期的登录、太旧的操作记录和太旧的流量记录（一天做一次就够）；顺手把移出集群满一天的节点从名册里删掉。
+// 日志留 180 天。流量留 trafficKeepDays：报表一次最多查 366 天，留得比它长一点，查满一整年也还是全的。
 func (e *Engine) tidyRoot(ctx context.Context) {
 	if !e.every("tidy", 24*time.Hour) {
 		return
 	}
 	_ = proposeRoot(ctx, e, root.OpDeleteExpiredSessions, root.ExpiredHead{Now: now()}, nil)
 	_ = proposeRoot(ctx, e, root.OpPruneLogs, root.PruneHead{Before: now().AddDate(0, 0, -180)}, nil)
+	_, _ = e.Meta.PruneTraffic(ctx, now().AddDate(0, 0, -trafficKeepDays))
 	nodes, err := e.nodeTable(ctx)
 	if err != nil {
 		return

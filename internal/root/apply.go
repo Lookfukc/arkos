@@ -53,6 +53,8 @@ const (
 	OpDeleteVolume // 卷里的数据全部搬走、文件也删了：记录一并删掉
 	// 没有才写：几个节点同时第一次启动时各带一个值来，留下最先到的那一个，后来的拿到库里已有的值
 	OpEnsureSetting
+	// 删掉太旧的流量记录（按小时的合计和明细一起删）
+	OpPruneTraffic
 )
 
 // ---- 命令头 ----
@@ -619,6 +621,17 @@ func (*Applier) Apply(tx *shard.Tx, _ uint64, cmd model.Command) (any, error) {
 		}
 		return Res{N: n}, nil
 
+	case OpPruneTraffic:
+		h, err := head[PruneHead](cmd)
+		if err != nil {
+			return nil, badHead(err)
+		}
+		n, err := pruneTraffic(tx, h.Before)
+		if err != nil {
+			return nil, err
+		}
+		return Res{N: n}, nil
+
 	case OpSetSetting:
 		h, err := head[SettingHead](cmd)
 		if err != nil {
@@ -1173,4 +1186,37 @@ func pruneKind(tx *shard.Tx, kind byte, before time.Time) (int, error) {
 		}
 	}
 	return len(dead), nil
+}
+
+// pruneTrafficMax 是一次最多删几条流量记录。头一回清的时候可能已经积了很多，分几次删，
+// 一次别把根分区占太久。
+const pruneTrafficMax = 20000
+
+// pruneTraffic 删掉时间早于 before 的流量记录，返回删了几条。
+// 按小时的合计和「小时 · 桶 · 操作」的明细一起删：只删一样，报表里合计和明细就对不上。
+// 键都是「种类 + 小时」开头的，所以按小时比大小就是按时间。删到 pruneTrafficMax 条就停，剩下的下一次再删。
+func pruneTraffic(tx *shard.Tx, before time.Time) (int, error) {
+	n := 0
+	for _, kind := range []byte{kTraffic, kTrafficBy} {
+		// 从这个种类最小的键到 before 那个小时，正好是比 before 早的那些。
+		lo, hi := strKey(kind, ""), strKey(kind, before.UTC().Format(hourLayout))
+		var dead [][]byte
+		err := tx.Scan(lo, hi, func(k []byte, _ func() []byte) (bool, error) {
+			if n+len(dead) >= pruneTrafficMax {
+				return false, nil
+			}
+			dead = append(dead, append([]byte(nil), k...))
+			return true, nil
+		})
+		if err != nil {
+			return 0, err
+		}
+		for _, k := range dead {
+			if err := tx.Del(k); err != nil {
+				return 0, err
+			}
+		}
+		n += len(dead)
+	}
+	return n, nil
 }

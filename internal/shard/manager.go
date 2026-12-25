@@ -27,6 +27,10 @@ import (
 // ErrNotReady 表示本机此刻没有这个分区的数据：它不是这个分区的副本，或者正在从快照恢复。
 var ErrNotReady = errors.New("shard is not ready on this node")
 
+// ErrNoLeader 表示读对齐没做成，因为组里没有一台能回答「提交到哪了」：主节点没了、新的还没选出来，或者副本
+// 凑不够多数派、选不出来。它包着 ErrNotReady。
+var ErrNoLeader = fmt.Errorf("%w: no replica can answer for this shard right now", ErrNotReady)
+
 // memberTimeout 是一次成员变更、一次转移主节点最多等多久。
 const memberTimeout = 30 * time.Second
 
@@ -472,6 +476,7 @@ func (m *Manager) forwardTo(ctx context.Context, shard uint64, raw []byte) (*mod
 
 type barrierKey struct{}
 type unalignedKey struct{ shard uint64 }
+type noLeaderKey struct{ shard uint64 }
 
 // Barrier 等本机追上一个分区已经提交的日志，并且记下「这个请求在这个分区上对齐过了」，之后同一个
 // 请求里的 Read 不再对齐。
@@ -484,8 +489,12 @@ func (m *Manager) Barrier(ctx context.Context, shard uint64) context.Context {
 	if g == nil {
 		return ctx
 	}
-	if g.Barrier(ctx) != nil {
-		return context.WithValue(ctx, unalignedKey{shard}, true)
+	if err := g.Barrier(ctx); err != nil {
+		ctx = context.WithValue(ctx, unalignedKey{shard}, true)
+		if errors.Is(err, ErrNoLeader) {
+			ctx = context.WithValue(ctx, noLeaderKey{shard}, true)
+		}
+		return ctx
 	}
 	done, _ := ctx.Value(barrierKey{}).(map[uint64]struct{})
 	next := make(map[uint64]struct{}, len(done)+1)
@@ -502,6 +511,13 @@ func barriered(ctx context.Context, shard uint64) bool {
 	return ok
 }
 
+// NoLeader 说明这次对齐是不是因为「组里没有主节点能回答」没做成的（见 ErrNoLeader），对齐过又没做成才算。
+// 调用方用它决定还要不要去问别的节点。
+func NoLeader(ctx context.Context, shard uint64) bool {
+	v, _ := ctx.Value(noLeaderKey{shard}).(bool)
+	return v
+}
+
 // Read 在一个分区上读：先等本机追上主节点（这个请求已经对齐过就不再等），再开一个快照交给 fn。
 // 快照里的内容是开始读那一刻的一致状态，读的过程中有写入也不受影响。
 // 对齐不上时回 ErrNotReady，不读本机。
@@ -514,6 +530,11 @@ func (m *Manager) Read(ctx context.Context, shard uint64, fn func(*Reader) error
 		return ErrNotReady
 	}
 	if !barriered(ctx, shard) {
+		if NoLeader(ctx, shard) {
+			// 这个请求刚问过主节点提交到哪了、等满了也没有一台答上来（见 Manager.Barrier）：再问一遍还是没人答，
+			// 不让这个请求多等一轮。上面会去请别的节点读。
+			return ErrNotReady
+		}
 		if err := g.Barrier(ctx); err != nil {
 			return fmt.Errorf("%w: %w", ErrNotReady, err)
 		}

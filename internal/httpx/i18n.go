@@ -52,9 +52,10 @@ var enMessages = map[string]string{
 	"用户组名称不能为空且不超过 64 个字": "Group name is required and must not exceed 64 characters",
 	"副本数必须在 1 到 3 之间":     "Replica count must be between 1 and 3",
 	"节点不存在":               "Node not found",
-	"用户组编号不合法":            "Invalid group id",
-	"成员里有找不到的用户，请刷新后重试":   "A member no longer exists. Refresh and try again",
-	"超级管理员不能加入用户组：%s":     "Super admins can't join groups: %s",
+	"这么做之后有投票权的节点只剩两台：再停任何一台，整个集群都读写不了，直到它回来。建议先把新的节点加进来": "Only two voting nodes would be left: if either one stops, the whole cluster can't be read or written until it comes back. Add a new node first",
+	"用户组编号不合法":          "Invalid group id",
+	"成员里有找不到的用户，请刷新后重试": "A member no longer exists. Refresh and try again",
+	"超级管理员不能加入用户组：%s":   "Super admins can't join groups: %s",
 	// 用户组的界面限制
 	"不认识的限制项：%s":        "Unknown restriction: %s",
 	"你所在的用户组不允许上传文件":    "A group you belong to doesn't allow uploading files",
@@ -120,6 +121,8 @@ var enMessages = map[string]string{
 	"参数不合法":    "Invalid argument",
 	"记录不存在":    "Record not found",
 	"处理超时，请重试": "Timed out. Try again",
+	"集群现在选不出主节点，读写都暂时不可用：等停掉的节点回来后重试": "The cluster can't elect a leader right now, so reads and writes are unavailable until the stopped node comes back. Try again after that",
+	"集群还在启动，稍后重试": "The cluster is still starting. Try again shortly",
 }
 
 // HasEnglish 报告这句中文文案有没有登记英文。管理接口的测试用它兜底检查新加的提示没漏登记。

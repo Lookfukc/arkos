@@ -92,6 +92,13 @@ func asS3Error(err error) *Error {
 	return newErr(http.StatusInternalServerError, "InternalError", "We encountered an internal error. Please try again.")
 }
 
+// s3ErrorFor 把任何一处产生的错误翻成要回给客户端的 S3 错误：存储引擎给出的状态码和错误码原样用
+// （没有这个对象、集群暂时不可用……），其余按 InternalError 回。验签名时查密钥、读元数据、写数据，
+// 各处的错误都从 writeError 的入口出去，所以在这里统一翻一遍。
+func s3ErrorFor(err error) *Error {
+	return asS3Error(fromStore(err))
+}
+
 type xmlError struct {
 	XMLName           xml.Name `xml:"Error"`
 	Code              string   `xml:"Code"`

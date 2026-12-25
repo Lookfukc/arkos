@@ -79,9 +79,19 @@ const clusterService = {
   shards: () => http.get<{ shards: ClusterShard[] }>("/cluster/shards"),
   volumes: () => http.get<{ volumes: ClusterVolume[] }>("/cluster/volumes"),
   setReplicas: (replicas: number) => http.put<{ replicas: number }>("/cluster/replicas", { replicas }),
-  setVoter: (id: string, voter: boolean) =>
-    http.put<{ id: string; voter: boolean }>(`/cluster/nodes/${encodeURIComponent(id)}/voter`, { voter }),
-  removeNode: (id: string) => http.delete<{ removed: string }>(`/cluster/nodes/${encodeURIComponent(id)}`),
+  // 取消投票权、移出节点之后如果只剩两台有投票权的节点，服务端回 409，先不给做；
+  // 页面把后果给操作的人看，确认了带上 confirmTwoVoters=true 再发一次。错误提示由页面自己弹，所以不走全局的。
+  setVoter: (id: string, voter: boolean, confirmTwoVoters = false) =>
+    http.put<{ id: string; voter: boolean }>(`/cluster/nodes/${encodeURIComponent(id)}/voter`, { voter }, {
+      params: confirmTwoVoters ? { confirmTwoVoters: "true" } : undefined,
+      _silent: true,
+    }),
+  removeNode: (id: string, confirmTwoVoters = false) =>
+    http.delete<{ removed: string }>(
+      `/cluster/nodes/${encodeURIComponent(id)}`,
+      confirmTwoVoters ? { confirmTwoVoters: "true" } : undefined,
+      { _silent: true },
+    ),
 };
 
 export default clusterService;

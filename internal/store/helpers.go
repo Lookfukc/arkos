@@ -173,7 +173,11 @@ func pickNodes(online []model.Node, used []string, n int) []model.Node {
 // ---- 提交命令 ----
 
 // proposeTo 往某个分区提交一条命令，等它生效。被状态机拒了就返回拒的理由。
+// 这个分区凑不够多数派、选不出主节点时不提交，直接回「暂时不可用」（见 withoutQuorum）。
 func proposeTo(ctx context.Context, e *Engine, sid uint64, op uint32, head any) (*model.Outcome, error) {
+	if e.withoutQuorum(ctx, sid) {
+		return nil, errNoQuorum
+	}
 	raw, err := json.Marshal(head)
 	if err != nil {
 		return nil, err

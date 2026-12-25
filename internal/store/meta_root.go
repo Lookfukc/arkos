@@ -230,6 +230,12 @@ func (m *meta) PruneLogs(ctx context.Context, before time.Time) (int64, error) {
 	return int64(res.N), err
 }
 
+func (m *meta) PruneTraffic(ctx context.Context, before time.Time) (int64, error) {
+	var res root.Res
+	err := proposeRoot(ctx, m.e, root.OpPruneTraffic, root.PruneHead{Before: before}, &res)
+	return int64(res.N), err
+}
+
 func (m *meta) GetSetting(ctx context.Context, key string) (string, error) {
 	return queryRoot[NameArgs, string](ctx, m.e, "GetSetting", &NameArgs{ID: key})
 }
@@ -354,6 +360,11 @@ func (m *meta) ClusterHealth(ctx context.Context) (ClusterHealth, error) {
 			h.VolumesBehind += n.Behind // 每台自己报上来：它当副本的卷里有几个比主副本短（见 checkTail）
 		}
 	}
+	// 目标份数拿不到时按拿得到的算：分区最多留 3 份（见 shardCopies），卷按目标副本数和节点数里小的那个。
+	// 节点不够造成的「少」不是故障，加节点之后后台会补齐，不算进缺副本的数里。
+	total := int(h.Total)
+	wantShards := m.e.shardCopies(total)
+	wantVols := min(h.Replicas, total)
 	for _, s := range shards {
 		if s.Kind != model.ShardObject {
 			continue
@@ -366,7 +377,7 @@ func (m *meta) ClusterHealth(ctx context.Context) (ClusterHealth, error) {
 		}
 		if n == 0 {
 			h.Unavailable++
-		} else if n < h.Replicas || len(s.Replicas) < h.Replicas {
+		} else if n < wantShards || len(s.Replicas) < wantShards {
 			h.UnderReplicated++
 		}
 	}
@@ -383,7 +394,7 @@ func (m *meta) ClusterHealth(ctx context.Context) (ClusterHealth, error) {
 		}
 		if n == 0 {
 			h.VolumesUnavailable++
-		} else if n < h.Replicas || len(v.Replicas) < h.Replicas {
+		} else if n < wantVols || len(v.Replicas) < wantVols {
 			h.VolumesUnderReplicated++
 		}
 	}

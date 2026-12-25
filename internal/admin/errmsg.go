@@ -62,6 +62,11 @@ func storeError(err error) *httpx.Error {
 		return httpx.NotFound("记录不存在")
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		return httpx.NewError(http.StatusGatewayTimeout, "处理超时，请重试")
+	case errors.Is(err, store.ErrUnavailable):
+		// 这个分区的副本凑不够多数派（停了节点，或者节点之间断了）：等停掉的节点回来之前一直是这样。
+		return httpx.NewError(http.StatusServiceUnavailable, "集群现在选不出主节点，读写都暂时不可用：等停掉的节点回来后重试")
+	case errors.Is(err, store.ErrNotReady):
+		return httpx.NewError(http.StatusServiceUnavailable, "集群还在启动，稍后重试")
 	}
 	return httpx.NewError(http.StatusInternalServerError, "服务内部错误")
 }

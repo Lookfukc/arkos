@@ -2,6 +2,7 @@ package admin
 
 import (
 	"errors"
+	"net/http"
 
 	"github.com/gin-gonic/gin"
 
@@ -94,9 +95,17 @@ func (s *Server) setNodeVoter(c *gin.Context) {
 	if !bindJSON(c, &req) {
 		return
 	}
-	if err := s.e.SetNodeVoter(c.Request.Context(), id, req.Voter); err != nil {
+	set := s.e.SetNodeVoter
+	if confirmedTwoVoters(c) {
+		set = s.e.SetNodeVoterAnyway
+	}
+	if err := set(c.Request.Context(), id, req.Voter); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			httpx.Fail(c, httpx.NotFound("节点不存在"))
+			return
+		}
+		if errors.Is(err, store.ErrTwoVotersLeft) {
+			httpx.Fail(c, twoVotersLeft())
 			return
 		}
 		httpx.Fail(c, httpx.Invalid(err.Error()))
@@ -106,11 +115,31 @@ func (s *Server) setNodeVoter(c *gin.Context) {
 	httpx.OK(c, gin.H{"id": id, "voter": req.Voter})
 }
 
+// 移出一个节点、或者取消一个节点的投票权，之后有投票权的节点只剩两台时，接口先回这条：
+// 两台没有容错。控制台拿给操作的人看，对方确认了，带上 confirmTwoVoters=true 再发一次才照做。
+const confirmTwoVotersParam = "confirmTwoVoters"
+
+func confirmedTwoVoters(c *gin.Context) bool {
+	return c.Query(confirmTwoVotersParam) == "true"
+}
+
+func twoVotersLeft() *httpx.Error {
+	return httpx.NewError(http.StatusConflict, "这么做之后有投票权的节点只剩两台：再停任何一台，整个集群都读写不了，直到它回来。建议先把新的节点加进来")
+}
+
 func (s *Server) removeClusterNode(c *gin.Context) {
 	id := c.Param("id")
-	if err := s.e.RemoveNode(c.Request.Context(), id); err != nil {
+	remove := s.e.RemoveNode
+	if confirmedTwoVoters(c) {
+		remove = s.e.RemoveNodeAnyway
+	}
+	if err := remove(c.Request.Context(), id); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			httpx.Fail(c, httpx.NotFound("节点不存在"))
+			return
+		}
+		if errors.Is(err, store.ErrTwoVotersLeft) {
+			httpx.Fail(c, twoVotersLeft())
 			return
 		}
 		httpx.Fail(c, httpx.Invalid(err.Error()))

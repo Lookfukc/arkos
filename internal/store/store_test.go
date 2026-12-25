@@ -538,8 +538,10 @@ func TestShortReplicaCopyIsCaughtUpByTheControlLoop(t *testing.T) {
 		t.Fatalf("n2 这一份该比主副本少一条：差 %d 条，err=%v", gap, err)
 	}
 
-	// 短了一阵（见 tailWait）名册里就把它报出来；随后主副本把缺的那一条推过来。
+	// 短了一小会儿（见 askWait）就让主副本把缺的那一条推过来。补得这么快，还不到该随心跳报「落后」的时候
+	// （要连续短 tailWait 才报，见 TestLaggingIsReportedOnlyWhenItLasts），名册里不该看到它被报出来。
 	seen := false
+	started := time.Now()
 	deadline = time.Now().Add(90 * time.Second)
 	for time.Now().Before(deadline) {
 		if nodes, err := a.e.Meta.ListNodes(ctx); err == nil {
@@ -549,14 +551,18 @@ func TestShortReplicaCopyIsCaughtUpByTheControlLoop(t *testing.T) {
 				}
 			}
 		}
-		if gap, err := b.e.vols.Gap(ctx, a.addr, vol); seen && err == nil && gap == 0 {
+		if gap, err := b.e.vols.Gap(ctx, a.addr, vol); err == nil && gap == 0 {
 			break
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	if !seen {
-		t.Fatal("n2 这一份短着的时候，名册里该把它报成落后（behind 大于 0）")
+	if gap, err := b.e.vols.Gap(ctx, a.addr, vol); err != nil || gap != 0 {
+		t.Fatalf("主副本该把缺的那一条推过来：还差 %d 条，err=%v", gap, err)
 	}
+	if seen {
+		t.Fatal("这么快就补齐的卷不该被报成落后（behind 大于 0）")
+	}
+	t.Logf("短了 %s 之后补齐", time.Since(started).Round(time.Second))
 	if gap, err := b.e.vols.Gap(ctx, a.addr, vol); err != nil || gap != 0 {
 		t.Fatalf("主副本该把缺的那一条推过来：还差 %d 条，err=%v", gap, err)
 	}
@@ -576,6 +582,51 @@ func TestShortReplicaCopyIsCaughtUpByTheControlLoop(t *testing.T) {
 	}
 	h, _ := a.e.Meta.ClusterHealth(ctx)
 	t.Fatalf("补齐之后集群概况里不该还有落后的卷：%+v", h)
+}
+
+// 短了的卷要连续短 tailWait 才随心跳报上去（见 lagging）；补齐了就不报。
+func TestLaggingIsReportedOnlyWhenItLasts(t *testing.T) {
+	ctx := context.Background()
+	n := startNode(t, "n1", "", 1)
+	waitReady(t, n)
+	behind := func() int {
+		nodes, err := n.e.Meta.ListNodes(ctx)
+		if err != nil {
+			return -1
+		}
+		for _, node := range nodes {
+			if node.ID == n.id {
+				return node.Behind
+			}
+		}
+		return -1
+	}
+	// 刚短的先不报。
+	n.e.noteLag("vol-ghost", 3)
+	if n.e.lagging() != 0 {
+		t.Fatalf("刚短的卷不该算落后：%d 个", n.e.lagging())
+	}
+	// 把「短了」的时间往回拨：下一拍心跳就该把它报上去。
+	n.e.lmu.Lock()
+	n.e.lag["vol-ghost"] = time.Now().Add(-tailWait - time.Second)
+	n.e.lmu.Unlock()
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) && behind() != 1 {
+		time.Sleep(200 * time.Millisecond)
+	}
+	if behind() != 1 {
+		t.Fatalf("短满 %s 的卷该随心跳报上去：名册里是 %d", tailWait, behind())
+	}
+	// 补齐了就不报。
+	n.e.noteLag("vol-ghost", 0)
+	deadline = time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if behind() == 0 {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatalf("补齐之后不该再报：名册里是 %d", behind())
 }
 
 // 控制台「分区」「卷」两个页签读的就是这两张表：根分区排最前，每一条带着本机看到的主节点和自己的进度。

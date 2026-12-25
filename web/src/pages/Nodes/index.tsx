@@ -4,6 +4,7 @@ import {
   Button,
   Card,
   Col,
+  Modal,
   Popconfirm,
   Row,
   Select,
@@ -63,6 +64,28 @@ const Nodes: React.FC = () => {
     load();
   }, [load]);
 
+  // 取消投票权、移出节点，之后只剩两台有投票权的节点时服务端回 409，先不给做。
+  // 这里把后果给操作的人看；对方确认了才回 true，调用方带着确认再发一次。别的错误照常提示。
+  const confirmTwoVoters = (err: unknown): Promise<boolean> =>
+    new Promise((resolve) => {
+      const e = err as { response?: { status?: number; data?: { msg?: string } } };
+      const msg = e?.response?.data?.msg;
+      if (e?.response?.status !== 409) {
+        message.error(msg ?? t("操作失败，请稍后重试"));
+        resolve(false);
+        return;
+      }
+      Modal.confirm({
+        title: t("有投票权的节点只剩两台"),
+        content: msg ?? t("再停任何一台，整个集群都读写不了，直到它回来"),
+        okText: t("仍然这样做"),
+        cancelText: t("common.cancel"),
+        okButtonProps: { danger: true },
+        onOk: () => resolve(true),
+        onCancel: () => resolve(false),
+      });
+    });
+
   const handleReplicasChange = async (value: number) => {
     setSavingReplicas(true);
     try {
@@ -77,7 +100,12 @@ const Nodes: React.FC = () => {
   const handleToggleVoter = async (node: ClusterNode, checked: boolean) => {
     setBusyId(node.id);
     try {
-      await clusterService.setVoter(node.id, checked);
+      try {
+        await clusterService.setVoter(node.id, checked);
+      } catch (err) {
+        if (!(await confirmTwoVoters(err))) return;
+        await clusterService.setVoter(node.id, checked, true);
+      }
       message.success(checked ? t("已授予投票权") : t("已取消投票权"));
       await load();
     } finally {
@@ -88,7 +116,12 @@ const Nodes: React.FC = () => {
   const handleRemove = async (node: ClusterNode) => {
     setBusyId(node.id);
     try {
-      await clusterService.removeNode(node.id);
+      try {
+        await clusterService.removeNode(node.id);
+      } catch (err) {
+        if (!(await confirmTwoVoters(err))) return;
+        await clusterService.removeNode(node.id, true);
+      }
       message.success(t("节点已移除"));
       await load();
     } finally {
@@ -104,6 +137,9 @@ const Nodes: React.FC = () => {
   };
   const warn = (n: number) => (n > 0 ? { color: "#d48806" } : undefined);
   const danger = (n: number) => (n > 0 ? { color: "#cf1322" } : undefined);
+  // 正在移出的节点马上就不算了。
+  const members = nodes.filter((n) => n.status !== "removing");
+  const voters = members.filter((n) => n.voter).length;
 
   const statusTag = (status: string) => {
     if (status === "online") return <Tag color="success">{t("在线")}</Tag>;
@@ -375,6 +411,15 @@ const Nodes: React.FC = () => {
           message={t("当前有 {n} 个卷没有任何在线副本，卷里的数据暂时读不了", {
             n: health.volumesUnavailable,
           })}
+        />
+      )}
+      {voters === 2 && (
+        <Alert
+          type="warning"
+          showIcon
+          message={t(
+            "集群里现在有两台有投票权的节点：任何一台停了，整个集群读写都不可用，直到它回来。再加一台，就能坏一台照常读写",
+          )}
         />
       )}
 

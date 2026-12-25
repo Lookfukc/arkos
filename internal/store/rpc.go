@@ -25,6 +25,15 @@ type readFn func(r *shard.Reader, args json.RawMessage) (any, bool, error)
 // remoteReadWait 是「请别的节点替本机读」一共最多等多久（所有节点加起来）。
 const remoteReadWait = 8 * time.Second
 
+// 一个分区的副本凑不够多数派时（停了节点，或者本机和别的节点断开了），它选不出主节点，读和写都做不了，
+// 要等停掉的节点回来。本机等满对齐的时间就会知道这一点；之后：
+//   - minorityWait 是再给别的节点多少时间（它们多半也读不了，不值得每个请求都等满 remoteReadWait）；
+//   - minorityMemo 是这之后多久之内的读写直接回「暂时不可用」，不再每个请求都重新等一遍。
+const (
+	minorityWait = 1500 * time.Millisecond
+	minorityMemo = 2 * time.Second
+)
+
 var readers = map[string]readFn{}
 
 func register[A any, R any](op string, fn func(*shard.Reader, *A) (R, bool, error)) {
@@ -70,6 +79,21 @@ func query[A any, R any](ctx context.Context, e *Engine, sid uint64, op string, 
 		return zero, false, fmt.Errorf("没有这个读操作: %s", op)
 	}
 	base := ctx
+	if e.minority(sid) {
+		return zero, false, errNoQuorum
+	}
+	// 这个请求开头的那次对齐（见 Engine.Barrier）已经问满了也没有一台答上来，或者本机是成员、组里却没有主节点、
+	// 等了一小会儿也没选出来：多半是刚停了主节点而副本凑不够多数派（比如两台的集群停了一台），
+	// 不用让这个请求一直挂到客户端超时。开头那次对齐是「问不到主节点」没做成的，走之前再问一遍别的节点，
+	// 万一是本机这一份落后了。
+	if e.withoutLeader(base, sid) {
+		if shard.NoLeader(base, sid) {
+			if v, ok, err := remoteQueryWithin[A, R](base, e, sid, op, args, minorityWait); err == nil {
+				return v, ok, nil
+			}
+		}
+		return zero, false, errNoQuorum
+	}
 	ctx = e.m.Barrier(ctx, sid)
 	if e.isMember(sid) {
 		var out R
@@ -88,9 +112,92 @@ func query[A any, R any](ctx context.Context, e *Engine, sid uint64, op string, 
 		if !errors.Is(err, shard.ErrNotReady) {
 			return zero, false, err
 		}
+		// 对齐没做成、组里又没有主节点能答（见 shard.ErrNoLeader）：等够了也选不出来，这个分区凑不够多数派。
+		// 记下来，接下来一会儿的读写直接回「暂时不可用」；走之前再问一遍别的节点，万一是本机落后了。
+		if e.leaderless(sid) || shard.NoLeader(ctx, sid) {
+			e.noteMinority(sid)
+			return remoteQueryWithin[A, R](base, e, sid, op, args, minorityWait)
+		}
 	}
 	// 请别的节点读的时候带上原来的期限，不带本机对齐失败的那个原因。
 	return remoteQuery[A, R](base, e, sid, op, args)
+}
+
+// errNoQuorum 是一个分区的副本凑不够多数派、选不出主节点时读写得到的错误。
+var errNoQuorum = fmt.Errorf("%w: 这个分区的副本凑不够多数派，现在选不出主节点", model.ErrUnavailable)
+
+// leaderless 说明本机这个分区的组里现在有没有记着主节点。组都还没有（这个分区还没复制到本机）时说不准，按有算。
+func (e *Engine) leaderless(sid uint64) bool {
+	g := e.m.Group(sid)
+	return g != nil && g.Leader() == ""
+}
+
+// leaderWait 是发现一个分区没有主节点之后，最多再等多久看它选不选得出来（见 waitForLeader）。
+const leaderWait = 2 * time.Second
+
+// waitForLeader 等一个分区的组记下主节点。等到了回 true；等满 leaderWait（或者 ctx 先结束）还没有，回 false。
+// 选主节点通常一两秒就完；等满还没有，说明副本凑不够多数派。
+func (e *Engine) waitForLeader(ctx context.Context, sid uint64) bool {
+	timer := time.NewTimer(leaderWait)
+	defer timer.Stop()
+	t := time.NewTicker(100 * time.Millisecond)
+	defer t.Stop()
+	for e.leaderless(sid) {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+			return false
+		case <-t.C:
+		}
+	}
+	return true
+}
+
+// settleWait 是一个组打开之后、还没有主节点不算「选不出来」的时间：刚起来要一两秒才选得出来，机器忙的时候更久。
+const settleWait = 10 * time.Second
+
+// withoutLeader 说明这个分区现在是不是选不出主节点；确认了就记下来（见 minority）。两种情况算确认：
+// 这个请求开头的那次对齐（见 Engine.Barrier）已经问满了也没有一台答上来；本机是它的成员，组里却没有主节点，
+// 等了一小会儿（leaderWait）也没选出来。
+//
+// 组一打开还没有主节点是正常的（见 settleWait），这期间不当成选不出来：交给 Raft 自己去等，它等得到。
+func (e *Engine) withoutLeader(ctx context.Context, sid uint64) bool {
+	if shard.NoLeader(ctx, sid) {
+		e.noteMinority(sid)
+		return true
+	}
+	g := e.m.Group(sid)
+	if g == nil || (!g.HadLeader() && time.Since(g.OpenSince()) < settleWait) {
+		return false
+	}
+	if e.isMember(sid) && e.leaderless(sid) && !e.waitForLeader(ctx, sid) {
+		e.noteMinority(sid)
+		return true
+	}
+	return false
+}
+
+// withoutQuorum 说明对一个分区现在不该读也不该写：刚确认过选不出主节点，或者现在就确认了。
+func (e *Engine) withoutQuorum(ctx context.Context, sid uint64) bool {
+	return e.minority(sid) || e.withoutLeader(ctx, sid)
+}
+
+// minority 说明这个分区是不是刚刚才确认过「凑不够多数派」。
+func (e *Engine) minority(sid uint64) bool {
+	e.minmu.Lock()
+	defer e.minmu.Unlock()
+	t, ok := e.noQuorum[sid]
+	return ok && time.Since(t) < minorityMemo
+}
+
+func (e *Engine) noteMinority(sid uint64) {
+	e.minmu.Lock()
+	if e.noQuorum == nil {
+		e.noQuorum = map[uint64]time.Time{}
+	}
+	e.noQuorum[sid] = time.Now()
+	e.minmu.Unlock()
 }
 
 // queryRoot 在根分区上读，不区分「没找到」。
@@ -124,6 +231,11 @@ type readResp struct {
 }
 
 func remoteQuery[A, R any](ctx context.Context, e *Engine, sid uint64, op string, args *A) (R, bool, error) {
+	return remoteQueryWithin[A, R](ctx, e, sid, op, args, remoteReadWait)
+}
+
+// remoteQueryWithin 同 remoteQuery，所有节点加起来的等待时间由 wait 定。
+func remoteQueryWithin[A, R any](ctx context.Context, e *Engine, sid uint64, op string, args *A, wait time.Duration) (R, bool, error) {
 	var zero R
 	body, err := json.Marshal(readReq{Shard: sid, Op: op, Args: mustJSON(args)})
 	if err != nil {
@@ -131,7 +243,7 @@ func remoteQuery[A, R any](ctx context.Context, e *Engine, sid uint64, op string
 	}
 	// 挨个节点问的时间加起来有个上限（每个节点自己也要先对齐，见 handleRead），集群真的选不出主节点时
 	// 请求不至于一直挂着。
-	ctx, cancel := context.WithTimeout(ctx, remoteReadWait)
+	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	var last error
 	for _, addr := range e.m.Candidates(ctx, sid) {
@@ -237,6 +349,9 @@ func newCommand(op uint32, head any, data []byte) (model.Command, error) {
 
 // proposeRoot 提交一条根分区的命令，等它生效。ret 接状态机的返回值。
 func proposeRoot(ctx context.Context, e *Engine, op uint32, head any, ret any) error {
+	if e.withoutQuorum(ctx, shard.Root) {
+		return errNoQuorum
+	}
 	cmd, err := newCommand(op, head, nil)
 	if err != nil {
 		return err
@@ -266,6 +381,9 @@ func (e *Engine) objectOp(ctx context.Context, bid uint64, fn func(sid uint64) (
 		var cmd model.Command
 		if cmd, err = fn(shardID(s)); err != nil {
 			return nil, err
+		}
+		if e.withoutQuorum(ctx, shardID(s)) {
+			return nil, errNoQuorum
 		}
 		if out, err = e.m.Propose(ctx, shardID(s), cmd); !errors.Is(err, model.ErrMoved) {
 			return out, err

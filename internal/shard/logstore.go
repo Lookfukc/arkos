@@ -69,6 +69,8 @@ type logStore struct {
 	idle    map[uint64]chan struct{} // 某个分区还有日志没落完时，这里有一个开着的通道；写完了关掉
 	wake    chan struct{}            // 有活干了往里放一个信号（容量 1）
 	done    chan struct{}            // 后台协程退出了
+	// closing 为真表示关库开始了：稳定存储不再写、也不报错（见 shardLogStore.Set）。
+	closing atomic.Bool
 
 	// durable 是每个分区已经落盘的最大序号；它变了就关掉那个分区的 durableCh 再换一个新的。
 	// 落盘出了错记在 failErr 里，等的人都会拿到它。
@@ -145,6 +147,25 @@ func openLogStore(path string) (*logStore, error) {
 		durableCh: make(map[uint64]chan struct{}),
 		persistCh: make(chan struct{}),
 	}
+	// 盘上已有的日志都是落了盘的。重启之后 Raft 会把「已经记在日志里、状态机还没做」的那一段重新交过来
+	// （见 groupFSM.Apply），等落盘的时候要认得出它们，不然分区里没有新日志要写，这一等就没有头。
+	rows, err := db.Query(`SELECT shard, MAX(idx) FROM logs GROUP BY shard`)
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("raft 日志库: %w", err)
+	}
+	for rows.Next() {
+		var id, last uint64
+		if err := rows.Scan(&id, &last); err == nil {
+			s.durable[id] = last
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		db.Close()
+		return nil, fmt.Errorf("raft 日志库: %w", err)
+	}
+	rows.Close()
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	go s.writeLoop()
 	return s, nil
@@ -183,6 +204,7 @@ func (s *logStore) startCheckpoints(log *slog.Logger) error {
 }
 
 func (s *logStore) Close() error {
+	s.closing.Store(true)
 	// 关之前让排队的日志写完。正常停机时各分区的 Raft 已经停了，队列本来就是空的；盘卡住了最多等 5 秒。
 	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
@@ -460,8 +482,17 @@ func (v shardLogStore) DeleteRange(min, max uint64) error {
 	}
 }
 
+// Set 写稳定存储（任期、投给了谁）。Raft 把这里的错当成致命错误（直接崩），所以关库开始之后不写了、
+// 也不报错：各分区的 Raft 已经停了，别的节点发来的心跳却还在路上，进来要改任期是常有的事，
+// 这时候任期记不记下都不相干。
 func (v shardLogStore) Set(key, b []byte) error {
+	if v.s.closing.Load() {
+		return nil
+	}
 	_, err := v.s.db.ExecContext(v.s.ctx, `INSERT INTO stable (shard, k, v) VALUES (?, ?, ?) ON CONFLICT(shard, k) DO UPDATE SET v = excluded.v`, v.id, key, b)
+	if errors.Is(err, context.Canceled) && v.s.closing.Load() {
+		return nil
+	}
 	return err
 }
 
