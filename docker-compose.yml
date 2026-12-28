@@ -4,15 +4,11 @@
 #   管理口      9001  控制台页面与管理接口，只给管理员用
 #
 # 两个口分开，是为了可以把管理口关在内网或反向代理后面，数据口照常对外服务。
-#
-# 镜像从 GitHub 的容器仓库拉取（ghcr.io/lookfukc/arkos），不用构建。
-# 拉不下来时，把 ARKOS_IMAGE 设成自己推到别的仓库里的同一份镜像。
-#
-# 写成 ${变量:-默认值} 的设置不用改这个文件：在环境变量里设，或者照着 .env.example 写一份 .env
-# 放在这个文件旁边（docker compose 会自动读取）。每个变量的含义见 README 的「配置」。
+# 要改设置直接改下面的值。别的设置往 environment 里加对应的变量，每个变量的含义见 README 的「配置」。
 
 services:
   arkos:
+    # 镜像从 GitHub 的容器仓库拉取，不用构建。拉不下来时，把 ARKOS_IMAGE 设成自己推到别的仓库里的同一份镜像。
     image: ${ARKOS_IMAGE:-ghcr.io/lookfukc/arkos:0.2.0}
     container_name: arkos
     restart: unless-stopped
@@ -26,29 +22,17 @@ services:
       # 确实要让局域网/公网直接访问控制台，就改成 "9001:9001"（强烈建议前面加 HTTPS）。
       - "127.0.0.1:9001:9001"
     environment:
+      TZ: Asia/Shanghai
       # 程序访问 S3 用的对外地址。预签名链接会以它开头，要填客户端能访问到的地址，不要填容器内部地址。
-      # 留空则按请求里的 Host 推断，端口按 arkos 自己监听的算，只适合客户端直连。
+      # 留空则按请求里的 Host 推断，只适合客户端直连。
       # 前面有 HTTPS 反向代理时填 https:// 开头的地址，如 "https://files.example.com"（做法见 README「HTTPS 与反向代理」）。
-      ARKOS_PUBLIC_URL: "${ARKOS_PUBLIC_URL:-}"
-      # 管理口在容器里监听所有网卡（镜像的默认值），对外暴露多少由上面的端口映射决定。
-      ARKOS_CONSOLE_ADDRESS: "${ARKOS_CONSOLE_ADDRESS:-:9001}"
-      # S3 区域名，只用于展示；客户端签名时带的区域以请求为准
-      ARKOS_REGION: "${ARKOS_REGION:-us-east-1}"
-      # 首个管理员的登录名和密码。登录名不设是 admin；密码不设的话会随机生成，
-      # 改掉之前每次启动都会在日志里打印（docker logs arkos）。
-      ARKOS_ADMIN_USER: "${ARKOS_ADMIN_USER:-admin}"
-      ARKOS_ADMIN_PASSWORD: "${ARKOS_ADMIN_PASSWORD:-}"
-      # 管理口令牌的签名密钥。不设则首次启动随机生成并存进数据目录（换掉它会让所有已登录会话失效）。
-      ARKOS_SECRET_KEY: "${ARKOS_SECRET_KEY:-}"
-      # 放在反向代理后面时打开，日志与登录记录里才能拿到真实客户端地址，
-      # 没填 ARKOS_PUBLIC_URL 时也靠它认出 HTTPS。
+      ARKOS_PUBLIC_URL: ""
+      # 放在反向代理后面时改成 true，日志与登录记录里才能拿到真实客户端地址，没填 ARKOS_PUBLIC_URL 时也靠它认出 HTTPS。
       # 打开后要保证外部连不到 arkos 本身（端口只绑本机回环地址），否则这些转发头可以被人伪造。
-      ARKOS_TRUST_PROXY: "${ARKOS_TRUST_PROXY:-false}"
-      # 日志：debug / info / warn / error；text / json
-      ARKOS_LOG_LEVEL: "${ARKOS_LOG_LEVEL:-info}"
-      ARKOS_LOG_FORMAT: "${ARKOS_LOG_FORMAT:-text}"
-      # 日志里的时间用的时区；镜像自带时区数据
-      TZ: "${TZ:-Asia/Shanghai}"
+      ARKOS_TRUST_PROXY: "false"
+      # 首个管理员的登录名和密码。密码留空则随机生成，改掉之前每次启动都会打在日志里（docker logs arkos）。
+      ARKOS_ADMIN_USER: admin
+      ARKOS_ADMIN_PASSWORD: ""
     volumes:
       # 用命名卷最省事；要放到指定目录就换成绑定挂载，并保证目录对 UID 1000 可写：
       #   - ./data:/data

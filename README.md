@@ -58,7 +58,66 @@ docker run -d --name arkos \
 
 **用 Docker Compose**
 
-把仓库里的 `docker-compose.yml` 拿下来，`docker compose up -d`。要改设置不用动这个文件：在环境变量里设，或者照着 `.env.example` 写一份 `.env` 放在它旁边，docker compose 会自动读取。能设的变量见下面的 [配置](#配置)。
+新建一个目录，把下面这份存成 `docker-compose.yml`，在这个目录里执行 `docker compose up -d`。登录名和密码就写在里面的 `ARKOS_ADMIN_USER`、`ARKOS_ADMIN_PASSWORD` 两行，密码留空会随机生成。
+
+```yaml
+# arkos 的部署示例：docker compose up -d
+#
+#   S3 数据口   9000  给程序访问（上传下载、预签名链接都走这个口）
+#   管理口      9001  控制台页面与管理接口，只给管理员用
+#
+# 两个口分开，是为了可以把管理口关在内网或反向代理后面，数据口照常对外服务。
+# 要改设置直接改下面的值。别的设置往 environment 里加对应的变量，每个变量的含义见 README 的「配置」。
+
+services:
+  arkos:
+    # 镜像从 GitHub 的容器仓库拉取，不用构建。拉不下来时，把 ARKOS_IMAGE 设成自己推到别的仓库里的同一份镜像。
+    image: ${ARKOS_IMAGE:-ghcr.io/lookfukc/arkos:0.2.0}
+    container_name: arkos
+    restart: unless-stopped
+    # 停止时先把手里的请求做完、把节点从集群里退干净，最多要十几秒，默认的 10 秒不够
+    stop_grace_period: 30s
+    ports:
+      # S3 数据口，对外开放。
+      # 前面有 Nginx 等反向代理做 HTTPS 时，改成只绑本机回环地址（"127.0.0.1:9000:9000"），由代理对外提供服务。
+      - "9000:9000"
+      # 管理口默认只绑在本机回环地址：远程打不开，需要先用 SSH 隧道或反向代理。
+      # 确实要让局域网/公网直接访问控制台，就改成 "9001:9001"（强烈建议前面加 HTTPS）。
+      - "127.0.0.1:9001:9001"
+    environment:
+      TZ: Asia/Shanghai
+      # 程序访问 S3 用的对外地址。预签名链接会以它开头，要填客户端能访问到的地址，不要填容器内部地址。
+      # 留空则按请求里的 Host 推断，只适合客户端直连。
+      # 前面有 HTTPS 反向代理时填 https:// 开头的地址，如 "https://files.example.com"（做法见 README「HTTPS 与反向代理」）。
+      ARKOS_PUBLIC_URL: ""
+      # 放在反向代理后面时改成 true，日志与登录记录里才能拿到真实客户端地址，没填 ARKOS_PUBLIC_URL 时也靠它认出 HTTPS。
+      # 打开后要保证外部连不到 arkos 本身（端口只绑本机回环地址），否则这些转发头可以被人伪造。
+      ARKOS_TRUST_PROXY: "false"
+      # 首个管理员的登录名和密码。密码留空则随机生成，改掉之前每次启动都会打在日志里（docker logs arkos）。
+      ARKOS_ADMIN_USER: admin
+      ARKOS_ADMIN_PASSWORD: ""
+    volumes:
+      # 用命名卷最省事；要放到指定目录就换成绑定挂载，并保证目录对 UID 1000 可写：
+      #   - ./data:/data
+      - arkos-data:/data
+    healthcheck:
+      # 镜像里没有 curl/wget，用 arkos 自带的探活子命令
+      test: ["CMD", "/arkos", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+volumes:
+  arkos-data:
+```
+
+要改设置就直接改这个文件里对应的值；别的设置往 `environment` 里加变量，能设的见下面的 [配置](#配置)。
 
 **首个管理员**
 

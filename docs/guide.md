@@ -48,9 +48,66 @@ docker run -d --name arkos \
 docker logs arkos
 ```
 
-用 Docker Compose 的话，把仓库里的 `docker-compose.yml` 拿下来，`docker compose up -d`，日志用 `docker compose logs arkos` 看。
+用 Docker Compose 的话，新建一个目录，把下面这份存成 `docker-compose.yml`，在这个目录里执行 `docker compose up -d`，日志用 `docker compose logs arkos` 看。登录名和密码就写在里面的 `ARKOS_ADMIN_USER`、`ARKOS_ADMIN_PASSWORD` 两行，密码留空会随机生成。
 
-第一次启动会创建超级管理员：登录名取 `ARKOS_ADMIN_USER`，不设就是 `admin`；密码取 `ARKOS_ADMIN_PASSWORD`，不设时随机生成并打在启动日志里，改掉之前每次启动都会再显示一次。上面指定了密码，日志里就没有密码这一行。没设密码时一次正常的启动，日志只有这几行：
+```yaml
+# arkos 的部署示例：docker compose up -d
+#
+#   S3 数据口   9000  给程序访问（上传下载、预签名链接都走这个口）
+#   管理口      9001  控制台页面与管理接口，只给管理员用
+#
+# 两个口分开，是为了可以把管理口关在内网或反向代理后面，数据口照常对外服务。
+# 要改设置直接改下面的值。别的设置往 environment 里加对应的变量，每个变量的含义见 README 的「配置」。
+
+services:
+  arkos:
+    # 镜像从 GitHub 的容器仓库拉取，不用构建。拉不下来时，把 ARKOS_IMAGE 设成自己推到别的仓库里的同一份镜像。
+    image: ${ARKOS_IMAGE:-ghcr.io/lookfukc/arkos:0.2.0}
+    container_name: arkos
+    restart: unless-stopped
+    # 停止时先把手里的请求做完、把节点从集群里退干净，最多要十几秒，默认的 10 秒不够
+    stop_grace_period: 30s
+    ports:
+      # S3 数据口，对外开放。
+      # 前面有 Nginx 等反向代理做 HTTPS 时，改成只绑本机回环地址（"127.0.0.1:9000:9000"），由代理对外提供服务。
+      - "9000:9000"
+      # 管理口默认只绑在本机回环地址：远程打不开，需要先用 SSH 隧道或反向代理。
+      # 确实要让局域网/公网直接访问控制台，就改成 "9001:9001"（强烈建议前面加 HTTPS）。
+      - "127.0.0.1:9001:9001"
+    environment:
+      TZ: Asia/Shanghai
+      # 程序访问 S3 用的对外地址。预签名链接会以它开头，要填客户端能访问到的地址，不要填容器内部地址。
+      # 留空则按请求里的 Host 推断，只适合客户端直连。
+      # 前面有 HTTPS 反向代理时填 https:// 开头的地址，如 "https://files.example.com"（做法见 README「HTTPS 与反向代理」）。
+      ARKOS_PUBLIC_URL: ""
+      # 放在反向代理后面时改成 true，日志与登录记录里才能拿到真实客户端地址，没填 ARKOS_PUBLIC_URL 时也靠它认出 HTTPS。
+      # 打开后要保证外部连不到 arkos 本身（端口只绑本机回环地址），否则这些转发头可以被人伪造。
+      ARKOS_TRUST_PROXY: "false"
+      # 首个管理员的登录名和密码。密码留空则随机生成，改掉之前每次启动都会打在日志里（docker logs arkos）。
+      ARKOS_ADMIN_USER: admin
+      ARKOS_ADMIN_PASSWORD: ""
+    volumes:
+      # 用命名卷最省事；要放到指定目录就换成绑定挂载，并保证目录对 UID 1000 可写：
+      #   - ./data:/data
+      - arkos-data:/data
+    healthcheck:
+      # 镜像里没有 curl/wget，用 arkos 自带的探活子命令
+      test: ["CMD", "/arkos", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+volumes:
+  arkos-data:
+```
+
+第一次启动会创建超级管理员：登录名取 `ARKOS_ADMIN_USER`，不设就是 `admin`；密码取 `ARKOS_ADMIN_PASSWORD`，不设时随机生成并打在启动日志里，改掉之前每次启动都会再显示一次。用 `docker run` 时上面指定了密码，日志里就没有密码这一行；用 Compose 时密码留空，初始密码在 `docker compose logs arkos` 里。没设密码时一次正常的启动，日志只有这几行：
 
 ```text
 time=2026-12-21T11:31:52.310+08:00 level=INFO msg="arkos 启动" version=0.2.0 go="go1.26.0 linux/amd64" data=/data region=us-east-1
@@ -501,7 +558,91 @@ url := client.PresignGet("assets", "docs/hello.txt", time.Hour)
 
 ### 12.2 启动三个节点
 
-仓库里带了示例文件 `docker-compose.cluster.yml`，在一台机器上起三个容器，适合先体验和测试。启动前先设一个环境变量：
+下面这份在一台机器上起三个容器，适合先体验和测试。新建一个目录，把它存成 `docker-compose.cluster.yml`：
+
+```yaml
+# arkos 三节点集群示例：docker compose -f docker-compose.cluster.yml up -d
+#
+#   启动前先设环境变量 ARKOS_CLUSTER_SECRET（节点之间互相认人的口令，一串长的随机字符，
+#   比如 openssl rand -hex 24 的输出）。不设的话 compose 直接报错，不会带着人人都知道的口令起来。
+#   管理员账号没有写死在文件里：登录名取 ARKOS_ADMIN_USER（不设是 admin），
+#   不设 ARKOS_ADMIN_PASSWORD 时密码随机生成，改掉之前每次启动三个节点都会把同一个密码打在日志里，
+#   用 docker compose -f docker-compose.cluster.yml logs 查看。三个节点的这两项要写成一样的。
+#
+#   内部端口 9002 只在容器内网互通（Raft、数据卷复制、心跳），不暴露到宿主机。
+#   三台节点各自暴露数据口（9000/9010/9020）和管理口（仅本机 127.0.0.1:9001/9011/9021），
+#   生产环境建议前面挂 Nginx / HAProxy 做统一入口与 HTTPS 终结。
+#
+#   写成 ${变量:-默认值} 的设置直接改下面的值就行，不用另建文件。
+
+x-common: &common
+  # 镜像从 GitHub 的容器仓库拉取，不用构建；拉不下来时把 ARKOS_IMAGE 设成自己推到别的仓库里的同一份镜像
+  image: ${ARKOS_IMAGE:-ghcr.io/lookfukc/arkos:0.2.0}
+  restart: unless-stopped
+  # 停止时先把手里的请求做完、把节点从集群里退干净，最多要十几秒，默认的 10 秒不够
+  stop_grace_period: 30s
+  environment: &common-env
+    ARKOS_CONSOLE_ADDRESS: ":9001"
+    ARKOS_INTERNAL_ADDR: ":9002"
+    ARKOS_PEERS: "n1=arkos1:9002,n2=arkos2:9002,n3=arkos3:9002"
+    ARKOS_CLUSTER_SECRET: "${ARKOS_CLUSTER_SECRET:?请先设置环境变量 ARKOS_CLUSTER_SECRET（节点之间互相认人的口令，一串长的随机字符）}"
+    ARKOS_REPLICAS: "${ARKOS_REPLICAS:-2}"
+    ARKOS_REGION: "${ARKOS_REGION:-us-east-1}"
+    ARKOS_ADMIN_USER: "${ARKOS_ADMIN_USER:-admin}"
+    # 不设 ARKOS_ADMIN_PASSWORD 时随机生成，改掉之前每次启动都打在日志里
+    ARKOS_ADMIN_PASSWORD: "${ARKOS_ADMIN_PASSWORD:-}"
+    TZ: "${TZ:-Asia/Shanghai}"
+
+services:
+  arkos1:
+    <<: *common
+    container_name: arkos1
+    ports:
+      - "9000:9000"
+      - "127.0.0.1:9001:9001"
+    environment:
+      <<: *common-env
+      ARKOS_NODE_ID: "n1"
+      ARKOS_ADVERTISE_ADDR: "arkos1:9002"
+      ARKOS_PUBLIC_URL: "${ARKOS_PUBLIC_URL_N1:-http://127.0.0.1:9000}"
+    volumes:
+      - arkos1-data:/data
+
+  arkos2:
+    <<: *common
+    container_name: arkos2
+    ports:
+      - "9010:9000"
+      - "127.0.0.1:9011:9001"
+    environment:
+      <<: *common-env
+      ARKOS_NODE_ID: "n2"
+      ARKOS_ADVERTISE_ADDR: "arkos2:9002"
+      ARKOS_PUBLIC_URL: "${ARKOS_PUBLIC_URL_N2:-http://127.0.0.1:9010}"
+    volumes:
+      - arkos2-data:/data
+
+  arkos3:
+    <<: *common
+    container_name: arkos3
+    ports:
+      - "9020:9000"
+      - "127.0.0.1:9021:9001"
+    environment:
+      <<: *common-env
+      ARKOS_NODE_ID: "n3"
+      ARKOS_ADVERTISE_ADDR: "arkos3:9002"
+      ARKOS_PUBLIC_URL: "${ARKOS_PUBLIC_URL_N3:-http://127.0.0.1:9020}"
+    volumes:
+      - arkos3-data:/data
+
+volumes:
+  arkos1-data:
+  arkos2-data:
+  arkos3-data:
+```
+
+启动前先设一个环境变量，再启动：
 
 ```bash
 # 节点之间互相认人的口令，三个节点要一样；换成你自己生成的一串随机字符
