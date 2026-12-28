@@ -28,7 +28,7 @@ COPY --from=web /src/internal/console/dist ./internal/console/dist
 # 目标平台由 docker build / buildx 自动给出；不用 buildx 直接构建时是本机的平台，两个值留空也一样。
 ARG TARGETOS
 ARG TARGETARCH
-ARG VERSION=0.2.0
+ARG VERSION=0.2.1
 ARG VCS_REF=unknown
 RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
         -ldflags "-s -w -X main.version=${VERSION}" -o /out/arkos . \
@@ -38,7 +38,7 @@ RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
 # 没有 shell、没有包管理器：除了 arkos 自己，没有任何能被执行的东西。
 FROM scratch
 # 镜像信息，docker inspect 和镜像仓库都会显示
-ARG VERSION=0.2.0
+ARG VERSION=0.2.1
 ARG VCS_REF=unknown
 ARG SOURCE_URL=https://github.com/Lookfukc/arkos
 LABEL org.opencontainers.image.title="arkos" \

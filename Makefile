@@ -8,7 +8,7 @@
 #
 # 控制台产物不进版本库（internal/console/dist 被忽略），所以拿到代码后第一次要先 make。
 
-VERSION ?= 0.2.0
+VERSION ?= 0.2.1
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
 .PHONY: all build web test vet dev clean docker

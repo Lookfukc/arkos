@@ -44,7 +44,7 @@ docker run -d --name arkos \
   -e ARKOS_ADMIN_PASSWORD='<换成你自己的密码>' \
   -v arkos-data:/data \
   --stop-timeout 30 \
-  ghcr.io/lookfukc/arkos:0.2.0
+  ghcr.io/lookfukc/arkos:0.2.1
 docker logs arkos
 ```
 
@@ -61,7 +61,7 @@ docker logs arkos
 services:
   arkos:
     # 镜像；要换镜像地址时设 ARKOS_IMAGE
-    image: ${ARKOS_IMAGE:-ghcr.io/lookfukc/arkos:0.2.0}
+    image: ${ARKOS_IMAGE:-ghcr.io/lookfukc/arkos:0.2.1}
     container_name: arkos
     restart: unless-stopped
     # 停止时给 arkos 留的收尾时间
@@ -106,7 +106,7 @@ volumes:
 第一次启动会创建超级管理员：登录名取 `ARKOS_ADMIN_USER`，不设就是 `admin`；密码取 `ARKOS_ADMIN_PASSWORD`，不设时随机生成，打在启动日志里（`docker logs arkos`），改掉之前每次启动都会再显示一次。没设密码时，启动日志是这几行：
 
 ```text
-time=2026-12-21T11:31:52.310+08:00 level=INFO msg="arkos 启动" version=0.2.0 go="go1.26.0 linux/amd64" data=/data region=us-east-1
+time=2026-12-21T11:31:52.310+08:00 level=INFO msg="arkos 启动" version=0.2.1 go="go1.26.12 linux/amd64" data=/data region=us-east-1
 time=2026-12-21T11:31:52.310+08:00 level=INFO msg="S3 数据口： http://127.0.0.1:9000  http://172.23.0.2:9000"
 time=2026-12-21T11:31:52.311+08:00 level=INFO msg="管理口： http://127.0.0.1:9001  http://172.23.0.2:9001"
 time=2026-12-21T11:31:52.311+08:00 level=INFO msg=arkos操作文档： https://github.com/Lookfukc/arkos
@@ -572,7 +572,7 @@ url := client.PresignGet("assets", "docs/hello.txt", time.Hour)
 
 x-common: &common
   # 镜像；要换镜像地址时设 ARKOS_IMAGE
-  image: ${ARKOS_IMAGE:-ghcr.io/lookfukc/arkos:0.2.0}
+  image: ${ARKOS_IMAGE:-ghcr.io/lookfukc/arkos:0.2.1}
   restart: unless-stopped
   # 停止时给 arkos 留的收尾时间
   stop_grace_period: 30s
@@ -679,7 +679,7 @@ docker compose -f docker-compose.cluster.yml logs        # 没设 ARKOS_ADMIN_PA
 ```yaml
 services:
   arkos:
-    image: ghcr.io/lookfukc/arkos:0.2.0
+    image: ghcr.io/lookfukc/arkos:0.2.1
     restart: unless-stopped
     # 停止时给 arkos 留的收尾时间
     stop_grace_period: 30s

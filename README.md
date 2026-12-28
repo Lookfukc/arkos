@@ -42,7 +42,7 @@ arkos 将 S3 数据平面与控制台管理平面拆分为**两个独立的监�
 
 ## 快速开始
 
-需要 Docker。镜像在 GitHub 的容器仓库里：`ghcr.io/lookfukc/arkos`，分 `amd64` 和 `arm64` 两种架构，标签是 `<版本号>`（如 `0.2.0`）和 `latest`。
+需要 Docker。镜像在 GitHub 的容器仓库里：`ghcr.io/lookfukc/arkos`，分 `amd64` 和 `arm64` 两种架构，标签是 `<版本号>`（如 `0.2.1`）和 `latest`。
 
 **用 docker run**
 
@@ -53,7 +53,7 @@ docker run -d --name arkos \
   -e ARKOS_ADMIN_PASSWORD='换成你自己的密码' \
   -v arkos-data:/data \
   --stop-timeout 30 \
-  ghcr.io/lookfukc/arkos:0.2.0
+  ghcr.io/lookfukc/arkos:0.2.1
 ```
 
 **用 Docker Compose**
@@ -71,7 +71,7 @@ docker run -d --name arkos \
 services:
   arkos:
     # 镜像；要换镜像地址时设 ARKOS_IMAGE
-    image: ${ARKOS_IMAGE:-ghcr.io/lookfukc/arkos:0.2.0}
+    image: ${ARKOS_IMAGE:-ghcr.io/lookfukc/arkos:0.2.1}
     container_name: arkos
     restart: unless-stopped
     # 停止时给 arkos 留的收尾时间

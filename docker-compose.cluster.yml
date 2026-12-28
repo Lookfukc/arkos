@@ -13,7 +13,7 @@
 
 x-common: &common
   # 镜像；要换镜像地址时设 ARKOS_IMAGE
-  image: ${ARKOS_IMAGE:-ghcr.io/lookfukc/arkos:0.2.0}
+  image: ${ARKOS_IMAGE:-ghcr.io/lookfukc/arkos:0.2.1}
   restart: unless-stopped
   # 停止时给 arkos 留的收尾时间
   stop_grace_period: 30s
