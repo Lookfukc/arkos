@@ -73,6 +73,7 @@ jobs:
           version="${REF_NAME#v}"
           mkdir -p dist
           targets="linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64"
+          build_log="$(mktemp)"
           for target in $targets; do
             goos="${target%/*}"
             goarch="${target#*/}"
@@ -80,16 +81,22 @@ jobs:
             [ "$goos" = windows ] && ext=".exe"
             name="arkos_${version}_${goos}_${goarch}"
             echo "::group::$name"
-            CGO_ENABLED=0 GOOS=$goos GOARCH=$goarch go build -trimpath \
-              -ldflags "-s -w -X main.version=${version}" -o "dist/${name}${ext}" .
+            # 构建失败时把输出的最后一段写进 annotations
+            if ! CGO_ENABLED=0 GOOS=$goos GOARCH=$goarch go build -trimpath \
+              -ldflags "-s -w -X main.version=${version}" -o "dist/${name}${ext}" . 2>&1 | tee "$build_log"; then
+              echo "::error title=${name} 构建失败::$(tail -c 3000 "$build_log" \
+                | sed -e 's/%/%25/g' -e 's/\r/%0D/g' -e 's/:/%3A/g' -e 's/,/%2C/g' \
+                | awk '{ printf "%s%%0A", $0 }')"
+              exit 1
+            fi
             if [ "$goos" = windows ]; then
               (cd dist && zip -q "${name}.zip" "${name}${ext}" && rm "${name}${ext}")
             else
-              tar czf "dist/${name}.tar.gz" -C dist "${name}${ext}" && rm "${name}${ext}"
+              tar czf "dist/${name}.tar.gz" -C dist "${name}${ext}" && rm "dist/${name}${ext}"
             fi
             echo "::endgroup::"
           done
-          (cd dist && sha256sum * > SHA256SUMS)
+          (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS)
       - uses: softprops/action-gh-release@v3
         with:
           files: dist/*
