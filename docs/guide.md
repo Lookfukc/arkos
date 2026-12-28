@@ -35,19 +35,25 @@
 
 ## 1. 启动服务与获取初始密码
 
-需要 Docker 和 Docker Compose。在项目根目录一条命令启动，元数据和文件内容都存在数据目录 `/data` 里，不用另外安装数据库：
+需要 Docker。镜像在 GitHub 的容器仓库里（`ghcr.io/lookfukc/arkos`），元数据和文件内容都存在数据目录 `/data` 里，不用另外安装数据库：
 
 ```bash
-git clone https://github.com/Lookfukc/arkos.git
-cd arkos
-docker compose up -d --build
-docker compose logs arkos
+docker run -d --name arkos \
+  -p 9000:9000 -p 127.0.0.1:9001:9001 \
+  -e ARKOS_ADMIN_USER=admin \
+  -e ARKOS_ADMIN_PASSWORD='<换成你自己的密码>' \
+  -v arkos-data:/data \
+  --stop-timeout 30 \
+  ghcr.io/lookfukc/arkos:0.2.0
+docker logs arkos
 ```
 
-没有设置 `ARKOS_ADMIN_PASSWORD` 时，第一次启动会创建超级管理员（登录名 `admin`）并随机生成密码，打在启动日志里。这个密码在改掉之前每次启动都会再显示一次。一次正常的启动，日志只有这几行：
+用 Docker Compose 的话，把仓库里的 `docker-compose.yml` 拿下来，`docker compose up -d`，日志用 `docker compose logs arkos` 看。
+
+第一次启动会创建超级管理员：登录名取 `ARKOS_ADMIN_USER`，不设就是 `admin`；密码取 `ARKOS_ADMIN_PASSWORD`，不设时随机生成并打在启动日志里，改掉之前每次启动都会再显示一次。上面指定了密码，日志里就没有密码这一行。没设密码时一次正常的启动，日志只有这几行：
 
 ```text
-time=2026-12-21T11:31:52.310+08:00 level=INFO msg="arkos 启动" version=0.1.0 go="go1.26.0 linux/amd64" data=/data region=us-east-1
+time=2026-12-21T11:31:52.310+08:00 level=INFO msg="arkos 启动" version=0.2.0 go="go1.26.0 linux/amd64" data=/data region=us-east-1
 time=2026-12-21T11:31:52.310+08:00 level=INFO msg="S3 数据口： http://127.0.0.1:9000  http://172.23.0.2:9000"
 time=2026-12-21T11:31:52.311+08:00 level=INFO msg="管理口： http://127.0.0.1:9001  http://172.23.0.2:9001"
 time=2026-12-21T11:31:52.311+08:00 level=INFO msg=arkos操作文档： https://github.com/Lookfukc/arkos
@@ -519,12 +525,12 @@ docker compose -f docker-compose.cluster.yml logs        # 管理员密码在这
 
 ### 12.3 部署在三台服务器上
 
-每台服务器跑一个容器，比单机多设几个环境变量。以第二台为例（镜像的构建方式与单机相同）：
+每台服务器跑一个容器，镜像和单机是同一个，比单机多设几个环境变量。以第二台为例：
 
 ```yaml
 services:
   arkos:
-    image: arkos:latest
+    image: ghcr.io/lookfukc/arkos:0.2.0
     restart: unless-stopped
     ports:
       - "9000:9000"
@@ -538,6 +544,8 @@ services:
       ARKOS_PEERS: "n1=10.0.0.11:9002,n2=10.0.0.12:9002,n3=10.0.0.13:9002"   # 三台写同一份
       ARKOS_CLUSTER_SECRET: "<和另外两台一样的一串随机字符>"
       ARKOS_REPLICAS: "2"
+      ARKOS_ADMIN_USER: "admin"              # 首个管理员的登录名，三台写成一样的
+      ARKOS_ADMIN_PASSWORD: "<密码>"          # 不设则随机生成，打在启动日志里；三台写成一样的
     volumes:
       - arkos-data:/data
 

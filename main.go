@@ -34,7 +34,7 @@ import (
 )
 
 // version 是版本号。构建时可以用 -ldflags "-X main.version=..." 覆盖，Dockerfile 里就是这样做的。
-var version = "0.1.0"
+var version = "0.2.0"
 
 func main() {
 	// 子命令：镜像里除了 arkos 没有别的程序，探活、看版本这些事只能让它自己来做。

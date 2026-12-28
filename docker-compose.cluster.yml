@@ -2,8 +2,9 @@
 #
 #   启动前先设环境变量 ARKOS_CLUSTER_SECRET（节点之间互相认人的口令，一串长的随机字符，
 #   比如 openssl rand -hex 24 的输出）。不设的话 compose 直接报错，不会带着人人都知道的口令起来。
-#   管理员密码没有写死在文件里：不设 ARKOS_ADMIN_PASSWORD 时随机生成，改掉之前每次启动
-#   三个节点都会把同一个密码打在日志里，用 docker compose -f docker-compose.cluster.yml logs 查看。
+#   管理员账号没有写死在文件里：登录名取 ARKOS_ADMIN_USER（不设是 admin），
+#   不设 ARKOS_ADMIN_PASSWORD 时密码随机生成，改掉之前每次启动三个节点都会把同一个密码打在日志里，
+#   用 docker compose -f docker-compose.cluster.yml logs 查看。三个节点的这两项要写成一样的。
 #
 #   内部端口 9002 只在容器内网互通（Raft、数据卷复制、心跳），不暴露到宿主机。
 #   三台节点各自暴露数据口（9000/9010/9020）和管理口（仅本机 127.0.0.1:9001/9011/9021），
@@ -12,7 +13,8 @@
 #   这些环境变量可以写在同目录的 .env 里（照着 .env.example），不用改这个文件。
 
 x-common: &common
-  image: ${ARKOS_IMAGE:-arkos:latest}
+  # 镜像从 GitHub 的容器仓库拉取，不用构建；拉不下来时把 ARKOS_IMAGE 设成自己推到别的仓库里的同一份镜像
+  image: ${ARKOS_IMAGE:-ghcr.io/lookfukc/arkos:0.2.0}
   restart: unless-stopped
   # 停止时先把手里的请求做完、把节点从集群里退干净，最多要十几秒，默认的 10 秒不够
   stop_grace_period: 30s

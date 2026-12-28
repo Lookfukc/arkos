@@ -42,46 +42,44 @@ arkos 将 S3 数据平面与控制台管理平面拆分为**两个独立的监�
 
 ## 快速开始
 
-需要 Docker 和 Docker Compose。
+需要 Docker。镜像在 GitHub 的容器仓库里：`ghcr.io/lookfukc/arkos`，分 `amd64` 和 `arm64` 两种架构，标签是 `<版本号>`（如 `0.2.0`）和 `latest`。
+
+**用 docker run**
 
 ```bash
-git clone https://github.com/Lookfukc/arkos.git
-cd arkos
-docker compose up -d --build
+docker run -d --name arkos \
+  -p 9000:9000 -p 127.0.0.1:9001:9001 \
+  -e ARKOS_ADMIN_USER='admin' \
+  -e ARKOS_ADMIN_PASSWORD='换成你自己的密码' \
+  -v arkos-data:/data \
+  --stop-timeout 30 \
+  ghcr.io/lookfukc/arkos:0.2.0
 ```
 
-第一次启动会创建超级管理员（登录名 `admin`）。没有设置 `ARKOS_ADMIN_PASSWORD` 时密码是随机生成的，打在启动日志里；在改掉之前，每次启动都会再显示一次：
+**用 Docker Compose**
+
+把仓库里的 `docker-compose.yml` 拿下来，`docker compose up -d`。要改设置不用动这个文件：在环境变量里设，或者照着 `.env.example` 写一份 `.env` 放在它旁边，docker compose 会自动读取。能设的变量见下面的 [配置](#配置)。
+
+**首个管理员**
+
+第一次启动会创建超级管理员。登录名取 `ARKOS_ADMIN_USER`，不设就是 `admin`。密码取 `ARKOS_ADMIN_PASSWORD`（不能为空，最多 72 字节）；不设时密码是随机生成的，打在启动日志里，在改掉之前每次启动都会再显示一次：
 
 ```bash
 docker logs arkos
 ```
 
-也可以自己指定密码：设 `ARKOS_ADMIN_PASSWORD`（不能为空，最多 72 字节）。自己指定的密码不强制修改；随机生成的密码在首次登录后必须改掉。
+自己指定的密码不强制修改；随机生成的密码在首次登录后必须改掉。
 
-要改设置不用动 `docker-compose.yml`：在环境变量里设，或者照着 `.env.example` 写一份 `.env` 放在它旁边，docker compose 会自动读取。能设的变量见下面的 [配置](#配置)。
+**地址**
 
 - S3 地址：`http://<主机>:9000`
 - 控制台：`http://127.0.0.1:9001`。在服务器本机的浏览器里打开；远程管理先用 `ssh -L 9001:127.0.0.1:9001 user@<主机>` 建隧道，再在本地打开这个地址。
 
-国内网络构建镜像时，在 `docker-compose.yml` 的 `build.args` 里打开 `GOPROXY` 和 `NPM_CONFIG_REGISTRY` 两个镜像源。
-
-### 直接用镜像
-
-不从源码构建时，拉下镜像直接起。所有设置都是环境变量，用 `-e` 传：
-
-```bash
-docker run -d --name arkos \
-  -p 9000:9000 -p 127.0.0.1:9001:9001 \
-  -e ARKOS_ADMIN_PASSWORD='换成你自己的密码' \
-  -v arkos-data:/data \
-  --stop-timeout 30 \
-  <镜像名>:<版本>
-```
+**几个要知道的**
 
 - **数据在命名卷 `arkos-data` 里。** 要放到指定目录就换成 `-v /path/to/data:/data`，并保证这个目录对 UID 1000 可写。
 - **停止要留够时间。** arkos 收到停止信号后先把手里的请求做完、把节点从集群里退干净，最多要十几秒；`--stop-timeout 30` 就是给它留的这个时间（compose 里对应 `stop_grace_period`）。
 - **镜像里没有 shell。** 除了 arkos 自己没有任何可执行文件，`docker exec` 进去执行命令是不行的；要看数据卷就另起一个带 shell 的容器把它挂进去。
-- **想用 compose：** 把仓库里的 `docker-compose.yml` 和 `.env.example` 拿下来，删掉 `docker-compose.yml` 里 `build:` 那几行，在 `.env` 里把 `ARKOS_IMAGE` 写成镜像名，`docker compose up -d`。
 
 ## 接入
 
@@ -149,7 +147,7 @@ S3Client s3 = S3Client.builder()
 
 ## 配置
 
-全部通过环境变量配置，没有配置文件。直接运行二进制时用 `export`，用 Docker 时写在 `docker run -e` 或 compose 的 `environment` 里。
+全部通过环境变量配置，没有配置文件。用 Docker 时写在 `docker run -e` 或 compose 的 `environment` 里。
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
@@ -357,49 +355,22 @@ curl -i https://files.example.com/healthz
 - **CORS 是全局的。** 不能按桶配置。
 - **没有内置 HTTPS。** 由反向代理终结 TLS，见 [HTTPS 与反向代理](#https-与反向代理)。
 
-## 从源码构建
+## 开发
 
 需要 Go 1.26 和 Node.js 22。
 
 ```bash
-make            # 构建控制台前端，再编译出 bin/arkos
-./bin/arkos
-```
-
-不用 make 的话：
-
-```bash
-(cd web && npm install && npm run build)
-go build -o bin/arkos .
+make                             # 构建控制台前端，再编译出 bin/arkos
+make test                        # 全部测试
+make dev                         # 用源码直接跑起来，数据放在 ./data
+(cd web && npm run dev)          # 前端开发服务器，接口代理到 127.0.0.1:9001
 ```
 
 控制台的构建产物不进版本库，所以第一次必须先构建前端，否则编出来的二进制里控制台页面是空的（接口照常可用，启动日志会提示）。
 
 前端统一用 `npm run build` 构建，不要直接执行 `vite build`：构建时要把临时目录放在 `web/node_modules/.tmp` 里，这一步由 `web/scripts/build.mjs` 完成。
 
-没有 CGO 依赖，可以直接交叉编译：
-
-```bash
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o bin/arkos-linux-arm64 .
-```
-
-镜像一次构建出 amd64 和 arm64 两个平台（需要 [buildx](https://github.com/docker/buildx)）：
-
-```bash
-docker buildx build --platform linux/amd64,linux/arm64 \
-  --build-arg VERSION=0.1.0 --build-arg VCS_REF=$(git rev-parse --short HEAD) \
-  -t <镜像名>:0.1.0 --push .
-```
-
-只构建本机平台的镜像时加 `--load`，不要 `--push`。
-
-其它命令：
-
-```bash
-make test                       # 全部测试
-make docker                     # 构建 Docker 镜像 arkos:0.1.0
-(cd web && npm run dev)         # 前端开发服务器，接口代理到 127.0.0.1:9001
-```
+镜像和各平台的可执行文件由 `.github/workflows/release.yml` 发布：推一个 `v` 开头的标签就会构建，不用在本地构建镜像。
 
 ## 目录结构
 
@@ -419,6 +390,7 @@ web/                    控制台前端（React 19、Vite、Ant Design 6）
 sdk/                    官方多语言 SDK（Go、TypeScript、NestJS、Python、Java）
 cmd/arkos-bench         压测客户端，配套脚本在 bench/
 cmd/arkos-smoke         功能冒烟：对着跑起来的集群把常用功能过一遍、核对以前写的数据还在不在；配套脚本 bench/smoke-cluster.ps1
+.github/workflows/       release.yml：推 v 开头的标签时构建多平台镜像和可执行文件并发布
 ```
 
 上层（S3 数据口、管理接口）只认 `internal/store` 里的 `Engine` 和 `Meta` 接口，不碰分区和卷；内部怎么分、怎么存见 [architecture.md](docs/architecture.md)。

@@ -1,24 +1,19 @@
-# arkos 的部署示例：docker compose up -d --build
+# arkos 的部署示例：docker compose up -d
 #
 #   S3 数据口   9000  给程序访问（上传下载、预签名链接都走这个口）
 #   管理口      9001  控制台页面与管理接口，只给管理员用
 #
 # 两个口分开，是为了可以把管理口关在内网或反向代理后面，数据口照常对外服务。
 #
+# 镜像从 GitHub 的容器仓库拉取（ghcr.io/lookfukc/arkos），不用构建。
+# 拉不下来时，把 ARKOS_IMAGE 设成自己推到别的仓库里的同一份镜像。
+#
 # 写成 ${变量:-默认值} 的设置不用改这个文件：在环境变量里设，或者照着 .env.example 写一份 .env
 # 放在这个文件旁边（docker compose 会自动读取）。每个变量的含义见 README 的「配置」。
 
 services:
   arkos:
-    build: .
-    # build:
-    #   args:
-    #     GOPROXY: https://goproxy.cn,direct
-    #     NPM_CONFIG_REGISTRY: https://registry.npmmirror.com
-    #     VERSION: "0.1.0"
-    #     VCS_REF: "<git 提交号，写进镜像信息>"
-    # 用已发布的镜像时把 ARKOS_IMAGE 设成镜像名和版本，并删掉上面的 build，启动时不加 --build
-    image: ${ARKOS_IMAGE:-arkos:latest}
+    image: ${ARKOS_IMAGE:-ghcr.io/lookfukc/arkos:0.2.0}
     container_name: arkos
     restart: unless-stopped
     # 停止时先把手里的请求做完、把节点从集群里退干净，最多要十几秒，默认的 10 秒不够
@@ -39,7 +34,8 @@ services:
       ARKOS_CONSOLE_ADDRESS: "${ARKOS_CONSOLE_ADDRESS:-:9001}"
       # S3 区域名，只用于展示；客户端签名时带的区域以请求为准
       ARKOS_REGION: "${ARKOS_REGION:-us-east-1}"
-      # 首个管理员。密码不设的话会随机生成，改掉之前每次启动都会在日志里打印（docker logs arkos）。
+      # 首个管理员的登录名和密码。登录名不设是 admin；密码不设的话会随机生成，
+      # 改掉之前每次启动都会在日志里打印（docker logs arkos）。
       ARKOS_ADMIN_USER: "${ARKOS_ADMIN_USER:-admin}"
       ARKOS_ADMIN_PASSWORD: "${ARKOS_ADMIN_PASSWORD:-}"
       # 管理口令牌的签名密钥。不设则首次启动随机生成并存进数据目录（换掉它会让所有已登录会话失效）。
