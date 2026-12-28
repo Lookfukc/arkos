@@ -35,7 +35,7 @@
 
 ## 1. 启动服务与获取初始密码
 
-需要 Docker。镜像在 GitHub 的容器仓库里（`ghcr.io/lookfukc/arkos`），元数据和文件内容都存在数据目录 `/data` 里，不用另外安装数据库：
+需要 Docker。镜像在 GitHub 的容器仓库里（`ghcr.io/lookfukc/arkos`），数据存在数据目录 `/data` 里：
 
 ```bash
 docker run -d --name arkos \
@@ -51,53 +51,49 @@ docker logs arkos
 用 Docker Compose 的话，新建一个目录，把下面这份存成 `docker-compose.yml`，在这个目录里执行 `docker compose up -d`，日志用 `docker compose logs arkos` 看。登录名和密码就写在里面的 `ARKOS_ADMIN_USER`、`ARKOS_ADMIN_PASSWORD` 两行，密码留空会随机生成。
 
 ```yaml
-# arkos 的部署示例：docker compose up -d
+# arkos 部署：docker compose up -d
 #
-#   S3 数据口   9000  给程序访问（上传下载、预签名链接都走这个口）
-#   管理口      9001  控制台页面与管理接口，只给管理员用
+#   S3 数据口   9000   给程序访问（上传下载、预签名链接）
+#   管理口      9001   控制台页面与管理接口
 #
-# 两个口分开，是为了可以把管理口关在内网或反向代理后面，数据口照常对外服务。
-# 要改设置直接改下面的值。别的设置往 environment 里加对应的变量，每个变量的含义见 README 的「配置」。
+# 要改设置直接改下面的值；别的设置在 environment 里加对应的变量，含义见 README 的「配置」。
 
 services:
   arkos:
-    # 镜像从 GitHub 的容器仓库拉取，不用构建。拉不下来时，把 ARKOS_IMAGE 设成自己推到别的仓库里的同一份镜像。
+    # 镜像；要换镜像地址时设 ARKOS_IMAGE
     image: ${ARKOS_IMAGE:-ghcr.io/lookfukc/arkos:0.2.0}
     container_name: arkos
     restart: unless-stopped
-    # 停止时先把手里的请求做完、把节点从集群里退干净，最多要十几秒，默认的 10 秒不够
+    # 停止时给 arkos 留的收尾时间
     stop_grace_period: 30s
     ports:
-      # S3 数据口，对外开放。
-      # 前面有 Nginx 等反向代理做 HTTPS 时，改成只绑本机回环地址（"127.0.0.1:9000:9000"），由代理对外提供服务。
+      # S3 数据口。前面有反向代理做 HTTPS 时改成 "127.0.0.1:9000:9000"
       - "9000:9000"
-      # 管理口默认只绑在本机回环地址：远程打不开，需要先用 SSH 隧道或反向代理。
-      # 确实要让局域网/公网直接访问控制台，就改成 "9001:9001"（强烈建议前面加 HTTPS）。
+      # 管理口（控制台），只绑本机。要开放给局域网或公网时改成 "9001:9001"，前面加 HTTPS
       - "127.0.0.1:9001:9001"
     environment:
       TZ: Asia/Shanghai
-      # 程序访问 S3 用的对外地址。预签名链接会以它开头，要填客户端能访问到的地址，不要填容器内部地址。
-      # 留空则按请求里的 Host 推断，只适合客户端直连。
-      # 前面有 HTTPS 反向代理时填 https:// 开头的地址，如 "https://files.example.com"（做法见 README「HTTPS 与反向代理」）。
+      # 数据口的对外地址，预签名链接以它开头；留空时按请求里的地址推断。
+      # 前面有 HTTPS 反向代理时填 https:// 开头的地址，如 "https://files.example.com"
       ARKOS_PUBLIC_URL: ""
-      # 放在反向代理后面时改成 true，日志与登录记录里才能拿到真实客户端地址，没填 ARKOS_PUBLIC_URL 时也靠它认出 HTTPS。
-      # 打开后要保证外部连不到 arkos 本身（端口只绑本机回环地址），否则这些转发头可以被人伪造。
+      # 放在反向代理后面时设为 true。设为 true 后 arkos 的端口只绑本机，只让代理访问
       ARKOS_TRUST_PROXY: "false"
-      # 首个管理员的登录名和密码。密码留空则随机生成，改掉之前每次启动都会打在日志里（docker logs arkos）。
+      # 首个管理员的登录名和密码。密码留空则随机生成，打在启动日志里（docker logs arkos）
       ARKOS_ADMIN_USER: admin
       ARKOS_ADMIN_PASSWORD: ""
     volumes:
-      # 用命名卷最省事；要放到指定目录就换成绑定挂载，并保证目录对 UID 1000 可写：
+      # 数据目录。要放到指定目录就换成绑定挂载，目录对 UID 1000 可写：
       #   - ./data:/data
       - arkos-data:/data
     healthcheck:
-      # 镜像里没有 curl/wget，用 arkos 自带的探活子命令
+      # 健康检查：请求 arkos 自己的 /healthz
       test: ["CMD", "/arkos", "healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 10s
     logging:
+      # 容器日志最多 3 个文件，每个 20 MB
       driver: json-file
       options:
         max-size: "20m"
@@ -107,7 +103,7 @@ volumes:
   arkos-data:
 ```
 
-第一次启动会创建超级管理员：登录名取 `ARKOS_ADMIN_USER`，不设就是 `admin`；密码取 `ARKOS_ADMIN_PASSWORD`，不设时随机生成并打在启动日志里，改掉之前每次启动都会再显示一次。用 `docker run` 时上面指定了密码，日志里就没有密码这一行；用 Compose 时密码留空，初始密码在 `docker compose logs arkos` 里。没设密码时一次正常的启动，日志只有这几行：
+第一次启动会创建超级管理员：登录名取 `ARKOS_ADMIN_USER`，不设就是 `admin`；密码取 `ARKOS_ADMIN_PASSWORD`，不设时随机生成，打在启动日志里（`docker logs arkos`），改掉之前每次启动都会再显示一次。没设密码时，启动日志是这几行：
 
 ```text
 time=2026-12-21T11:31:52.310+08:00 level=INFO msg="arkos 启动" version=0.2.0 go="go1.26.0 linux/amd64" data=/data region=us-east-1
@@ -270,7 +266,7 @@ time=2026-12-21T11:31:52.332+08:00 level=INFO msg=开始监听 service=管理口
 
 > 图里是超级管理员看到的全部按钮。普通用户按权限显示，没权限的按钮不会出现（比如只读的桶没有上传和删除），逐项规则见 [8.1 权限怎么体现在界面上](#81-权限怎么体现在界面上)。
 
-> **关于「目录」**：和所有 S3 兼容存储一样，arkos 没有真正的文件夹。桶里的每个文件只有一个完整的名字（对象键），「目录」只是名字里带 `/` 的一段。例如 `media` 桶的 `photos` 目录里有一个 `a.jpg`，它在服务端的名字就是 `photos/a.jpg`。「新建文件夹」做的事是放一个名字以 `/` 结尾的空占位文件（如 `photos/`），让这个目录显示在列表里。名字开头的这一段叫作**前缀**，第 7 节给密钥授权时会用到它。
+> **关于「目录」**：arkos 没有真正的文件夹。桶里的每个文件只有一个完整的名字（对象键），「目录」只是名字里带 `/` 的一段。例如 `media` 桶的 `photos` 目录里有一个 `a.jpg`，它在服务端的名字就是 `photos/a.jpg`。「新建文件夹」做的事是放一个名字以 `/` 结尾的空占位文件（如 `photos/`）。名字开头的这一段叫作**前缀**，第 7 节给密钥授权时会用到它。
 
 点文件名或行尾的**预览**，在页面里直接预览：
 
@@ -406,7 +402,7 @@ time=2026-12-21T11:31:52.332+08:00 level=INFO msg=开始监听 service=管理口
 
 ### 8.1 权限怎么体现在界面上
 
-普通用户登录后，界面上只出现他有权做的事：**没权限的按钮直接不显示**，不是点了才报错。按钮按「在哪个桶的哪条路径上做什么」判断，和后端的检查是同一套规则：
+普通用户登录后，界面上只出现他有权做的事，没权限的按钮不显示：
 
 | 位置 | 什么时候出现 |
 | --- | --- |
@@ -425,11 +421,11 @@ time=2026-12-21T11:31:52.332+08:00 level=INFO msg=开始监听 service=管理口
 
 管理员改了某个用户的授权后，对方**不用重新登录**：切回控制台页面（或隔一会儿再操作）时，界面会自动同步新的权限，按钮跟着出现或消失。
 
-只看得到桶里一部分路径的人，「存储桶」页的对象数、大小和概览里的数字**只统计他看得到的那部分**：数字下面带一条虚线，鼠标放上去写着「只统计你有权限查看的部分」；配额后面也不显示「已用百分之几」，因为这个比例要按整个桶的用量来算。
+只看得到桶里一部分路径的人，「存储桶」页的对象数、大小和概览里的数字**只统计他看得到的那部分**：数字下面带一条虚线，鼠标放上去写着「只统计你有权限查看的部分」；配额后面也不显示已用比例。
 
 ### 8.2 用户组的「界面限制」
 
-有的团队只许成员看和下载，不许删除或对外分享。这种要求不用去改授权，在用户组上勾「界面限制」就行（勾选的位置见[第 9 节](#9-用户组按团队批量授权)的 ④）：
+在用户组上勾「界面限制」，可以关掉组内成员在控制台里的某些操作（勾选的位置见[第 9 节](#9-用户组按团队批量授权)的 ④）：
 
 | 用户组里勾上的项（括号里是编辑框里的说明） | 组内成员的控制台里不再出现 |
 | --- | --- |
@@ -442,9 +438,9 @@ time=2026-12-21T11:31:52.332+08:00 level=INFO msg=开始监听 service=管理口
 
 几点说明：
 
-- 按钮显示的条件是「**有权限，并且没被用户组关掉**」，两件事都要满足。比如成员在某个桶只有只读权限，本来就没有「删除」，勾不勾「删除文件和文件夹」对他都没有区别。
-- 被关掉的操作不会悄悄消失：文件浏览页的工具栏上有一行橙色的「用户组限制：删除文件、分享链接」，成员一看就知道为什么少了按钮。
-- 藏起按钮不是摆设：绕过界面直接调接口，同样返回 403。
+- 按钮显示的条件是「有权限，并且没被用户组关掉」。
+- 文件浏览页的工具栏上有一行「用户组限制：删除文件、分享链接」，列出被关掉的操作。
+- 被关掉的操作直接调接口也返回 403。
 - 限制加在用户组上，不在单个用户上。一个人在几个组里，这几个组勾的项加在一起生效；要单独放开某一个人，把他移出那个组。
 - 限制只管控制台。成员名下的访问密钥走 S3 接口，不受这些勾选影响；超级管理员也不受限。
 
@@ -551,9 +547,9 @@ url := client.PresignGet("assets", "docs/hello.txt", time.Hour)
 
 ### 12.1 它是怎么工作的
 
-- **每个节点都是同一个 arkos**，各有一个自己的数据目录。元数据（桶、对象索引、用户、密钥）按「桶 + 对象名」分成若干分区。节点够 3 台时，每个分区在 3 台上各留一份，所以任何一台都能登录控制台、都能接 S3 请求，看到的是同一份数据。写请求落在这台不负责的分区上，会自动转给负责的节点，客户端不用管。
-- **文件内容**：不超过 64 KiB 的对象直接记在元数据里，所以它和元数据一样是 3 份；更大的对象每 8 MiB 一块，追加进 4 GiB 的数据卷，每个卷按「目标副本数」在不同的节点上各存一份。三台时默认存 2 份。
-- **停掉一台，上传下载照常**，因为另一份副本还在。换主节点的那几秒里写入会等一等，超过 10 秒返回 503（客户端可以重试）。停掉的节点回来后，它缺的元数据和卷自动补齐。
+- **每个节点都是同一个 arkos**，各有一个自己的数据目录。元数据（桶、对象索引、用户、密钥）按「桶 + 对象名」分成若干分区。节点够 3 台时，每个分区在 3 台上各留一份；任何一台都能登录控制台、都能接 S3 请求，看到的是同一份数据。写请求落在这台不负责的分区上，会自动转给负责的节点，客户端不用管。
+- **文件内容**：不超过 64 KiB 的对象直接记在元数据里，和元数据一样是 3 份；更大的对象每 8 MiB 一块，追加进 4 GiB 的数据卷，每个卷按「目标副本数」在不同的节点上各存一份。三台时默认存 2 份。
+- **停掉一台，上传下载照常。** 换主节点的那几秒里写入会等一等，超过 10 秒返回 503（客户端可以重试）。停掉的节点回来后，它缺的元数据和卷自动补齐。
 - **按 1 台或 3 台起步，不要停在 2 台。** 前 3 个节点有投票权。两台没有容错：任何一台停了，剩下的那一台读写都不可用、控制台也打不开，要等它回来；已经写进去的数据不会丢。加上第二台之后尽快加第三台。
 
 ### 12.2 启动三个节点
@@ -561,26 +557,38 @@ url := client.PresignGet("assets", "docs/hello.txt", time.Hour)
 下面这份在一台机器上起三个容器，适合先体验和测试。新建一个目录，把它存成 `docker-compose.cluster.yml`：
 
 ```yaml
-# arkos 三节点集群示例：docker compose -f docker-compose.cluster.yml up -d
+# arkos 三节点集群：docker compose -f docker-compose.cluster.yml up -d
 #
-#   启动前先设环境变量 ARKOS_CLUSTER_SECRET（节点之间互相认人的口令，一串长的随机字符，
-#   比如 openssl rand -hex 24 的输出）。不设的话 compose 直接报错，不会带着人人都知道的口令起来。
-#   管理员账号没有写死在文件里：登录名取 ARKOS_ADMIN_USER（不设是 admin），
-#   不设 ARKOS_ADMIN_PASSWORD 时密码随机生成，改掉之前每次启动三个节点都会把同一个密码打在日志里，
-#   用 docker compose -f docker-compose.cluster.yml logs 查看。三个节点的这两项要写成一样的。
+#   启动前先设环境变量 ARKOS_CLUSTER_SECRET（节点之间的口令，一串长的随机字符，比如 openssl rand -hex 24 的输出），
+#   不设时 compose 报错退出。
+#   登录名取 ARKOS_ADMIN_USER（不设是 admin）；不设 ARKOS_ADMIN_PASSWORD 时密码随机生成，打在启动日志里
+#   （docker compose -f docker-compose.cluster.yml logs）。
 #
-#   内部端口 9002 只在容器内网互通（Raft、数据卷复制、心跳），不暴露到宿主机。
-#   三台节点各自暴露数据口（9000/9010/9020）和管理口（仅本机 127.0.0.1:9001/9011/9021），
-#   生产环境建议前面挂 Nginx / HAProxy 做统一入口与 HTTPS 终结。
+#   内部端口 9002 只在容器之间互通，不映射到宿主机。
+#   三个节点的数据口是 9000 / 9010 / 9020，控制台是 127.0.0.1:9001 / 9011 / 9021。
+#   生产环境在数据口前面放 Nginx 或 HAProxy 做统一入口和 HTTPS。
 #
-#   写成 ${变量:-默认值} 的设置直接改下面的值就行，不用另建文件。
+#   要改设置直接改下面的值。
 
 x-common: &common
-  # 镜像从 GitHub 的容器仓库拉取，不用构建；拉不下来时把 ARKOS_IMAGE 设成自己推到别的仓库里的同一份镜像
+  # 镜像；要换镜像地址时设 ARKOS_IMAGE
   image: ${ARKOS_IMAGE:-ghcr.io/lookfukc/arkos:0.2.0}
   restart: unless-stopped
-  # 停止时先把手里的请求做完、把节点从集群里退干净，最多要十几秒，默认的 10 秒不够
+  # 停止时给 arkos 留的收尾时间
   stop_grace_period: 30s
+  healthcheck:
+    # 健康检查：请求 arkos 自己的 /healthz
+    test: ["CMD", "/arkos", "healthcheck"]
+    interval: 30s
+    timeout: 5s
+    retries: 3
+    start_period: 10s
+  logging:
+    # 容器日志最多 3 个文件，每个 20 MB
+    driver: json-file
+    options:
+      max-size: "20m"
+      max-file: "3"
   environment: &common-env
     ARKOS_CONSOLE_ADDRESS: ":9001"
     ARKOS_INTERNAL_ADDR: ":9002"
@@ -589,7 +597,7 @@ x-common: &common
     ARKOS_REPLICAS: "${ARKOS_REPLICAS:-2}"
     ARKOS_REGION: "${ARKOS_REGION:-us-east-1}"
     ARKOS_ADMIN_USER: "${ARKOS_ADMIN_USER:-admin}"
-    # 不设 ARKOS_ADMIN_PASSWORD 时随机生成，改掉之前每次启动都打在日志里
+    # 密码留空则随机生成，打在启动日志里
     ARKOS_ADMIN_PASSWORD: "${ARKOS_ADMIN_PASSWORD:-}"
     TZ: "${TZ:-Asia/Shanghai}"
 
@@ -649,12 +657,12 @@ volumes:
 export ARKOS_CLUSTER_SECRET=$(openssl rand -hex 24)      # Windows PowerShell 里用：$env:ARKOS_CLUSTER_SECRET = "<一串随机字符>"
 
 docker compose -f docker-compose.cluster.yml up -d
-docker compose -f docker-compose.cluster.yml logs        # 管理员密码在这里：没设 ARKOS_ADMIN_PASSWORD 时随机生成，改掉之前每次启动都会打一遍
+docker compose -f docker-compose.cluster.yml logs        # 没设 ARKOS_ADMIN_PASSWORD 时，管理员密码在日志里
 ```
 
-没设 `ARKOS_CLUSTER_SECRET` 时 compose 会直接报错，不会带着人人都知道的口令起来。
+没设 `ARKOS_CLUSTER_SECRET` 时 compose 会报错。
 
-起来之后是三个互不冲突的节点（这台机器上已经按第 1 章起着一个 arkos 的话先把它停掉，数据口 9000 和控制台 9001 会撞）：
+起来之后是三个节点。这台机器上已经按第 1 章起着一个 arkos 时先把它停掉（端口 9000 和 9001 相同）：
 
 | 容器 | 节点名 | 数据口 | 控制台 |
 |---|---|---|---|
@@ -666,13 +674,15 @@ docker compose -f docker-compose.cluster.yml logs        # 管理员密码在这
 
 ### 12.3 部署在三台服务器上
 
-每台服务器跑一个容器，镜像和单机是同一个，比单机多设几个环境变量。以第二台为例：
+每台服务器跑一个容器，镜像和单机相同。以第二台为例：
 
 ```yaml
 services:
   arkos:
     image: ghcr.io/lookfukc/arkos:0.2.0
     restart: unless-stopped
+    # 停止时给 arkos 留的收尾时间
+    stop_grace_period: 30s
     ports:
       - "9000:9000"
       - "127.0.0.1:9001:9001"
@@ -689,6 +699,19 @@ services:
       ARKOS_ADMIN_PASSWORD: "<密码>"          # 不设则随机生成，打在启动日志里；三台写成一样的
     volumes:
       - arkos-data:/data
+    healthcheck:
+      # 健康检查：请求 arkos 自己的 /healthz
+      test: ["CMD", "/arkos", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      # 容器日志最多 3 个文件，每个 20 MB
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
 
 volumes:
   arkos-data:
@@ -696,7 +719,7 @@ volumes:
 
 三台同时第一次启动用 `ARKOS_PEERS`（每台写同一份成员列表）。以后往这个集群里加机器改用 `ARKOS_JOIN`，两者不能同时设。
 
-对外只给一个地址的话，在三个数据口前面放 Nginx 或 HAProxy，把请求轮流转给三台，HTTPS 也在这一层做，写法和单机一样（见 [README 的「HTTPS 与反向代理」](../README.md#https-与反向代理)）。
+对外只给一个地址的话，在三个数据口前面放 Nginx 或 HAProxy，把请求轮流转给三台，HTTPS 也在这一层做（见 [README 的「HTTPS 与反向代理」](../README.md#https-与反向代理)）。
 
 ### 12.4 「集群节点」页
 
@@ -706,7 +729,7 @@ volumes:
 
 - **① 八个数字**：
   - **在线节点**：在线的台数 / 名册里的总台数。
-  - **元数据分区数**：元数据现在分成了几个分区。刚开始只有一个，写满了（约 1 GiB）会自动分成两段，不用管。切的时候只在两个桶之间下刀，一个桶不会被切开，所以一个桶特别大的话，它所在的分区不会再分。
+  - **元数据分区数**：元数据现在分成了几个分区。刚开始只有一个，写满了（约 1 GiB）会自动分成两段。拆分只在两个桶之间进行，一个桶不会被拆开；一个桶特别大时，它所在的分区不再拆分。
   - **缺副本分区数**：在线副本少于目标副本数的分区，不为 0 时显示橙色。
   - **不可用分区数**：一个在线副本都没有的分区，不为 0 时显示红色，页面顶部还会出一条红色提示：这些分区里的对象暂时读写不了。
   - **卷数**：数据卷的总数，在写的和封了口的都算。
@@ -741,7 +764,7 @@ volumes:
 - **⑤ 本机这份**：这一台上有没有这一份。
 - **⑥ 创建时间、封口时间**：封口时间在卷封了口之后才有，在写的卷显示「-」。
 
-一个节点停掉之后要过十几到二十秒才显示离线（每 5 秒查一轮，15 秒没有心跳算离线），随后开始补副本；等「缺副本分区数」回到 0 再移除它。节点离线满 10 分钟，它名下的分区副本和卷副本才会换到别的节点上，所以很快回来的节点不用重新复制一遍。正在写的卷是例外：副本里有离线的节点、数据推不过去时当场换一个节点，新节点把整个卷拷过去。
+一个节点停掉之后要过十几到二十秒才显示离线（每 5 秒查一轮，15 秒没有心跳算离线），随后开始补副本；等「缺副本分区数」回到 0 再移除它。节点离线满 10 分钟，它名下的分区副本和卷副本才会换到别的节点上。正在写的卷是例外：副本里有离线的节点、数据推不过去时当场换一个节点，新节点把整个卷拷过去。
 
 ### 12.5 加一台、减一台、换掉坏掉的
 
@@ -751,4 +774,4 @@ volumes:
 
 ### 12.6 备份
 
-多节点时元数据分区和数据卷分散在各节点上，只拷一台拿不到全部数据。要备份就把所有节点一起停掉、各拷各的数据目录、恢复时也一起恢复。单机备份的做法见 [README 的「数据目录」](../README.md#数据目录)。
+多节点时元数据分区和数据卷分散在各节点上。备份时把所有节点一起停掉，各拷各的数据目录，恢复时也一起恢复。单机备份的做法见 [README 的「数据目录」](../README.md#数据目录)。

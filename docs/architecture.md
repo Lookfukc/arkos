@@ -49,7 +49,7 @@ flowchart LR
 
 ```
 <data>/
-  arkos.v2            标记文件：这是一个 arkos 的数据目录，而且是这一版的格式
+  arkos.v2            标记文件：这是一个 arkos 的数据目录
   node-id             本节点的名字（没配 ARKOS_NODE_ID 时第一次启动生成）
   lock                数据目录的占用标记，同一个目录同一时刻只能有一个 arkos 在跑
   engine/             元数据引擎（Pebble）。本机所有分区的数据都在这一个库里
