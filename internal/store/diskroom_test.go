@@ -4,31 +4,45 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Lookfukc/arkos/internal/model"
 )
 
-// fakeDisk 让本机「看到」的盘一共 1000 字节、剩 free 字节。
-func fakeDisk(e *Engine, free int64) {
-	e.diskStat = func(string) (int64, int64, error) { return 1000, free, nil }
-	e.refreshDisk()
+// fakeDisk 让本机「看到」的盘一共 1000 字节，剩多少由测试说了算；查得到查不到也由测试说了算。
+// 引擎的控制循环每一拍都会来查一次，所以这里的数都放在原子变量里。
+type fakeDisk struct {
+	free   atomic.Int64
+	broken atomic.Bool
+}
+
+func (d *fakeDisk) stat(string) (int64, int64, error) {
+	if d.broken.Load() {
+		return 0, 0, errors.New("stat not available")
+	}
+	return 1000, d.free.Load(), nil
 }
 
 // 磁盘剩余空间低于下限时不再接收新的写入（507），已经写进去的照常读；
-// 空间回到下限之上、下限改成 0、或者查不到盘的容量时，写入照常。
+// 空间回到下限之上、下限是 0、或者查不到盘的容量时，写入照常。
 func TestWritesAreRefusedWhenTheDiskIsNearlyFull(t *testing.T) {
-	n := startNode(t, "disk", "", 1)
+	disk := &fakeDisk{}
+	disk.free.Store(1000)
+	n := startNodeOpts(t, "disk", "", 1, func(o *Options) {
+		o.MinFreePercent = 10
+		o.DiskStats = disk.stat
+	})
 	waitReady(t, n)
 	objectShardReady(t, n.e)
 	ctx := context.Background()
 	mkBucket(t, n.e, "books")
-	n.e.minFree = 10
 	putObj(t, n.e, "books", "before.bin", []byte("written while there was room"), "text/plain")
 
-	// 剩 9.5%，低于下限 10%。
-	fakeDisk(n.e, 95)
+	// 剩 9.5%，低于下限 10%。引擎每一拍才查一次盘，这里直接叫它重查，不等下一拍。
+	disk.free.Store(95)
+	n.e.refreshDisk()
 	_, err := n.e.PutObject(ctx, "books", "big.bin", bytes.NewReader(pattern(4096)), 4096, Object{ContentType: "text/plain"}, nil)
 	if !errors.Is(err, model.ErrDiskLow) {
 		t.Fatalf("盘快满时写入要回「空间不足」，实际是 %v", err)
@@ -51,19 +65,26 @@ func TestWritesAreRefusedWhenTheDiskIsNearlyFull(t *testing.T) {
 	putObj(t, n.e, "books", "empty.bin", nil, "application/octet-stream")
 
 	// 剩 10.5%：回到下限之上，恢复。
-	fakeDisk(n.e, 105)
+	disk.free.Store(105)
+	n.e.refreshDisk()
 	putObj(t, n.e, "books", "after.bin", []byte("written after space was freed"), "text/plain")
 
-	// 下限改成 0：不看磁盘。
-	n.e.minFree = 0
-	fakeDisk(n.e, 0)
-	putObj(t, n.e, "books", "any.bin", []byte("x"), "text/plain")
-
 	// 查不到盘的容量时不拦。
-	n.e.minFree = 10
-	n.e.diskStat = func(string) (int64, int64, error) { return 0, 0, errors.New("stat not available") }
+	disk.broken.Store(true)
 	n.e.refreshDisk()
 	putObj(t, n.e, "books", "unknown.bin", []byte("x"), "text/plain")
+	n.close()
+
+	// 下限是 0：不看磁盘，一点不剩也照常写。
+	empty := &fakeDisk{}
+	zero := startNodeOpts(t, "disk0", "", 1, func(o *Options) {
+		o.MinFreePercent = 0
+		o.DiskStats = empty.stat
+	})
+	waitReady(t, zero)
+	objectShardReady(t, zero.e)
+	mkBucket(t, zero.e, "books")
+	putObj(t, zero.e, "books", "any.bin", []byte("x"), "text/plain")
 }
 
 // 就绪检查：根分区有主节点、本机追上了日志才算就绪；主节点停了、凑不够多数派，就不再就绪。

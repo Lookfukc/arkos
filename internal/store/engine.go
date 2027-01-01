@@ -39,6 +39,8 @@ type Options struct {
 	MemTableBytes int64
 	// MinFreePercent 是数据目录所在磁盘的剩余空间下限（百分比）：低于它时本机拒绝新写入；0 表示不限制。
 	MinFreePercent int
+	// DiskStats 取数据目录所在盘的容量和剩余空间；不设就用系统的。测试里换成不用真盘的。
+	DiskStats func(path string) (total, free int64, err error)
 }
 
 // Peer 是第一次启动时一起建群的一个成员。
@@ -81,7 +83,7 @@ type Engine struct {
 	// diskLow 记着本机此刻是不是正处在「空间不足、拒写」的状态，只在状态变化的那一刻记日志。
 	minFree int
 	diskLow atomic.Bool
-	// diskStat 取数据目录所在盘的容量和剩余空间；测试里换成不用真盘的。
+	// diskStat 取数据目录所在盘的容量和剩余空间；打开之后不再变。
 	diskStat func(path string) (total, free int64, err error)
 
 	// shards 是根分区里登记的对象分区，按起点排好；shardsAt 是它刷新的时刻。
@@ -247,6 +249,9 @@ func Open(dir string, o Options, log *slog.Logger) (*Engine, error) {
 		voidq:     make(chan []model.Run, 1024), seals: map[string]bool{}, idx: map[string]*os.File{},
 		inflight: map[string]int{}, badv: map[string]bool{}, started: time.Now(),
 		removed: make(chan struct{}), diskStat: diskStats,
+	}
+	if o.DiskStats != nil {
+		e.diskStat = o.DiskStats
 	}
 	e.ctx, e.cancel = context.WithCancel(context.Background())
 	e.replicas.Store(int64(rep))

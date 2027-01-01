@@ -43,7 +43,8 @@ func describeShards(list []model.Shard) string {
 // 全部分出来的对象分区都转为可用、而且至少有 min 个，才算分完。
 func waitShardsReady(t *testing.T, e *Engine, min int) []model.Shard {
 	t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
+	// 控制循环每 passEvery 秒转一圈，慢的机器上（开着竞态检测）切一段要好几圈，所以给到一分半
+	deadline := time.Now().Add(90 * time.Second)
 	var shards []model.Shard
 	for time.Now().Before(deadline) {
 		if shards = objectShards(e); len(shards) >= min && !slices.ContainsFunc(shards, func(s model.Shard) bool { return s.State != model.ShardReady }) {
@@ -239,7 +240,7 @@ func TestObjectShardSplitsWhenItGrowsPastTheLine(t *testing.T) {
 	t.Logf("分成了 %d 个分区，各 %v 字节，每段里的桶数 %v", len(shards), sizes, per)
 	// 刚分裂出来的两半在表里的数字是旧的（左半是整个分区的、右半是 0），本机切开之后各量一遍：
 	// 等它们都有了自己的大小。
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := time.Now().Add(90 * time.Second)
 	for {
 		shards = objectShards(a.e)
 		stale := 0
@@ -252,7 +253,7 @@ func TestObjectShardSplitsWhenItGrowsPastTheLine(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("分裂 30 秒之后还有 %d 个分区在表里显示 0 字节：%v", stale, shards)
+			t.Fatalf("分裂 90 秒之后还有 %d 个分区在表里显示 0 字节：%v", stale, describeShards(shards))
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
@@ -283,7 +284,7 @@ func TestObjectShardSplitsWhenItGrowsPastTheLine(t *testing.T) {
 	shards = after
 	// 整群刚起来的那几秒根分区常常还在选主（三台差不多同时起来，往往要选两次），那时的请求会得到
 	// 「现在没有主节点」。等每一台都能列举了再核对。
-	deadline = time.Now().Add(30 * time.Second)
+	deadline = time.Now().Add(90 * time.Second)
 	for {
 		var firstErr error
 		for _, n := range nodes {
@@ -296,7 +297,7 @@ func TestObjectShardSplitsWhenItGrowsPastTheLine(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("整群重启 30 秒之后还有节点列不出来：%v", firstErr)
+			t.Fatalf("整群重启 90 秒之后还有节点列不出来：%v", firstErr)
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
@@ -312,7 +313,7 @@ func TestObjectShardSplitsWhenItGrowsPastTheLine(t *testing.T) {
 				}
 			}
 		}
-		deadline = time.Now().Add(60 * time.Second)
+		deadline = time.Now().Add(120 * time.Second)
 		for {
 			shards = objectShards(a.e)
 			busy, big := 0, false
@@ -347,7 +348,7 @@ func TestObjectShardSplitsWhenItGrowsPastTheLine(t *testing.T) {
 							s.ID, n.id, g.Leader() == n.e.id, sameRange(r, s), n.e.isFresh(s.ID), n.e.wasMeasured(s.ID), r.Start, r.End, b, k, err)
 					}
 				}
-				t.Fatalf("整群重启 60 秒之后还有 %d 个分区没转为可用、或者没量出大小：%v", busy, shards)
+				t.Fatalf("整群重启 120 秒之后还有 %d 个分区没转为可用、或者没量出大小：%v", busy, describeShards(shards))
 			}
 			time.Sleep(200 * time.Millisecond)
 		}

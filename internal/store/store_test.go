@@ -101,12 +101,22 @@ func openTest(t *testing.T, id, addr, dir string, join string, replicas int) (*E
 // openTestWith 同 openTest，另外可以带上「第一次启动时一起建群的初始成员」。
 func openTestWith(t *testing.T, id, addr, dir string, join string, replicas int, peers []Peer) (*Engine, context.CancelFunc, <-chan struct{}) {
 	t.Helper()
+	return openTestOpts(t, id, addr, dir, join, replicas, peers, nil)
+}
+
+// openTestOpts 同 openTestWith，另外可以用 tune 改打开参数（磁盘剩余空间下限、查盘容量的函数这些）。
+func openTestOpts(t *testing.T, id, addr, dir string, join string, replicas int, peers []Peer, tune func(*Options)) (*Engine, context.CancelFunc, <-chan struct{}) {
+	t.Helper()
 	// 设了 ARKOS_TEST_LOG 就把引擎的日志打到标准错误（排问题时用）。
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	if os.Getenv("ARKOS_TEST_LOG") != "" {
 		log = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}
-	e, err := Open(dir, Options{NodeID: id, Listen: addr, Advertise: addr, Secret: "test-secret", Join: join, Peers: peers, Replicas: replicas, Version: "test"}, log)
+	opts := Options{NodeID: id, Listen: addr, Advertise: addr, Secret: "test-secret", Join: join, Peers: peers, Replicas: replicas, Version: "test"}
+	if tune != nil {
+		tune(&opts)
+	}
+	e, err := Open(dir, opts, log)
 	if err != nil {
 		t.Fatalf("打开引擎 %s: %v", id, err)
 	}
@@ -122,8 +132,14 @@ func openTestWith(t *testing.T, id, addr, dir string, join string, replicas int,
 // startNode 起一个节点；join 是要加入的集群里任意一个节点的内部地址，空表示自己建群。
 func startNode(t *testing.T, id, join string, replicas int) *testNode {
 	t.Helper()
+	return startNodeOpts(t, id, join, replicas, nil)
+}
+
+// startNodeOpts 同 startNode，另外可以用 tune 改打开参数。
+func startNodeOpts(t *testing.T, id, join string, replicas int, tune func(*Options)) *testNode {
+	t.Helper()
 	n := &testNode{id: id, addr: freeAddr(t), dir: t.TempDir()}
-	n.e, n.stop, n.done = openTest(t, id, n.addr, n.dir, join, replicas)
+	n.e, n.stop, n.done = openTestOpts(t, id, n.addr, n.dir, join, replicas, nil, tune)
 	t.Cleanup(n.close)
 	return n
 }

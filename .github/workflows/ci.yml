@@ -33,7 +33,22 @@ jobs:
       - name: 静态检查
         run: go vet ./...
       - name: 测试
-        run: go test -race -count=1 ./... -timeout 30m
+        run: go test -race -count=1 ./... -timeout 30m 2>&1 | tee test-output.log
+      # 没通过的测试和竞态报告抄一份到运行摘要里，不用进到日志里找
+      - name: 测试摘要
+        if: always()
+        run: |
+          if grep -qE '^FAIL|^--- FAIL|WARNING: DATA RACE' test-output.log; then
+            {
+              echo "## 没通过的测试"
+              echo
+              echo '```'
+              grep -E '^(FAIL|--- FAIL|panic)|WARNING: DATA RACE|_test\.go:[0-9]+:' test-output.log | head -n 80
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "测试全部通过" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   console:
     name: 控制台
