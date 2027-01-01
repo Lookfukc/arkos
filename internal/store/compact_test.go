@@ -13,9 +13,11 @@ import (
 // 一批对象传完又全删了，卷没写满、还开着：闲置一阵之后要被封口、压实、删掉，地方腾出来；
 // 留下来的对象读回来一样；之后的对象写进新的卷。
 func TestAnIdleOpenVolumeIsSealedAndCompacted(t *testing.T) {
-	oldSeal, oldRecheck, oldWait := idleSealAfter, idleRecheck, compactWait
-	t.Cleanup(func() { idleSealAfter, idleRecheck, compactWait = oldSeal, oldRecheck, oldWait })
-	idleSealAfter, idleRecheck, compactWait = 3*time.Second, time.Second, 2*time.Second
+	oldSeal, oldRecheck, oldWait, oldSettle := idleSealAfter, idleRecheck, compactWait, compactSettle
+	t.Cleanup(func() {
+		idleSealAfter, idleRecheck, compactWait, compactSettle = oldSeal, oldRecheck, oldWait, oldSettle
+	})
+	idleSealAfter, idleRecheck, compactWait, compactSettle = 3*time.Second, time.Second, 2*time.Second, 200*time.Millisecond
 
 	n := startNode(t, "n1", "", 1)
 	waitReady(t, n)
@@ -92,9 +94,11 @@ func TestAnIdleOpenVolumeIsSealedAndCompacted(t *testing.T) {
 // 压实、删掉，不管根分区的主节点是哪台。压实原先只让根分区的主节点跑，它只压得了自己建的卷，
 // 另外两个卷封了口就再没人管（容器里量到过：删掉 4.2 GB，十分钟后还有一半多没回来）。
 func TestEveryNodeCompactsTheSealedVolumesItLeads(t *testing.T) {
-	oldSeal, oldRecheck, oldWait := idleSealAfter, idleRecheck, compactWait
-	t.Cleanup(func() { idleSealAfter, idleRecheck, compactWait = oldSeal, oldRecheck, oldWait })
-	idleSealAfter, idleRecheck, compactWait = 3*time.Second, time.Second, 2*time.Second
+	oldSeal, oldRecheck, oldWait, oldSettle := idleSealAfter, idleRecheck, compactWait, compactSettle
+	t.Cleanup(func() {
+		idleSealAfter, idleRecheck, compactWait, compactSettle = oldSeal, oldRecheck, oldWait, oldSettle
+	})
+	idleSealAfter, idleRecheck, compactWait, compactSettle = 3*time.Second, time.Second, 2*time.Second, 200*time.Millisecond
 
 	nodes := []*testNode{startNode(t, "n1", "", 2)}
 	for i := 2; i <= 3; i++ {

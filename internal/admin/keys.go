@@ -209,6 +209,20 @@ func (s *Server) updateKey(c *gin.Context) {
 		httpx.Fail(c, httpx.Forbidden("只能修改自己名下的密钥"))
 		return
 	}
+	// 过期时间是一次整体替换：不传就是永不过期。
+	exp, err := s.checkExpiry(in.ExpiresAt)
+	if err != nil {
+		s.fail(c, err)
+		return
+	}
+	// 普通用户改自己名下的密钥，三样东西都要对着他现在的有效权限看：授权、停用、有效期。
+	var eff []store.Grant
+	if !a.IsSuperAdmin() {
+		if eff, err = s.effectiveGrants(ctx, a); err != nil {
+			s.fail(c, err)
+			return
+		}
+	}
 	if name := strings.TrimSpace(in.Name); name != "" {
 		if utf8.RuneCountInString(name) > maxKeyName {
 			httpx.Fail(c, httpx.Invalid("名称不超过 64 个字符"))
@@ -222,27 +236,44 @@ func (s *Server) updateKey(c *gin.Context) {
 			s.fail(c, err)
 			return
 		}
-		if !a.IsSuperAdmin() {
-			eff, err := s.effectiveGrants(ctx, a)
-			if err != nil {
-				s.fail(c, err)
-				return
-			}
-			if !grantsSubsetOf(grants, eff) {
-				httpx.Fail(c, httpx.Forbidden("密钥的授权超出了你自己的权限范围"))
-				return
-			}
+		if !a.IsSuperAdmin() && !grantsSubsetOf(grants, eff) {
+			httpx.Fail(c, httpx.Forbidden("密钥的授权超出了你自己的权限范围"))
+			return
 		}
 		k.Grants = grants
 	}
+	on := k.Enabled
 	if in.Enabled != nil {
+		on = *in.Enabled
+	}
+	if !a.IsSuperAdmin() {
+		if err := ownerMayEase(a, &k, on, exp); err != nil {
+			s.fail(c, err)
+			return
+		}
+		// 授权被收回之后，超出的密钥会被自动停掉（见 reconcileOwnedKeys）。属主不能把它原样开回去，要先把授权改小。
+		if on && !grantsSubsetOf(k.Grants, eff) {
+			httpx.Fail(c, httpx.Forbidden("密钥的授权超出了你现在的权限，改小之后才能启用"))
+			return
+		}
+	}
+	if in.Enabled != nil {
+		if !*in.Enabled && k.Enabled {
+			k.DisabledBy = a.UserName // 刚被停用：记下是谁停的
+		}
+		if *in.Enabled {
+			k.DisabledBy = ""
+		}
 		k.Enabled = *in.Enabled
 	}
-	// 过期时间是一次整体替换：不传就是永不过期。
-	exp, err := s.checkExpiry(in.ExpiresAt)
-	if err != nil {
-		s.fail(c, err)
-		return
+	switch {
+	case exp == nil:
+		k.ExpiresBy = ""
+	case k.ExpiresAt == nil || !exp.Equal(*k.ExpiresAt):
+		// 有效期改了，算在改它的人头上。原来是别人设的，还算是别人的：属主把它改短之后不能又改回去。
+		if a.IsSuperAdmin() || k.ExpiresBy == "" {
+			k.ExpiresBy = a.UserName
+		}
 	}
 	k.ExpiresAt = exp
 	if err := s.e.Meta.UpdateKey(ctx, &k); err != nil {
@@ -256,6 +287,19 @@ func (s *Server) updateKey(c *gin.Context) {
 	}
 	s.audit(c, actKeyUpdate, k.AccessKey, detail)
 	httpx.OK(c, k)
+}
+
+// ownerMayEase 说明属主这次修改有没有放宽别人加在这把密钥上的限制：别人停用的不能由属主重新启用；
+// 别人设的有效期，属主只能再缩短，不能取消，也不能往后挪。要放宽得找超级管理员。
+// on 是改完之后这把密钥开不开。
+func ownerMayEase(a store.Admin, k *store.AccessKey, on bool, exp *time.Time) error {
+	if on && !k.Enabled && k.DisabledBy != "" && k.DisabledBy != a.UserName {
+		return httpx.Forbidden("这把密钥是被超级管理员停用的，重新启用要找超级管理员")
+	}
+	if k.ExpiresAt != nil && k.ExpiresBy != "" && k.ExpiresBy != a.UserName && (exp == nil || exp.After(*k.ExpiresAt)) {
+		return httpx.Forbidden("这把密钥的有效期是超级管理员设的，只能缩短，不能取消")
+	}
+	return nil
 }
 
 func (s *Server) deleteKey(c *gin.Context) {

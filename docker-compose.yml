@@ -33,7 +33,7 @@ services:
       #   - ./data:/data
       - arkos-data:/data
     healthcheck:
-      # 健康检查：请求 arkos 自己的 /healthz
+      # 健康检查：请求 arkos 自己的就绪检查 /readyz
       test: ["CMD", "/arkos", "healthcheck"]
       interval: 30s
       timeout: 5s

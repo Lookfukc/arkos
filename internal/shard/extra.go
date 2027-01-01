@@ -108,15 +108,25 @@ func (m *Manager) Open(ctx context.Context, addr, path string, body io.Reader, c
 	return resp, nil
 }
 
+// StatusError 是对方节点回的不是 200 时得到的错误：带上状态码和对方给的原因，调用方可以按状态码分别处理。
+type StatusError struct {
+	Status int
+	Body   string
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("对方返回 %d: %s", e.Status, e.Body)
+}
+
 func remoteError(status int, data []byte) error {
 	var e errBody
 	if err := json.Unmarshal(data, &e); err == nil && e.Error != "" {
-		return fmt.Errorf("对方返回 %d: %s", status, e.Error)
+		return &StatusError{Status: status, Body: e.Error}
 	}
 	if len(data) > 200 {
 		data = data[:200]
 	}
-	return fmt.Errorf("对方返回 %d: %s", status, data)
+	return &StatusError{Status: status, Body: string(data)}
 }
 
 // Candidates 列出一个分区现在的副本所在的节点（编号），按顺序排好。

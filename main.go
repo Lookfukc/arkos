@@ -114,22 +114,23 @@ type app struct {
 }
 
 // newApp 打开数据目录，把两个口各自的处理函数装出来。
-// 管理接口只挂在管理口上，数据口上只有 /healthz 和 S3——两个口分开的意义全在这里。
+// 管理接口只挂在管理口上，数据口上只有 /healthz、/readyz 和 S3——两个口分开的意义全在这里。
 func newApp(ctx context.Context, cfg *config.Config, version string, log *slog.Logger) (*app, error) {
 	peers := make([]store.Peer, 0, len(cfg.Peers))
 	for _, p := range cfg.Peers {
 		peers = append(peers, store.Peer{ID: p.Name, Addr: p.Addr})
 	}
 	e, err := store.Open(cfg.DataDir, store.Options{
-		NodeID:        cfg.NodeID,
-		Listen:        cfg.InternalAddr,
-		Advertise:     cfg.AdvertiseAddr,
-		Secret:        cfg.ClusterSecret,
-		Peers:         peers,
-		Join:          cfg.Join,
-		Replicas:      cfg.Replicas,
-		Version:       version,
-		MemTableBytes: int64(cfg.EngineMemTableMB) << 20,
+		NodeID:         cfg.NodeID,
+		Listen:         cfg.InternalAddr,
+		Advertise:      cfg.AdvertiseAddr,
+		Secret:         cfg.ClusterSecret,
+		Peers:          peers,
+		Join:           cfg.Join,
+		Replicas:       cfg.Replicas,
+		Version:        version,
+		MemTableBytes:  int64(cfg.EngineMemTableMB) << 20,
+		MinFreePercent: cfg.MinFreePercent,
 	}, log)
 	if err != nil {
 		return nil, fmt.Errorf("打开数据目录 %s 失败: %w", cfg.DataDir, err)
@@ -178,8 +179,18 @@ func newApp(ctx context.Context, cfg *config.Config, version string, log *slog.L
 	}
 
 	health := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
+	// 就绪检查和存活检查分开：进程起来了 /healthz 就通；集群能对外服务了（选出了主节点、本机追上了日志）/readyz 才通。
+	ready := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if e.Ready(r.Context()) {
+			_, _ = w.Write([]byte("ok\n"))
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("not ready\n"))
+	})
 	s3m := http.NewServeMux()
 	s3m.Handle("/healthz", health)
+	s3m.Handle("/readyz", ready)
 	s3m.Handle("/", data)
 
 	mgmt := http.NewServeMux()

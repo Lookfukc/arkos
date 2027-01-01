@@ -56,6 +56,8 @@ func storeError(err error) *httpx.Error {
 				sizeText(q.Used), sizeText(q.Quota), sizeText(q.Growth))
 		}
 		return httpx.Forbidden("存储桶已超出容量配额")
+	case errors.Is(err, store.ErrDiskLow):
+		return httpx.NewError(http.StatusInsufficientStorage, "本机磁盘剩余空间不足，暂停接收上传：清理出空间后重试")
 	case errors.Is(err, store.ErrNameTaken):
 		return httpx.NewError(http.StatusConflict, "名称已被占用")
 	case errors.Is(err, store.ErrNotFound):

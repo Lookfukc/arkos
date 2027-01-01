@@ -70,6 +70,7 @@ var (
 	ErrIncompleteBody        = model.ErrIncompleteBody
 	ErrContentSHA256Mismatch = model.ErrContentSHA256Mismatch
 	ErrQuotaExceeded         = model.ErrQuotaExceeded
+	ErrDiskLow               = model.ErrDiskLow
 )
 
 func ValidateBucketName(name string) error { return model.ValidateBucketName(name) }
@@ -167,7 +168,8 @@ type Meta interface {
 	DeleteAdmin(ctx context.Context, id int64) error
 	InsertSession(ctx context.Context, s Session) error
 	GetSession(ctx context.Context, id string) (Session, error)
-	RotateSession(ctx context.Context, id, tokenHash string, expiresAt time.Time) error
+	// RotateSession 换掉会话里的刷新令牌哈希。expect 是会话现在的哈希，对不上（这个刷新令牌已经用过）返回 model.ErrStale。
+	RotateSession(ctx context.Context, id, expect, tokenHash string, expiresAt time.Time) error
 	DeleteSession(ctx context.Context, id string) error
 	DeleteAdminSessions(ctx context.Context, adminID int64, except string) error
 	DeleteExpiredSessions(ctx context.Context, now time.Time) (int64, error)

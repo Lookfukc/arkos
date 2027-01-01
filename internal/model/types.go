@@ -232,6 +232,9 @@ type AccessKey struct {
 	CreatedBy  string     `json:"createdBy"`
 	CreatedAt  time.Time  `json:"createTime"`
 	LastUsedAt *time.Time `json:"lastUsedTime"`
+	// 停用它的人、给它设现在的有效期的人（都是登录名）。属主不能撤销别人加上的这两项限制，只能再收紧。
+	DisabledBy string `json:"disabledBy,omitempty"`
+	ExpiresBy  string `json:"expiresBy,omitempty"`
 }
 
 // LoginLog 是一条管理口登录记录。

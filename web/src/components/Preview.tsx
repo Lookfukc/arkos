@@ -10,8 +10,10 @@ import { Button, Empty, Modal, Segmented, Space, Spin, Tabs, Tooltip } from "ant
 import { useEffect, useState } from "react";
 import type { StoreObject } from "@/types";
 import { baseName } from "@/utils";
+import { cleanPreviewHtml } from "@/utils/previewDoc";
 import "../pages/console.scss";
 import { useI18n } from "@/contexts/I18nContext";
+import SandboxedDoc from "./SandboxedDoc";
 
 interface Props {
   object: StoreObject & { url: string };
@@ -45,14 +47,6 @@ const isTextLike = (ct: string, key: string): boolean =>
   ct.endsWith("+json") ||
   ct.endsWith("+xml") ||
   /\.(txt|json|xml|yaml|yml|log|ini|conf|toml|ts|tsx|js|jsx|go|py|java|sh|sql|css|scss|html)$/i.test(key);
-
-function sanitizeHtml(html: string): string {
-  return html
-    .replace(/<script[\s\S]*?<\/script>/gi, "")
-    .replace(/<iframe[\s\S]*?<\/iframe>/gi, "")
-    .replace(/\son\w+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "")
-    .replace(/javascript:/gi, "");
-}
 
 interface SheetData {
   name: string;
@@ -127,14 +121,15 @@ const Preview: React.FC<Props> = ({ object, onClose }) => {
           setText(raw);
           const { marked } = await import("marked");
           const rendered = await marked.parse(raw, { gfm: true, breaks: true });
-          setMdHtml(sanitizeHtml(rendered));
+          // Markdown 里可以夹带 HTML：渲染出来的内容放进隔离的 iframe 里显示
+          setMdHtml(cleanPreviewHtml(rendered));
           return;
         }
         const buf = await res.arrayBuffer();
         if (docx) {
           const mammoth = await import("mammoth");
           const out = await mammoth.convertToHtml({ arrayBuffer: buf });
-          setDocxHtml(out.value ? sanitizeHtml(out.value) : "");
+          setDocxHtml(out.value ? cleanPreviewHtml(out.value) : "");
           return;
         }
         if (pptx) {
@@ -269,14 +264,14 @@ const Preview: React.FC<Props> = ({ object, onClose }) => {
           />
         </div>
         {mdMode === "render" ? (
-          <div className="preview-docx preview-md" dangerouslySetInnerHTML={{ __html: mdHtml }} />
+          <SandboxedDoc className="preview-docx preview-md" html={mdHtml} title={object.key} />
         ) : (
           <pre className="preview-text">{text}</pre>
         )}
       </div>
     );
   } else if (docxHtml !== null) {
-    body = <div className="preview-docx" dangerouslySetInnerHTML={{ __html: docxHtml || t("<p>（文档内容为空）</p>") }} />;
+    body = <SandboxedDoc className="preview-docx" html={docxHtml || t("<p>（文档内容为空）</p>")} title={object.key} />;
   } else if (slides !== null) {
     body = slides.length ? (
       <div className="preview-pptx">

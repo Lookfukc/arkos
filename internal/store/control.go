@@ -144,6 +144,14 @@ func (e *Engine) beat(parent context.Context) {
 	ctx, cancel := context.WithTimeout(parent, beatBudget)
 	defer cancel()
 	if err := e.ensureJoined(ctx); err != nil {
+		var refused *shard.StatusError
+		if errors.As(err, &refused) && refused.Status == http.StatusConflict {
+			// 对方拒了入群（存储格式不一样）：重试多少次结果都一样，记一条错误让人看见，第一回记、之后每十分钟记一次。
+			if e.every("join-refused", 10*time.Minute) {
+				e.log.Error("入群被拒，本机和要加入的集群存储格式不一样：集群里所有节点要用同一个大版本的 arkos", "err", err)
+			}
+			return
+		}
 		e.log.Debug("还没入群，下一拍再试", "err", err)
 		return
 	}
@@ -179,6 +187,8 @@ type joinArgs struct {
 	Addr     string `json:"addr"`
 	Hostname string `json:"hostname"`
 	Version  string `json:"version"`
+	// Format 是入群节点的存储格式版本（storageFormat）；旧版本不带这一项，读出来是 0。
+	Format int `json:"format"`
 }
 
 // ensureJoined 确认本机在名册里。自己建群的直接登记；加入已有集群的向加入地址发请求，由对方登记并把自己加进根分区。
@@ -197,7 +207,7 @@ func (e *Engine) ensureJoined(ctx context.Context) error {
 	if e.join == "" {
 		return e.registerSelf(ctx)
 	}
-	body, _ := json.Marshal(joinArgs{ID: e.id, Addr: e.m.Addr(), Hostname: hostname(), Version: e.version})
+	body, _ := json.Marshal(joinArgs{ID: e.id, Addr: e.m.Addr(), Hostname: hostname(), Version: e.version, Format: storageFormat})
 	_, err = e.m.Request(ctx, e.join, http.MethodPost, "/v1/store/join", body)
 	return err
 }
@@ -249,6 +259,13 @@ func (e *Engine) handleJoin(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
+	// 存储格式不一样的节点不能进同一个集群：它们互相读不了对方的数据文件。旧版本不带格式版本（0），它们用的也是 v2。
+	if in.Format != 0 && in.Format != storageFormat {
+		err := fmt.Errorf("storage format mismatch: this cluster runs format v%d, node %s runs v%d; every node must run the same storage format", storageFormat, in.ID, in.Format)
+		e.log.Error("节点入群被拒：存储格式和本集群不一样", "node", in.ID, "format", in.Format, "ours", storageFormat)
+		writeErr(w, http.StatusConflict, err)
+		return
+	}
 	if err := e.admit(ctx, in); err != nil {
 		e.log.Warn("节点入群没办成", "node", in.ID, "err", err)
 		writeErr(w, http.StatusServiceUnavailable, err)

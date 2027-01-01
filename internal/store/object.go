@@ -110,6 +110,11 @@ func (e *Engine) PutObject(ctx context.Context, bucket, key string, r io.Reader,
 			return o, err
 		}
 	}
+	if size != 0 {
+		if err := e.checkDiskRoom(); err != nil {
+			return o, err
+		}
+	}
 	owner := volume.Owner{Bucket: bucket, Key: key}
 	t0 := time.Now()
 	res, err := e.receive(ctx, r, size, chk, owner, true)
@@ -120,6 +125,10 @@ func (e *Engine) PutObject(ctx context.Context, bucket, key string, r io.Reader,
 	o.ID = newToken()
 	o.Bucket, o.Key, o.Size = bucket, key, res.size
 	o.ETag, o.LastModified = res.etag, now()
+	if err := e.mayReference(ctx, res.runs); err != nil {
+		e.release(res.runs)
+		return o, err
+	}
 	freed, err := e.Meta.PutObject(ctx, bucket, key, o, res.runs, res.inline)
 	if err != nil {
 		e.release(res.runs) // 没提交上：刚写的这几段没人引用了
@@ -427,6 +436,15 @@ func (e *Engine) appendBlock(ctx context.Context, data []byte, owner volume.Owne
 			e.sealWriter(ctx)
 			continue
 		}
+		ok, err := e.mayAppend(ctx, v.ID())
+		if err != nil {
+			return model.Run{}, err
+		}
+		if !ok {
+			// 卷表里它已经不是本机在写的卷了：别的节点把它封了口。放下它换一个，不去替别人再封一遍。
+			e.dropWriter(v.ID())
+			continue
+		}
 		run, _, err := e.vols.Append(ctx, v.ID(), reps, data)
 		if err != nil {
 			e.log.Warn("往卷里写失败，换一个卷再试", "vol", v.ID(), "err", err)
@@ -462,9 +480,8 @@ func (e *Engine) writer(ctx context.Context) (*volume.Vol, []string, error) {
 		return nil, nil, err
 	}
 	e.log.Info("新建了一个卷", "vol", id, "replicas", strings.Join(idsOf(picked), ","))
-	if err := proposeRoot(ctx, e, root.OpPutVolume, root.VolumeHead{V: model.Volume{
-		ID: id, Primary: e.id, Replicas: idsOf(picked), State: model.VolOpen, Created: now(),
-	}}, nil); err != nil {
+	row := model.Volume{ID: id, Primary: e.id, Replicas: idsOf(picked), State: model.VolOpen, Created: now()}
+	if err := proposeRoot(ctx, e, root.OpPutVolume, root.VolumeHead{V: row}, nil); err != nil {
 		// 没记上不等于没生效：命令可能已经提交、只是回包没等到。名单里确实没有它才删文件，
 		// 不然会出现「名单里有这个卷、哪个节点都没有它的文件」。拿不准就留着，巡检会清掉名单外的卷。
 		if _, ok, terr := e.volumeInfo(ctx, id); terr == nil && !ok {
@@ -478,6 +495,7 @@ func (e *Engine) writer(ctx context.Context) (*volume.Vol, []string, error) {
 	}
 	reps := addrsOf(picked[1:]) // 排头是本机自己，不用再给自己推一遍
 	e.wvol, e.wreps = v, reps
+	e.noteVolume(row)
 	return v, reps, nil
 }
 
@@ -506,4 +524,13 @@ func (e *Engine) sealWriter(ctx context.Context) {
 	if old != nil {
 		e.markSeal(old.ID())
 	}
+}
+
+// dropWriter 忘掉现在写的这个卷，不去改它的记录：卷表里它已经不是本机在写的卷了，轮不到本机来封口。
+func (e *Engine) dropWriter(id string) {
+	e.wmu.Lock()
+	if e.wvol != nil && e.wvol.ID() == id {
+		e.wvol, e.wreps = nil, nil
+	}
+	e.wmu.Unlock()
 }

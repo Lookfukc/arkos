@@ -67,6 +67,9 @@ func TestInvalidValuesAreRejected(t *testing.T) {
 		"ARKOS_ACCESS_TOKEN_TTL":     "30s",
 		"ARKOS_REFRESH_TOKEN_TTL":    "1h",
 		"ARKOS_ACCESS_TOKEN_TTL Bad": "x",
+		"ARKOS_MIN_FREE_PERCENT":     "96",
+		"ARKOS_MIN_FREE_PERCENT Low": "-1",
+		"ARKOS_MIN_FREE_PERCENT Bad": "ten",
 	}
 	for name, value := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -77,5 +80,24 @@ func TestInvalidValuesAreRejected(t *testing.T) {
 				t.Errorf("%s=%q 应该报错，却通过了", key, value)
 			}
 		})
+	}
+}
+
+// 磁盘剩余空间的下限：不设是 10；设成 0 表示不限制，最大到 95。
+func TestMinFreePercent(t *testing.T) {
+	clearEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MinFreePercent != 10 {
+		t.Errorf("不设 ARKOS_MIN_FREE_PERCENT 应当是 10，实际 %d", cfg.MinFreePercent)
+	}
+	for _, v := range []string{"0", "95"} {
+		t.Setenv("ARKOS_MIN_FREE_PERCENT", v)
+		cfg, err = Load()
+		if want := map[string]int{"0": 0, "95": 95}[v]; err != nil || cfg.MinFreePercent != want {
+			t.Errorf("ARKOS_MIN_FREE_PERCENT=%s 应当通过并且是 %d，实际 %d, %v", v, want, cfg.MinFreePercent, err)
+		}
 	}
 }

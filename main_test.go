@@ -193,9 +193,11 @@ func TestPortsAreSeparated(t *testing.T) {
 		t.Fatalf("管理口上的概览接口不正常（%d）：%s", status, env["data"])
 	}
 
-	// 数据口：健康检查可用。
-	if status, body := send(t, mustRequest(t, http.MethodGet, data.URL+"/healthz", "")); status != 200 || body != "ok\n" {
-		t.Fatalf("数据口的健康检查不正常（%d）：%q", status, body)
+	// 数据口：存活检查和就绪检查都可用（单机起来之后集群就能对外服务了）。
+	for _, p := range []string{"/healthz", "/readyz"} {
+		if status, body := send(t, mustRequest(t, http.MethodGet, data.URL+p, "")); status != 200 || body != "ok\n" {
+			t.Fatalf("数据口的 %s 不正常（%d）：%q", p, status, body)
+		}
 	}
 	// 数据口：把控制台和管理的路径原样打过去——带不带令牌、GET 还是 POST——
 	// 得到的都只能是 S3 的回答，绝不能出现管理接口的 JSON 或控制台的页面。

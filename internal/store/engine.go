@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,13 +37,21 @@ type Options struct {
 	Version   string
 	// MemTableBytes 是元数据库内存表的大小；0 用默认的 64 MiB。
 	MemTableBytes int64
+	// MinFreePercent 是数据目录所在磁盘的剩余空间下限（百分比）：低于它时本机拒绝新写入；0 表示不限制。
+	MinFreePercent int
 }
 
 // Peer 是第一次启动时一起建群的一个成员。
 type Peer struct{ ID, Addr string }
 
-// markerFile 标明「这是一个 arkos 的数据目录，而且是这一版的格式」。
-const markerFile = "arkos.v2"
+// storageFormat 是数据目录和节点之间协议的格式版本。它写在数据目录的标记文件里（文件名和内容都带版本号），
+// 节点入群时也要和集群比对：集群里所有节点用的必须是同一个格式版本。
+const (
+	storageFormat = 2
+	markerFile    = "arkos.v2"
+	markerText    = "arkos storage format v2\n"
+	markerPrefix  = "arkos.v"
+)
 
 // Engine 是存储核心。上层只认 Engine 和 Meta：不碰 Raft，不碰卷。
 //
@@ -68,6 +77,12 @@ type Engine struct {
 	replicasSet atomic.Bool
 	diskTotal   atomic.Int64
 	diskFree    atomic.Int64
+	// minFree 是磁盘剩余空间下限（百分比），0 表示不限制。
+	// diskLow 记着本机此刻是不是正处在「空间不足、拒写」的状态，只在状态变化的那一刻记日志。
+	minFree int
+	diskLow atomic.Bool
+	// diskStat 取数据目录所在盘的容量和剩余空间；测试里换成不用真盘的。
+	diskStat func(path string) (total, free int64, err error)
 
 	// shards 是根分区里登记的对象分区，按起点排好；shardsAt 是它刷新的时刻。
 	// shardsFresh 为真时缓存不算数，下一次刷新要先对齐再读（见 forgetShards）。
@@ -75,6 +90,12 @@ type Engine struct {
 	shards      []model.Shard
 	shardsAt    time.Time
 	shardsFresh bool
+	// tab 是上一次读到的卷表（卷号 → 记录）和读到的时刻：往卷里追加、把数据段登记进元数据之前要看卷的状态（见 fence.go）。
+	// tabNew 是读完那一份之后本机又建的卷，下一次读到的里面可能还没有它们。归 tabmu 管。
+	tabmu  sync.Mutex
+	tab    map[string]model.Volume
+	tabAt  time.Time
+	tabNew map[string]model.Volume
 	// wake 请控制循环马上跑一轮（容量 1，重复触发只算一次）。
 	wake chan struct{}
 
@@ -215,14 +236,17 @@ func Open(dir string, o Options, log *slog.Logger) (*Engine, error) {
 	if !model.ValidNodeID(o.NodeID) {
 		return fail(fmt.Errorf("节点名 %q 不合法：3 到 32 位，只能用小写字母、数字和连字符，开头是字母或数字", o.NodeID))
 	}
+	if o.MinFreePercent < 0 || o.MinFreePercent > 95 {
+		return fail(fmt.Errorf("磁盘剩余空间下限 %d%% 不合法：取值范围是 0–95", o.MinFreePercent))
+	}
 
 	e := &Engine{
-		dir: dir, id: o.NodeID, adv: o.Advertise, join: o.Join, version: o.Version, log: log, lock: lock,
+		dir: dir, id: o.NodeID, adv: o.Advertise, join: o.Join, version: o.Version, log: log, lock: lock, minFree: o.MinFreePercent,
 		wake: make(chan struct{}, 1), touches: map[string]time.Time{}, traffic: map[string]*TrafficBucket{}, trafficBy: map[string]*model.TrafficDetail{},
 		peerAddrs: map[string]string{},
 		voidq:     make(chan []model.Run, 1024), seals: map[string]bool{}, idx: map[string]*os.File{},
 		inflight: map[string]int{}, badv: map[string]bool{}, started: time.Now(),
-		removed: make(chan struct{}),
+		removed: make(chan struct{}), diskStat: diskStats,
 	}
 	e.ctx, e.cancel = context.WithCancel(context.Background())
 	e.replicas.Store(int64(rep))
@@ -291,7 +315,7 @@ func Open(dir string, o Options, log *slog.Logger) (*Engine, error) {
 	return e, nil
 }
 
-// checkLayout 拒绝旧版的和已经被移出集群的数据目录，并给空目录做上标记。
+// checkLayout 认数据目录：旧版的、别的格式版本的、已经被移出集群的都不收；第一次使用的目录写上格式标记。
 func checkLayout(dir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -305,8 +329,51 @@ func checkLayout(dir string) error {
 		}
 	}
 	marker := filepath.Join(dir, markerFile)
-	if _, err := os.Stat(marker); err != nil {
-		return os.WriteFile(marker, []byte("arkos storage format v2\n"), 0o644)
+	data, err := os.ReadFile(marker)
+	switch {
+	case err == nil:
+		if string(data) != markerText {
+			return fmt.Errorf("%s 里 %s 的内容不对（%q），不是完整的 v%d 格式标记：请从备份恢复这个目录，或者换一个空目录", dir, markerFile, strings.TrimSpace(string(data)), storageFormat)
+		}
+		return nil
+	case !errors.Is(err, fs.ErrNotExist):
+		return err
+	}
+	// 本版的标记不在。别的格式版本做过的目录不能接着用：那些文件这个版本读不了，接着写会把两种格式混在一起。
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, ent := range entries {
+		if name := ent.Name(); !ent.IsDir() && strings.HasPrefix(name, markerPrefix) {
+			return fmt.Errorf("%s 是 arkos %s 格式的数据目录：这个版本读写的是 %s 格式，请换用对应的版本，或者换一个空目录", dir, strings.TrimPrefix(name, markerPrefix), markerFile)
+		}
+	}
+	return writeMarker(dir, marker)
+}
+
+// writeMarker 给第一次使用的数据目录写格式标记：落盘之后再读回来核对一遍。
+func writeMarker(dir, marker string) error {
+	f, err := os.OpenFile(marker, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	_, werr := f.WriteString(markerText)
+	if serr := f.Sync(); werr == nil {
+		werr = serr
+	}
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		return fmt.Errorf("写数据目录的格式标记 %s: %w", marker, werr)
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync() // 有的系统上目录不能刷盘，这一步尽力而为
+		_ = d.Close()
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != markerText {
+		return fmt.Errorf("数据目录 %s 的格式标记写上去之后读回来不对（%q, %v）：请换一个空目录", dir, strings.TrimSpace(string(data)), err)
 	}
 	return nil
 }
@@ -365,12 +432,69 @@ func (e *Engine) poke() {
 }
 
 func (e *Engine) refreshDisk() {
-	total, free, err := diskStats(e.dir)
+	total, free, err := e.diskStat(e.dir)
 	if err != nil {
+		// 查不到就按「不知道」记：下游据此不再拿旧数字判断剩余空间够不够。
+		e.diskTotal.Store(0)
+		e.diskFree.Store(0)
 		return
 	}
 	e.diskTotal.Store(total)
 	e.diskFree.Store(free)
+}
+
+// readyWait 是就绪检查最多等多久：刚启动、刚换主节点时，追上主节点提交的日志要一点时间。
+const readyWait = 2 * time.Second
+
+// Ready 报告本机现在能不能对外服务：根分区有主节点，并且本机已经追上它提交的日志。
+// 给就绪检查用（/readyz）；/healthz 只说明进程还在，不查这个。
+func (e *Engine) Ready(ctx context.Context) bool {
+	g := e.m.Group(shard.Root)
+	if g == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, readyWait)
+	defer cancel()
+	return g.Aligned(ctx)
+}
+
+// diskNear 是「离下限这么近就现查一次」的余量（百分比）：剩余空间每一拍心跳才更新一次，
+// 贴着下限写入时现查，免得一拍之内写过了头。
+const diskNear = 2
+
+// checkDiskRoom 在接收新写入之前看本机数据目录所在盘的剩余空间，低于下限（见 Options.MinFreePercent）就拒绝。
+// 查不到盘的容量时不拦。
+func (e *Engine) checkDiskRoom() error {
+	if e.minFree <= 0 {
+		return nil
+	}
+	total, free := e.diskTotal.Load(), e.diskFree.Load()
+	if total <= 0 || diskBelow(total, free, e.minFree+diskNear) {
+		e.refreshDisk()
+		total, free = e.diskTotal.Load(), e.diskFree.Load()
+	}
+	low := total > 0 && diskBelow(total, free, e.minFree)
+	e.noteDiskLow(low)
+	if low {
+		return model.ErrDiskLow
+	}
+	return nil
+}
+
+// diskBelow 报告剩余空间是不是不到容量的 percent。
+func diskBelow(total, free int64, percent int) bool {
+	return free*100 < total*int64(percent)
+}
+
+// noteDiskLow 在开始拒写、停止拒写这两个时刻各记一条日志，中间不重复。
+func (e *Engine) noteDiskLow(low bool) {
+	if e.diskLow.Swap(low) != low {
+		if low {
+			e.log.Warn("磁盘剩余空间低于下限，暂停接收新的写入", "percent", e.minFree)
+		} else {
+			e.log.Info("磁盘剩余空间回到下限之上，恢复接收写入", "percent", e.minFree)
+		}
+	}
 }
 
 // ---- 分区表 ----

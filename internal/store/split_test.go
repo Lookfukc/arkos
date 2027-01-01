@@ -49,6 +49,73 @@ func waitShardsReady(t *testing.T, e *Engine, min int) []model.Shard {
 	return nil
 }
 
+// 分裂做到一半断了：左半的末尾已经改成切分点，右半没登记上。
+// 控制循环自己发现这件事，把右半补登记上，之后和正常的分裂一样两半都转为可用；
+// 落在右半那段范围里的桶照样能写能读，原来的对象也都还在。
+func TestASplitInterruptedBeforeTheRightHalfWasRegisteredIsCompleted(t *testing.T) {
+	a := startNode(t, "s1", "", 2)
+	b := startNode(t, "s2", a.addr, 2)
+	c := startNode(t, "s3", a.addr, 2)
+	nodes := []*testNode{a, b, c}
+	waitReady(t, a)
+	waitCluster(t, a, 3)
+	objectShardReady(t, a.e)
+	waitShardCopies(t, a.e, 3)
+
+	ctx := context.Background()
+	const perBucket = 20
+	var buckets []model.Bucket
+	for i := range 4 {
+		name := fmt.Sprintf("half-%d", i)
+		if err := a.e.Meta.InsertBucket(ctx, Bucket{Name: name, CreatedAt: now()}); err != nil {
+			t.Fatal(err)
+		}
+		b, err := a.e.Meta.GetBucket(ctx, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buckets = append(buckets, b)
+	}
+	slices.SortFunc(buckets, func(x, y model.Bucket) int { return int(x.ID) - int(y.ID) })
+	for i, b := range buckets {
+		for n := range perBucket {
+			putObj(t, nodes[(i+n)%len(nodes)].e, b.Name, fmt.Sprintf("k/%03d", n), pattern(4096), "text/plain")
+		}
+	}
+
+	// 做到一半：只把左半的末尾改成第三个桶的开头，右半不登记。
+	at := objmeta.UsageKey(buckets[2].ID)
+	first := objectShards(a.e)[0]
+	found, err := a.e.updateShard(ctx, shardID(first), func(x *model.Shard) { x.End = append([]byte(nil), at...) })
+	if err != nil || !found {
+		t.Fatalf("改左半的末尾没办成：found=%v err=%v", found, err)
+	}
+
+	shards := waitShardsReady(t, a.e, 2)
+	if len(shards) != 2 {
+		t.Fatalf("应当正好分成两半，现在是 %d 个分区", len(shards))
+	}
+	slices.SortFunc(shards, func(x, y model.Shard) int { return bytes.Compare(x.Start, y.Start) })
+	left, right := shards[0], shards[1]
+	if !bytes.Equal(left.End, at) || !bytes.Equal(right.Start, at) || len(right.End) != 0 {
+		t.Fatalf("补登记之后的范围不对：左半 [%x..%x)，右半 [%x..%x)", left.Start, left.End, right.Start, right.End)
+	}
+
+	// 每个桶在每台节点上都能写、能读到刚写的；原来的对象也都读得到。
+	for i, b := range buckets {
+		for n, tn := range nodes {
+			data := []byte(fmt.Sprintf("written after the split was completed: bucket %d node %d", i, n))
+			putObj(t, tn.e, b.Name, "after", data, "text/plain")
+			if _, got := readObj(t, a.e, b.Name, "after"); !bytes.Equal(got, data) {
+				t.Fatalf("在 %s 写进 %s 的对象读出来不对", tn.id, b.Name)
+			}
+		}
+		for n := range perBucket {
+			readObj(t, c.e, b.Name, fmt.Sprintf("k/%03d", n))
+		}
+	}
+}
+
 // 分区长到线就自己分开：量大小 → 找切分点 → 左半切开 → 右半建组 → 转为可用，整条链路走一遍。
 // 线在测试里降到 2 MiB，所以写几百个内联对象就该分。
 func TestObjectShardSplitsWhenItGrowsPastTheLine(t *testing.T) {

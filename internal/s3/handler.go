@@ -290,6 +290,11 @@ func (h *Handler) authenticate(r *http.Request, o *op, c *s3Req) (*store.AccessK
 		return nil, err
 	}
 	if sig.presigned {
+		// 上传链接只管往链接指的那一个位置写数据。带上复制源的 PUT 是把别的对象拷过来，
+		// 读源对象用的是签链接那一方的权限，链接的持有人未必有，所以一律不认。
+		if r.Header.Get("X-Amz-Copy-Source") != "" {
+			return nil, errAccessDenied
+		}
 		// 预签名 URL 的签名只盖住 host，不盖住请求体，载荷按 UNSIGNED-PAYLOAD 算。
 		if _, sts, ok := sig.verify(r, ak.SecretKey, []string{unsignedPayload}); !ok {
 			return nil, sigMismatch(sig, sts)

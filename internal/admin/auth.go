@@ -14,6 +14,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/Lookfukc/arkos/internal/httpx"
+	"github.com/Lookfukc/arkos/internal/model"
 	"github.com/Lookfukc/arkos/internal/store"
 )
 
@@ -334,7 +335,11 @@ func (s *Server) rotate(c *gin.Context, token string, now time.Time) (loginVO, b
 		return revoke()
 	}
 	_, next := newRefreshToken()
-	if err := s.e.Meta.RotateSession(ctx, sid, tokenHash(next), now.Add(s.cfg.RefreshTTL)); err != nil {
+	// 带上读出来时的哈希：同一个刷新令牌同时来了两个请求，只有一个换得成，另一个按重放处理。
+	if err := s.e.Meta.RotateSession(ctx, sid, sess.TokenHash, tokenHash(next), now.Add(s.cfg.RefreshTTL)); err != nil {
+		if errors.Is(err, model.ErrStale) {
+			return revoke()
+		}
 		s.fail(c, err)
 		return loginVO{}, false
 	}

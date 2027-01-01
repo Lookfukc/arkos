@@ -40,6 +40,8 @@ var (
 	ErrIncompleteBody        = s3Error(http.StatusBadRequest, "IncompleteBody", "You did not provide the number of bytes specified by the Content-Length HTTP header")
 	ErrContentSHA256Mismatch = s3Error(http.StatusBadRequest, "XAmzContentSHA256Mismatch", "The provided 'x-amz-content-sha256' header does not match what was computed.")
 	ErrQuotaExceeded         = s3Error(http.StatusForbidden, "QuotaExceeded", "Bucket storage quota exceeded")
+	// ErrDiskLow：这台节点的磁盘剩余空间低于下限，新写入被拒绝，清理出空间后恢复。
+	ErrDiskLow = s3Error(http.StatusInsufficientStorage, "InsufficientStorage", "The node is running out of disk space; uploads are refused until space is freed")
 )
 
 // S3Error 是带 HTTP 状态的接口错误。

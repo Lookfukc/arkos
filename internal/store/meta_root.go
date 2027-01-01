@@ -123,8 +123,9 @@ func (m *meta) GetSession(ctx context.Context, id string) (Session, error) {
 	return s, err
 }
 
-func (m *meta) RotateSession(ctx context.Context, id, tokenHash string, expiresAt time.Time) error {
-	return proposeRoot(ctx, m.e, root.OpRotateSession, root.RotateHead{ID: id, Hash: tokenHash, Expires: expiresAt}, nil)
+// RotateSession 把会话里的刷新令牌哈希换成 tokenHash。会话现在的哈希不是 expect 时返回 model.ErrStale，会话不变。
+func (m *meta) RotateSession(ctx context.Context, id, expect, tokenHash string, expiresAt time.Time) error {
+	return proposeRoot(ctx, m.e, root.OpRotateSession, root.RotateHead{ID: id, Hash: tokenHash, Expect: expect, Expires: expiresAt}, nil)
 }
 
 func (m *meta) DeleteSession(ctx context.Context, id string) error {

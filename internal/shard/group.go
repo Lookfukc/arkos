@@ -942,6 +942,26 @@ func (g *Group) soleVoter() bool {
 	return len(servers) == 1 && string(servers[0].ID) == g.m.id
 }
 
+// Aligned 报告本机此刻能不能替这个分区服务：本机是主节点，或者已经追上主节点提交的日志。
+// 最多等 ctx 这么久；问不到主节点、没追上都是 false。给就绪探针用，不记日志。
+func (g *Group) Aligned(ctx context.Context) bool {
+	if g.r == nil || !g.HadLeader() {
+		// 这个组打开之后还没有过主节点：刚启动，或者还没入群。
+		return false
+	}
+	if g.isLeader() {
+		return true
+	}
+	if g.soleVoter() {
+		return g.awaitLeadership(ctx) == nil
+	}
+	target, err := g.leaderCommit(ctx)
+	if err != nil {
+		return false
+	}
+	return g.waitApplied(ctx, target) == nil
+}
+
 // awaitLeadership 等本机当上主节点，最多等到 ctx 结束。
 func (g *Group) awaitLeadership(ctx context.Context) error {
 	t := time.NewTicker(10 * time.Millisecond)

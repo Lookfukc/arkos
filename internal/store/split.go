@@ -68,6 +68,14 @@ func (e *Engine) splitShards(ctx context.Context) {
 		if g == nil || g.Leader() != e.id {
 			continue
 		}
+		// 本机这半比登记的宽：上一次分裂做到一半（左半的末尾改了，右半没登记上）。右半没人补上，这一半就不会切开，
+		// 落在多出来的那段范围里的键也一直没有分区管，所以每一轮都看，补上为止。正常的分裂右半已经登记好了，这里什么都不做。
+		if rng := g.Range(); widerThanRegistered(rng, s) {
+			if e.every("finish "+s.ID, finishEvery) {
+				go e.finishSplit(context.WithoutCancel(ctx), s, rng.End)
+			}
+			continue
+		}
 		// 刚分裂出来的这一半，或者表里还没有它的大小：等本机把它切开了（管的范围和登记的一样）就先量一遍，
 		// 不看写入量也不到点——这样左半要是还过线，很快会接着切。还没切开的先等着。
 		if fresh := e.isFresh(s.ID) || (s.Bytes == 0 && !e.wasMeasured(s.ID)); fresh {
@@ -144,6 +152,14 @@ func sameRange(r shard.Range, s model.Shard) bool {
 	return r.Kind == s.Kind && bytes.Equal(r.Start, s.Start) && bytes.Equal(r.End, s.End)
 }
 
+// widerThanRegistered 说明本机这一半管的范围比登记的宽：末尾更靠后，或者登记有末尾而本机是开区间。
+func widerThanRegistered(r shard.Range, s model.Shard) bool {
+	return len(r.End) == 0 && len(s.End) > 0 || len(s.End) > 0 && bytes.Compare(r.End, s.End) > 0
+}
+
+// finishEvery 是发现「分裂做到一半」之后，两次补登记之间至少隔多久（补登记没办成时下一回再试）。
+const finishEvery = 5 * time.Second
+
 // measureAndSplit 量一个分区：本机这半比登记的宽，说明上一次分裂没登记完，先补上；
 // 细数超过线的切开（粗估在 splitShards 里已经筛过）。fresh 说明它是刚分裂出来的那一半。
 func (e *Engine) measureAndSplit(ctx context.Context, s model.Shard, fresh bool) {
@@ -157,7 +173,7 @@ func (e *Engine) measureAndSplit(ctx context.Context, s model.Shard, fresh bool)
 	}
 	rng := g.Range()
 	// 本机这半比登记的宽（末尾更靠后，或者登记有末尾而本机是开区间）：上一次分裂没登记完，先补上。
-	if len(rng.End) == 0 && len(s.End) > 0 || len(s.End) > 0 && bytes.Compare(rng.End, s.End) > 0 {
+	if rng := g.Range(); widerThanRegistered(rng, s) {
 		e.finishSplit(ctx, s, rng.End)
 		return
 	}

@@ -55,3 +55,43 @@ func TestPresignOnlyIdentity(t *testing.T) {
 	fresh := newTestHandler(t)
 	wantError(t, do(t, fresh, http.MethodGet, "/", "", cAK, cSK, nil), http.StatusForbidden, "InvalidAccessKeyId")
 }
+
+// TestUploadLinkCannotCopy 上传链接只能用来往链接指的那一个位置写数据。
+// 带上复制源的 PUT 是「把别的对象拷过来」，读源对象用的是签链接那一方的权限，链接的持有人未必有：一律不认。
+func TestUploadLinkCannotCopy(t *testing.T) {
+	h := newTestHandler(t)
+	const cAK, cSK = "console-internal", "console-secret"
+	h.SetPresignKey(cAK, cSK)
+	newBucket(t, h, "secret", false)
+	newBucket(t, h, "drops", false)
+	mustDo(t, h, http.MethodPut, "/secret/plan.txt", "top secret", adminAK, adminSK, nil)
+
+	link := func(ak, sk, path string) string {
+		t.Helper()
+		raw, err := Presign(http.MethodPut, "http://s3.test"+path, ak, sk, testRegion, time.Hour, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimPrefix(raw, "http://s3.test")
+	}
+	copyHeader := map[string]string{"X-Amz-Copy-Source": "/secret/plan.txt"}
+
+	// 控制台签的上传链接、普通密钥签的上传链接，都拷不动。
+	wantError(t, do(t, h, http.MethodPut, link(cAK, cSK, "/drops/one.txt"), "", "", "", copyHeader), http.StatusForbidden, "AccessDenied")
+	wantError(t, do(t, h, http.MethodPut, link(rwAK, rwSK, "/drops/two.txt"), "", "", "", copyHeader), http.StatusForbidden, "AccessDenied")
+	w := do(t, h, http.MethodGet, "/drops/one.txt", "", adminAK, adminSK, nil)
+	if w.Code != 404 {
+		t.Fatalf("不该拷出对象来：%d %s", w.Code, w.Body.String())
+	}
+
+	// 不带复制源的上传照常；用密钥直接签的复制也照常。
+	w = do(t, h, http.MethodPut, link(cAK, cSK, "/drops/three.txt"), "by link", "", "", nil)
+	if w.Code != 200 {
+		t.Fatalf("上传链接应当能用：%d %s", w.Code, w.Body.String())
+	}
+	mustDo(t, h, http.MethodPut, "/drops/four.txt", "", adminAK, adminSK, copyHeader)
+	w = do(t, h, http.MethodGet, "/drops/four.txt", "", adminAK, adminSK, nil)
+	if w.Code != 200 || w.Body.String() != "top secret" {
+		t.Fatalf("用密钥签的复制应当照常：%d %q", w.Code, w.Body.String())
+	}
+}

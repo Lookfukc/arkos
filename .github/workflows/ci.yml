@@ -1,0 +1,57 @@
+# 每次 push 和 pull request 都跑一遍：
+#   1. 服务端和 Go SDK：代码格式、静态检查、带竞态检测的全部测试
+#   2. 控制台：lint、类型检查、翻译检查、构建
+name: CI
+
+on:
+  push:
+    branches: [main, cluster]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  server:
+    name: 服务端
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      # Go 用 1.26 系列的最新补丁版本
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
+          check-latest: true
+      - name: 代码格式
+        run: |
+          out="$(gofmt -l cmd internal sdk/go *.go)"
+          if [ -n "$out" ]; then
+            echo "以下文件没有用 gofmt 格式化："
+            echo "$out"
+            exit 1
+          fi
+      - name: 静态检查
+        run: go vet ./...
+      - name: 测试
+        run: go test -race -count=1 ./... -timeout 30m
+
+  console:
+    name: 控制台
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --no-audit --no-fund
+        working-directory: web
+      - run: npm run lint
+        working-directory: web
+      - run: npx tsc -b
+        working-directory: web
+      - run: npm run i18n:check
+        working-directory: web
+      - run: node scripts/build.mjs
+        working-directory: web

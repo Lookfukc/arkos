@@ -32,6 +32,8 @@ const (
 var (
 	// compactWait 是卷封口之后等多久才能压实：让当时还在传的对象先把元数据提交上去。
 	compactWait = time.Minute
+	// compactSettle 是卷改成「压实中」之后至少过多久才数最后一遍活数据：各个节点手里的卷表最多旧 fenceGrace（见 fence.go）。
+	compactSettle = 20 * time.Second
 	// idleSealAfter 是一个卷多久没再长过算闲置，idleRecheck 是闲置的卷隔多久再数一遍作废了多少。
 	idleSealAfter = 5 * time.Minute
 	idleRecheck   = 10 * time.Minute
@@ -182,6 +184,10 @@ func (e *Engine) compactVolume(ctx context.Context, v model.Volume) {
 		e.log.Warn("卷改成压实中没记上", "vol", v.ID, "err", err)
 		return
 	}
+	since := time.Now() // 「压实中」从这一条提交了算起
+	// 这个卷要是本机手上还拿着当写的卷，放下，卷表也重新读：搬出来的数据要落到别的卷里，不能又写回这一个。
+	e.dropWriter(v.ID)
+	e.forgetVolumes()
 	put := func() error {
 		return proposeRoot(ctx, e, root.OpPutVolume, root.VolumeHead{V: v}, nil)
 	}
@@ -216,7 +222,12 @@ func (e *Engine) compactVolume(ctx context.Context, v model.Volume) {
 		giveUp(model.VolSealed, "已经搬走的算数，下一轮接着搬", err)
 		return
 	}
-	// 搬完了再数一遍：卷里确实没有活着的数据了才能删。
+	// 搬完了等一阵再数一遍：各个节点手里的卷表最多旧 fenceGrace，等过它，不会再有谁往这个卷登记数据段，
+	// 数出来确实没有活着的数据了才能删。
+	if !settle(ctx, compactSettle-time.Since(since)) {
+		giveUp(model.VolSealed, "没等到可以数的时候", nil)
+		return
+	}
 	if left, err := e.liveIn(ctx, v.ID); err != nil || left > 0 {
 		v.Live = left
 		giveUp(model.VolSealed, "搬完了可卷里还有活着的数据", err)

@@ -102,8 +102,10 @@ type SessionHead struct {
 }
 
 type RotateHead struct {
-	ID      string    `json:"id"`
-	Hash    string    `json:"hash"`
+	ID   string `json:"id"`
+	Hash string `json:"hash"`
+	// Expect 是会话此刻的哈希：对不上说明这个刷新令牌已经用过或者作废了，这次轮换不生效。
+	Expect  string    `json:"expect,omitempty"`
 	Expires time.Time `json:"expires"`
 }
 
@@ -398,6 +400,10 @@ func (*Applier) Apply(tx *shard.Tx, _ uint64, cmd model.Command) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		// 刷新令牌只用一次：哈希已经不是读出来的那一个，说明同一令牌已经被另一个请求换过，这次不生效。
+		if h.Expect != "" && s.Hash != h.Expect {
+			return nil, model.ErrStale
+		}
 		s.Hash, s.ExpiresAt = h.Hash, h.Expires
 		return nil, save(tx, sessionKey(h.ID), s)
 
@@ -470,6 +476,7 @@ func (*Applier) Apply(tx *shard.Tx, _ uint64, cmd model.Command) (any, error) {
 			return nil, model.ErrNotFound
 		}
 		k.Name, k.Grants, k.Enabled, k.ExpiresAt = h.K.Name, h.K.Grants, h.K.Enabled, h.K.ExpiresAt
+		k.DisabledBy, k.ExpiresBy = h.K.DisabledBy, h.K.ExpiresBy
 		return nil, save(tx, keyKey(h.K.AccessKey), k)
 
 	case OpDeleteKey:

@@ -159,12 +159,21 @@ func (e *Engine) PutPart(ctx context.Context, uploadID string, n int, r io.Reade
 	if err != nil {
 		return Part{}, err
 	}
+	if size != 0 {
+		if err := e.checkDiskRoom(); err != nil {
+			return Part{}, err
+		}
+	}
 	owner := volume.Owner{Bucket: u.Bucket, Key: u.Key, Upload: u.ID, Part: n}
 	res, err := e.receive(ctx, r, size, chk, owner, false)
 	if err != nil {
 		return Part{}, err
 	}
 	p := Part{UploadID: uploadID, PartNumber: n, Size: res.size, ETag: res.etag, LastModified: now()}
+	if err := e.mayReference(ctx, res.runs); err != nil {
+		e.release(res.runs)
+		return Part{}, err
+	}
 	saved, freed, err := e.Meta.PutPart(ctx, u, n, p.Size, p.ETag, res.runs, nil)
 	if err != nil {
 		e.release(res.runs)
@@ -209,7 +218,7 @@ func (e *Engine) CompleteMultipartUpload(ctx context.Context, uploadID string, n
 	if err != nil {
 		return Object{}, err
 	}
-	stored, _, err := e.Meta.ListParts(ctx, u)
+	stored, partRuns, err := e.Meta.ListParts(ctx, u)
 	if err != nil {
 		return Object{}, err
 	}
@@ -230,6 +239,10 @@ func (e *Engine) CompleteMultipartUpload(ctx context.Context, uploadID string, n
 			return Object{}, ErrInvalidPart
 		}
 		chosen = append(chosen, p)
+	}
+	// 各分片的数据段是早先写下的：它们所在的卷这会儿可能已经在压实，合并出来的对象不能再指着它。
+	if err := e.mayReference(ctx, partRuns); err != nil {
+		return Object{}, err
 	}
 	o, freed, err := e.Meta.CompleteUpload(ctx, u, chosen, "", nil)
 	e.release(freed)

@@ -39,8 +39,15 @@ type Config struct {
 	// 数据量和并发都很大时可以调大，代价是占用更多内存。
 	EngineMemTableMB int
 
+	// MinFreePercent 是数据目录所在磁盘的剩余空间下限（百分比）：剩余空间低于它时不再接收新的写入，回 507，
+	// 清理出空间后自动恢复。不设是 10；设成 0 表示不限制。
+	MinFreePercent int
+
 	PprofAddr string // 性能分析接口（Go pprof）的监听地址，排查性能问题时临时打开；空则不开
 }
+
+// defaultMinFreePercent 是磁盘剩余空间下限的默认值（百分比）。
+const defaultMinFreePercent = 10
 
 // Peer 是初始成员里的一个节点：名字和它的内部地址。
 type Peer struct {
@@ -87,6 +94,9 @@ func Load() (*Config, error) {
 	if c.EngineMemTableMB, err = envInt("ARKOS_ENGINE_MEMTABLE_MB", 0); err != nil {
 		return nil, err
 	}
+	if c.MinFreePercent, err = envInt("ARKOS_MIN_FREE_PERCENT", defaultMinFreePercent); err != nil {
+		return nil, err
+	}
 	multi := len(c.Peers) > 1 || c.Join != ""
 	switch {
 	case c.Join != "" && len(c.Peers) > 0:
@@ -103,6 +113,8 @@ func Load() (*Config, error) {
 		return nil, errors.New("ARKOS_REPLICAS 取值范围是 1–3；不设则多节点 2 份、单机 1 份")
 	case c.EngineMemTableMB != 0 && (c.EngineMemTableMB < 8 || c.EngineMemTableMB > 2048):
 		return nil, errors.New("ARKOS_ENGINE_MEMTABLE_MB 取值范围是 8–2048；不设是 64")
+	case c.MinFreePercent < 0 || c.MinFreePercent > 95:
+		return nil, errors.New("ARKOS_MIN_FREE_PERCENT 取值范围是 0–95；不设是 10，设成 0 表示不限制")
 	}
 	if len(c.Peers) > 1 {
 		found := false

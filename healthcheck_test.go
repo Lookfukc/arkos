@@ -8,7 +8,14 @@ import (
 )
 
 func TestHealthcheck(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	// 探活看的是就绪检查：进程起来了但集群还不能对外服务时，/healthz 通、/readyz 不通。
+	paths := make(chan string, 16)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths <- r.URL.Path
+		if r.URL.Path != "/readyz" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		_, _ = w.Write([]byte("ok\n"))
 	}))
 	defer srv.Close()
@@ -30,6 +37,12 @@ func TestHealthcheck(t *testing.T) {
 	t.Setenv("ARKOS_ADDRESS", ":"+port)
 	if code := healthcheck(""); code != 0 {
 		t.Fatalf("读 ARKOS_ADDRESS 探活应当返回 0，得到 %d", code)
+	}
+	close(paths)
+	for path := range paths {
+		if path != "/readyz" {
+			t.Fatalf("探活应当请求 /readyz，实际请求的是 %s", path)
+		}
 	}
 }
 

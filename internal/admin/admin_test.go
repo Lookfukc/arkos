@@ -572,6 +572,39 @@ func TestRefreshRotationAndLogout(t *testing.T) {
 	refresh(b.RefreshToken).want(t, http.StatusUnauthorized, nil)
 }
 
+// TestRefreshTokenIsSingleUse 同一个刷新令牌同时拿来刷新多次，只有一次换得成：
+// 其余的按重放处理，会话整个作废，换出来的那一对也跟着失效。
+func TestRefreshTokenIsSingleUse(t *testing.T) {
+	en := newEnv(t)
+	vo := en.login(rootUser, en.rootPass)
+	h := en.srv.Routes(consoleStub)
+
+	const n = 8
+	codes := make(chan int, n)
+	for range n {
+		go func() {
+			body, _ := json.Marshal(map[string]string{"refreshToken": vo.RefreshToken})
+			req := httptest.NewRequest(http.MethodPost, "http://console.test/api/v1/auth/refresh", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			codes <- w.Code
+		}()
+	}
+	ok := 0
+	for range n {
+		if <-codes == http.StatusOK {
+			ok++
+		}
+	}
+	if ok != 1 {
+		t.Fatalf("同一个刷新令牌应当只有一次换得成，实际成功 %d 次", ok)
+	}
+	en.do(http.MethodGet, "/api/v1/auth/profile", vo.AccessToken, nil).want(t, http.StatusUnauthorized, nil)
+	en.do(http.MethodPost, "/api/v1/auth/refresh", "", map[string]string{"refreshToken": vo.RefreshToken}).
+		want(t, http.StatusUnauthorized, nil)
+}
+
 func TestLoginRateLimit(t *testing.T) {
 	en := newEnv(t)
 	wrong := func() reply {
@@ -1723,9 +1756,11 @@ func TestRequestLimitsAndHeaders(t *testing.T) {
 	en.do(http.MethodGet, "/api/v1/nope", tok, nil).want(t, http.StatusNotFound, nil)
 	en.do(http.MethodDelete, "/api/v1/overview", tok, nil).want(t, http.StatusNotFound, nil)
 
-	// 健康检查不需要登录。
-	if w := en.serveRaw(httptest.NewRequest(http.MethodGet, "/healthz", nil)); w.Code != 200 || w.Body.String() != "ok\n" {
-		t.Fatalf("健康检查不对：%d %q", w.Code, w.Body.String())
+	// 存活检查和就绪检查都不需要登录。
+	for _, p := range []string{"/healthz", "/readyz"} {
+		if w := en.serveRaw(httptest.NewRequest(http.MethodGet, p, nil)); w.Code != 200 || w.Body.String() != "ok\n" {
+			t.Fatalf("%s 不对：%d %q", p, w.Code, w.Body.String())
+		}
 	}
 	// 其余路径交给控制台页面（前端路由）。
 	if w := en.serveRaw(httptest.NewRequest(http.MethodGet, "/buckets/photos", nil)); w.Code != http.StatusTeapot {

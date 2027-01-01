@@ -100,6 +100,14 @@ func (s *Server) Routes(console http.Handler) http.Handler {
 	}
 	r.Use(s.recoverer, secureHeaders, s.requestLog)
 	r.GET("/healthz", func(c *gin.Context) { c.String(http.StatusOK, "ok\n") })
+	// 就绪检查：集群能对外服务了才返回 200（进程在不在看 /healthz）。
+	r.GET("/readyz", func(c *gin.Context) {
+		if !s.e.Ready(c.Request.Context()) {
+			c.String(http.StatusServiceUnavailable, "not ready\n")
+			return
+		}
+		c.String(http.StatusOK, "ok\n")
+	})
 
 	api := r.Group(apiPrefix, s.alignMeta)
 	j := api.Group("", s.limitBody(maxJSONSize))
@@ -316,7 +324,7 @@ func (s *Server) alignMeta(c *gin.Context) {
 func (s *Server) requestLog(c *gin.Context) {
 	start := time.Now()
 	c.Next()
-	if c.Request.URL.Path == "/healthz" {
+	if c.Request.URL.Path == "/healthz" || c.Request.URL.Path == "/readyz" {
 		return
 	}
 	status := c.Writer.Status()

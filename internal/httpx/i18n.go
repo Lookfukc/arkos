@@ -79,6 +79,9 @@ var enMessages = map[string]string{
 	"密钥的授权超出了你自己的权限范围":                 "The key's grants exceed your own permissions",
 	"只能修改自己名下的密钥":                      "You can only edit your own keys",
 	"只能删除自己名下的密钥":                      "You can only delete your own keys",
+	"这把密钥是被超级管理员停用的，重新启用要找超级管理员":       "This key was disabled by a super admin; ask a super admin to enable it again",
+	"这把密钥的有效期是超级管理员设的，只能缩短，不能取消":       "This key's expiry was set by a super admin; it can only be shortened, not removed",
+	"密钥的授权超出了你现在的权限，改小之后才能启用":          "The key's grants exceed your current permissions; narrow them before enabling it",
 	// 存储桶
 	"容量配额不能为负数":                   "Quota can't be negative",
 	"请给出 publicRead 或 quotaBytes": "Provide publicRead or quotaBytes",
@@ -122,7 +125,8 @@ var enMessages = map[string]string{
 	"记录不存在":    "Record not found",
 	"处理超时，请重试": "Timed out. Try again",
 	"集群现在选不出主节点，读写都暂时不可用：等停掉的节点回来后重试": "The cluster can't elect a leader right now, so reads and writes are unavailable until the stopped node comes back. Try again after that",
-	"集群还在启动，稍后重试": "The cluster is still starting. Try again shortly",
+	"集群还在启动，稍后重试":                "The cluster is still starting. Try again shortly",
+	"本机磁盘剩余空间不足，暂停接收上传：清理出空间后重试": "The node is running out of disk space and refuses uploads: free some space and retry",
 }
 
 // HasEnglish 报告这句中文文案有没有登记英文。管理接口的测试用它兜底检查新加的提示没漏登记。
