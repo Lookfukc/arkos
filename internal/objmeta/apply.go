@@ -120,6 +120,8 @@ type RetargetHead struct {
 type SplitHead struct {
 	NewID uint64 `json:"new"`
 	At    []byte `json:"at"`
+	// End 是分开之前这个分区的上界：右边那半个分区是 [At, End)，到头的那个分区这里是空的。
+	End []byte `json:"end,omitempty"`
 }
 
 // ---- 返回值 ----
@@ -152,12 +154,11 @@ type RetargetResult struct {
 	Done []bool `json:"d"`
 }
 
-// Applier 是对象分区的状态机。
+// Applier 是对象分区的状态机。所有对象分区共用一个，各在自己的应用线程上跑，所以它里面不留任何随命令变的状态。
 type Applier struct {
-	// Split 在一条分裂命令生效之后调（每个副本各调一次）：右边那半个分区是 [At, End)。
+	// Split 在一条分裂命令生效之后调：右边那半个分区是 [At, End)。重放日志再遇到这条命令时也调，
+	// 所以它做的事必须是重复做也没有关系的。
 	Split func(newID uint64, at, end []byte)
-
-	splitEnd []byte // 刚执行的那条分裂命令生效前分区的上界，AfterCommit 要用
 }
 
 func NewApplier(_ *slog.Logger) *Applier { return &Applier{} }
@@ -420,7 +421,6 @@ func (a *Applier) Apply(tx *shard.Tx, _ uint64, cmd model.Command) (any, error) 
 		if bytes.Compare(h.At, lo) <= 0 || bytes.Compare(h.At, hi) >= 0 {
 			return nil, nil
 		}
-		a.splitEnd = append([]byte(nil), hi...)
 		tx.Resize(h.At)
 		return nil, nil
 	}
@@ -429,18 +429,16 @@ func (a *Applier) Apply(tx *shard.Tx, _ uint64, cmd model.Command) (any, error) 
 
 func unknownOp(op uint32) error { return fmt.Errorf("对象分区不认识这个操作码：%d", op) }
 
-// AfterCommit：分裂命令生效后，把右边那半个分区的组建起来。
+// AfterCommit：分裂命令提交之后，把右边那半个分区的范围交给 Split。上界取自命令本身（见 SplitHead.End）。
 func (a *Applier) AfterCommit(_ uint64, _ int, cmd model.Command) {
-	if cmd.Op != OpSplit || a.Split == nil || a.splitEnd == nil {
+	if cmd.Op != OpSplit || a.Split == nil {
 		return
 	}
 	h, err := head[SplitHead](cmd)
 	if err != nil {
 		return
 	}
-	end := append([]byte(nil), a.splitEnd...)
-	a.splitEnd = nil
-	a.Split(h.NewID, append([]byte(nil), h.At...), end)
+	a.Split(h.NewID, append([]byte(nil), h.At...), append([]byte(nil), h.End...))
 }
 
 func putJSON(tx *shard.Tx, key []byte, v any) error {

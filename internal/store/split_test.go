@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,6 +26,18 @@ func objectShards(e *Engine) []model.Shard {
 		}
 	}
 	return out
+}
+
+// describeShards 把一张分区表写成一行的样子，断言失败时用。
+func describeShards(list []model.Shard) string {
+	var b strings.Builder
+	for i, s := range list {
+		if i > 0 {
+			b.WriteString("; ")
+		}
+		fmt.Fprintf(&b, "%s [%x..%x] %d 字节", s.ID, s.Start, s.End, s.Bytes)
+	}
+	return b.String()
 }
 
 // 全部分出来的对象分区都转为可用、而且至少有 min 个，才算分完。
@@ -257,9 +270,17 @@ func TestObjectShardSplitsWhenItGrowsPastTheLine(t *testing.T) {
 	waitReady(t, a)
 	waitCluster(t, a, 3)
 	objectShardReady(t, a.e)
-	if after := waitShardsReady(t, a.e, 2); len(after) != len(shards) {
-		t.Fatalf("重启前 %d 个分区，重启后 %d 个", len(shards), len(after))
+	after := waitShardsReady(t, a.e, 2)
+	for _, s := range shards {
+		if !slices.ContainsFunc(after, func(x model.Shard) bool { return x.ID == s.ID && bytes.Equal(x.Start, s.Start) }) {
+			t.Fatalf("重启前有的分区 %s（从 %x 起）重启后不见了：重启前 %s；重启后 %s", s.ID, s.Start, describeShards(shards), describeShards(after))
+		}
 	}
+	// 重启之后新一轮量大小看到哪一段过线了，会接着切；切之前已有的那几段必须都还在。
+	if len(after) > len(shards) {
+		t.Logf("重启之后又分出了 %d 段：重启前 %s；重启后 %s", len(after)-len(shards), describeShards(shards), describeShards(after))
+	}
+	shards = after
 	// 整群刚起来的那几秒根分区常常还在选主（三台差不多同时起来，往往要选两次），那时的请求会得到
 	// 「现在没有主节点」。等每一台都能列举了再核对。
 	deadline = time.Now().Add(30 * time.Second)

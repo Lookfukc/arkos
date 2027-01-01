@@ -216,7 +216,13 @@ func putObj(t *testing.T, e *Engine, bucket, key string, data []byte, contentTyp
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	o, err := e.PutObject(ctx, bucket, key, bytes.NewReader(data), int64(len(data)), Object{ContentType: contentType}, nil)
+	// 写的时候正好赶上这个分区在分裂，会回「这个键已经归别的分区管了」；和真正的客户端一样等一下再写。
+	var o Object
+	var err error
+	for o, err = e.PutObject(ctx, bucket, key, bytes.NewReader(data), int64(len(data)), Object{ContentType: contentType}, nil); errors.Is(err, ErrMoved) && ctx.Err() == nil; {
+		time.Sleep(100 * time.Millisecond)
+		o, err = e.PutObject(ctx, bucket, key, bytes.NewReader(data), int64(len(data)), Object{ContentType: contentType}, nil)
+	}
 	if err != nil {
 		t.Fatalf("写 %s/%s（%d 字节）: %v", bucket, key, len(data), err)
 	}
@@ -230,7 +236,14 @@ func readObj(t *testing.T, e *Engine, bucket, key string) (Object, []byte) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	o, d, err := e.GetObject(ctx, bucket, key)
+	// 和写一样：赶上分区在分裂就等一下再读。
+	var o Object
+	var d io.ReadCloser
+	var err error
+	for o, d, err = e.GetObject(ctx, bucket, key); errors.Is(err, ErrMoved) && ctx.Err() == nil; {
+		time.Sleep(100 * time.Millisecond)
+		o, d, err = e.GetObject(ctx, bucket, key)
+	}
 	if err != nil {
 		t.Fatalf("读 %s/%s: %v", bucket, key, err)
 	}

@@ -981,7 +981,7 @@ func (e *Engine) probeOpening(ctx context.Context) {
 			if !ok {
 				continue
 			}
-			if _, err := proposeTo(ctx, e, left, objmeta.OpSplit, objmeta.SplitHead{NewID: shardID(s), At: s.Start}); err != nil {
+			if _, err := proposeTo(ctx, e, left, objmeta.OpSplit, objmeta.SplitHead{NewID: shardID(s), At: s.Start, End: s.End}); err != nil {
 				e.log.Warn("让左边那半切开没办成", "shard", s.ID, "left", left, "err", err)
 				continue
 			}
