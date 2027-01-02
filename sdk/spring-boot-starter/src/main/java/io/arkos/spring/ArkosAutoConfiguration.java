@@ -35,7 +35,10 @@ public class ArkosAutoConfiguration {
                 props.getRegion(),
                 partSize,
                 threshold
-        );
+        ).setConnectTimeoutMs(props.getConnectTimeoutMs())
+                .setReadTimeoutMs(props.getReadTimeoutMs())
+                .setMaxRetries(props.getMaxRetries())
+                .setRetryDelayMs(props.getRetryDelayMs());
     }
 
     @Bean
@@ -45,7 +48,9 @@ public class ArkosAutoConfiguration {
             + " && T(org.springframework.util.StringUtils).hasText('${arkos.admin.password:}')")
     public ArkosAdminClient arkosAdminClient(ArkosProperties props) {
         ArkosProperties.Admin adm = props.getAdmin();
-        return new ArkosAdminClient(adm.getEndpoint(), adm.getUsername(), adm.getPassword());
+        return new ArkosAdminClient(adm.getEndpoint(), adm.getUsername(), adm.getPassword())
+                .setConnectTimeoutMs(adm.getConnectTimeoutMs())
+                .setReadTimeoutMs(adm.getReadTimeoutMs());
     }
 
     // 启动时检查 arkos.bucket-name。没有配置任何 arkos.* 的模块（比如只引了依赖的公共包）在这里直接返回，不会去连 arkos。

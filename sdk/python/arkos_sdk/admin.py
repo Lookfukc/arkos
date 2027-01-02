@@ -5,13 +5,17 @@ from __future__ import annotations
 import datetime
 import json
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
-from .client import ArkosError
+from .client import DEFAULT_MAX_RETRIES, DEFAULT_RETRY_DELAY, ArkosError, retry_after
+
+# 管理口请求连接和每次收发数据的最长等待时间（秒）
+DEFAULT_ADMIN_TIMEOUT = 15.0
 
 
 @dataclass
@@ -27,15 +31,29 @@ class ArkosAdminClient:
 
     第一次调用时登录。登录状态过期后，下一次调用会自动续期（续不了就重新登录）并重试一次，
     调用方不用自己处理 401。账号密码不对、账号被停用等情况下抛出 ArkosError（status 为 401 或 403）。
+    服务端回「暂时不可用」时自动重试。
     同一个实例可以在线程之间共用。
     """
 
-    def __init__(self, endpoint: str, username: str, password: str, *, timeout: Optional[float] = None) -> None:
+    def __init__(
+        self,
+        endpoint: str,
+        username: str,
+        password: str,
+        *,
+        timeout: Optional[float] = None,
+        max_retries: Optional[int] = None,
+        retry_delay: float = DEFAULT_RETRY_DELAY,
+    ) -> None:
         raw = endpoint if "://" in endpoint else f"http://{endpoint}"
         self._endpoint = raw.rstrip("/")
         self._username = username
         self._password = password
-        self._timeout = timeout
+        self._timeout = DEFAULT_ADMIN_TIMEOUT if timeout is None else timeout
+        if self._timeout <= 0:
+            raise ValueError("timeout must be greater than 0")
+        self._max_retries = DEFAULT_MAX_RETRIES if max_retries is None else max_retries
+        self._retry_delay = max(retry_delay, 0.0)
         self._token = ""
         self._refresh_token = ""
         # 保护上面两个令牌，并保证同一时刻只有一个线程在登录或续期
@@ -164,11 +182,21 @@ class ArkosAdminClient:
         if token:
             headers["Authorization"] = f"Bearer {token}"
         req = urllib.request.Request(f"{self._endpoint}{path}", data=data, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-                status, text = resp.status, resp.read().decode("utf-8")
-        except urllib.error.HTTPError as e:
-            status, text = e.code, e.read().decode("utf-8", errors="replace")
+        attempt, delay = 0, self._retry_delay
+        while True:
+            try:
+                with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                    status, text = resp.status, resp.read().decode("utf-8")
+                break
+            except urllib.error.HTTPError as e:
+                status, text = e.code, e.read().decode("utf-8", errors="replace")
+                # 服务端回「暂时不可用」：等一等再试，Retry-After 说了等多久就按它说的等。
+                if status != 503 or attempt >= self._max_retries:
+                    break
+                wait = retry_after(e.headers.get("Retry-After"))
+            attempt += 1
+            time.sleep(max(wait or 0.0, delay))
+            delay *= 2
         return _unwrap(status, text)
 
 

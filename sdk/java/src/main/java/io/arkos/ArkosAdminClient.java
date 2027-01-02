@@ -62,6 +62,10 @@ public class ArkosAdminClient {
     /** 下面两个只在 sessionLock 里读写。 */
     private String token = "";
     private String refreshToken = "";
+    private volatile int connectTimeoutMs = 15_000;
+    private volatile int readTimeoutMs = 30_000;
+    private volatile int maxRetries = 3;
+    private volatile long retryDelayMs = 200;
 
     public static class CreatedKey {
         public final String accessKey;
@@ -84,6 +88,30 @@ public class ArkosAdminClient {
         this.endpoint = raw;
         this.username = username;
         this.password = password;
+    }
+
+    /** 连接管理口的最长等待时间（毫秒），默认 15000。 */
+    public ArkosAdminClient setConnectTimeoutMs(int ms) {
+        if (ms > 0) connectTimeoutMs = ms;
+        return this;
+    }
+
+    /** 等一次管理口数据的最长时间（毫秒），每次读重新计时，默认 30000。 */
+    public ArkosAdminClient setReadTimeoutMs(int ms) {
+        if (ms > 0) readTimeoutMs = ms;
+        return this;
+    }
+
+    /** 管理口回「暂时不可用」时最多重试这么多次，默认 3；-1 表示不重试。 */
+    public ArkosAdminClient setMaxRetries(int n) {
+        maxRetries = n;
+        return this;
+    }
+
+    /** 第一次重试之前等的时间（毫秒），之后逐次加倍，默认 200。 */
+    public ArkosAdminClient setRetryDelayMs(long ms) {
+        retryDelayMs = Math.max(ms, 0);
+        return this;
     }
 
     /**
@@ -214,27 +242,59 @@ public class ArkosAdminClient {
     }
 
     private HttpResp send(String method, String path, String jsonBody, String bearer) throws IOException {
-        URL url = new URL(endpoint + path);
-        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-        try {
-            conn.setConnectTimeout(15_000);
-            conn.setReadTimeout(30_000);
-            conn.setRequestMethod(method);
-            if (bearer != null) conn.setRequestProperty("Authorization", "Bearer " + bearer);
-            if (jsonBody != null) {
-                byte[] bytes = jsonBody.getBytes(StandardCharsets.UTF_8);
-                conn.setRequestProperty("Content-Type", "application/json");
-                // 请求体很小，不设成流式：流式请求遇到 401 时 JDK 会丢掉响应体，服务端给的错误说明就读不到了
-                conn.setDoOutput(true);
-                try (OutputStream out = conn.getOutputStream()) {
-                    out.write(bytes);
+        int attempt = 0;
+        long delay = retryDelayMs;
+        while (true) {
+            long waitMs = 0;
+            URL url = new URL(endpoint + path);
+            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            try {
+                conn.setConnectTimeout(connectTimeoutMs);
+                conn.setReadTimeout(readTimeoutMs);
+                conn.setRequestMethod(method);
+                if (bearer != null) conn.setRequestProperty("Authorization", "Bearer " + bearer);
+                if (jsonBody != null) {
+                    byte[] bytes = jsonBody.getBytes(StandardCharsets.UTF_8);
+                    conn.setRequestProperty("Content-Type", "application/json");
+                    // 请求体很小，不设成流式：流式请求遇到 401 时 JDK 会丢掉响应体，服务端给的错误说明就读不到了
+                    conn.setDoOutput(true);
+                    try (OutputStream out = conn.getOutputStream()) {
+                        out.write(bytes);
+                    }
                 }
+                int status = conn.getResponseCode();
+                InputStream in = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
+                HttpResp resp = new HttpResp(status, new String(readAll(in), StandardCharsets.UTF_8), conn.getResponseMessage());
+                // 管理口回「暂时不可用」：等一等再试，Retry-After 说了等多久就按它说的等。
+                if (status != 503 || attempt >= maxRetries) {
+                    return resp;
+                }
+                waitMs = retryAfterMs(conn.getHeaderField("Retry-After"));
+            } finally {
+                conn.disconnect();
             }
-            int status = conn.getResponseCode();
-            InputStream in = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
-            return new HttpResp(status, new String(readAll(in), StandardCharsets.UTF_8), conn.getResponseMessage());
-        } finally {
-            conn.disconnect();
+            attempt++;
+            pause(Math.max(waitMs, delay));
+            delay *= 2;
+        }
+    }
+
+    private static void pause(long ms) throws IOException {
+        if (ms <= 0) return;
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("arkos admin: 等待重试时被中断", e);
+        }
+    }
+
+    private static long retryAfterMs(String value) {
+        if (value == null) return 0;
+        try {
+            return Math.min(Long.parseLong(value.trim()) * 1000, 3_000);
+        } catch (NumberFormatException e) {
+            return 0;
         }
     }
 

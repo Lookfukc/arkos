@@ -30,6 +30,46 @@ public class ArkosProperties {
     private boolean bucketPublicRead = false;
     /** 可选：管理口配置（用于通过代码建桶或签发访问密钥） */
     private Admin admin = new Admin();
+    /** 连接服务端的最长等待时间（毫秒），默认 15000；0 或负数表示用默认值 */
+    private int connectTimeoutMs = 0;
+    /** 等一次服务端数据的最长时间（毫秒），每次读重新计时，默认 60000；0 或负数表示用默认值 */
+    private int readTimeoutMs = 0;
+    /** 服务端回「暂时不可用」、或者读取时连接被断开，最多重试这么多次，默认 3；-1 表示不重试 */
+    private int maxRetries = 3;
+    /** 第一次重试之前等的时间（毫秒），之后逐次加倍，默认 200 */
+    private long retryDelayMs = 200;
+
+    public int getConnectTimeoutMs() {
+        return connectTimeoutMs;
+    }
+
+    public void setConnectTimeoutMs(int connectTimeoutMs) {
+        this.connectTimeoutMs = connectTimeoutMs;
+    }
+
+    public int getReadTimeoutMs() {
+        return readTimeoutMs;
+    }
+
+    public void setReadTimeoutMs(int readTimeoutMs) {
+        this.readTimeoutMs = readTimeoutMs;
+    }
+
+    public int getMaxRetries() {
+        return maxRetries;
+    }
+
+    public void setMaxRetries(int maxRetries) {
+        this.maxRetries = maxRetries;
+    }
+
+    public long getRetryDelayMs() {
+        return retryDelayMs;
+    }
+
+    public void setRetryDelayMs(long retryDelayMs) {
+        this.retryDelayMs = retryDelayMs;
+    }
 
     public String getEndpoint() {
         return endpoint;
@@ -119,6 +159,26 @@ public class ArkosProperties {
         private String username;
         /** 管理员密码 */
         private String password;
+        /** 连接管理口的最长等待时间（毫秒），默认 15000；0 或负数表示用默认值 */
+        private int connectTimeoutMs = 0;
+        /** 等一次管理口数据的最长时间（毫秒），每次读重新计时，默认 30000；0 或负数表示用默认值 */
+        private int readTimeoutMs = 0;
+
+        public int getConnectTimeoutMs() {
+            return connectTimeoutMs;
+        }
+
+        public void setConnectTimeoutMs(int connectTimeoutMs) {
+            this.connectTimeoutMs = connectTimeoutMs;
+        }
+
+        public int getReadTimeoutMs() {
+            return readTimeoutMs;
+        }
+
+        public void setReadTimeoutMs(int readTimeoutMs) {
+            this.readTimeoutMs = readTimeoutMs;
+        }
 
         public String getEndpoint() {
             return endpoint;

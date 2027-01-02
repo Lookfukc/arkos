@@ -4,6 +4,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fake = require("./fake-admin.cjs");
 const cases = require("./cases.cjs");
+const retry = require("./retry.cjs");
 const cjs = require("../dist/cjs/index.js");
 
 test("the CommonJS build exports the clients", () => {
@@ -13,3 +14,4 @@ test("the CommonJS build exports the clients", () => {
 });
 
 cases.register(test, assert, cjs.ArkosAdminClient, fake.FakeAdmin);
+retry.register(test, assert, cjs.ArkosClient, cjs.ArkosAdminClient);

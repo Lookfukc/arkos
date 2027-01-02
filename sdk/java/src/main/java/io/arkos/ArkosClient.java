@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -35,6 +36,16 @@ public class ArkosClient {
     public static final String DEFAULT_REGION = "us-east-1";
     public static final int DEFAULT_PART_SIZE = 8 * 1024 * 1024; // 8 MB
     public static final long DEFAULT_MULTIPART_THRESHOLD = 16L * 1024 * 1024; // 16 MB
+    /** 默认的连接超时（毫秒）。 */
+    public static final int DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
+    /** 默认的读取超时（毫秒）：等一次服务端数据的最长时间，每次读重新计时。 */
+    public static final int DEFAULT_READ_TIMEOUT_MS = 60_000;
+    /** 默认的重试次数：服务端回「暂时不可用」、或者读取时连接被断开，最多再试这么多次。 */
+    public static final int DEFAULT_MAX_RETRIES = 3;
+    /** 默认的第一次重试等待（毫秒），之后逐次加倍。 */
+    public static final long DEFAULT_RETRY_DELAY_MS = 200;
+    /** 服务端在 Retry-After 里要求等的时间超过这个数（毫秒）时不照办，按自己的节奏重试。 */
+    private static final long MAX_RETRY_AFTER_MS = 3_000;
 
     private static final DateTimeFormatter AMZ_DATE_FMT = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'");
     private static final DateTimeFormatter DATE_STAMP_FMT = DateTimeFormatter.ofPattern("yyyyMMdd");
@@ -47,8 +58,10 @@ public class ArkosClient {
     private final String region;
     private final int partSize;
     private final long multipartThreshold;
-    private final int connectTimeoutMs;
-    private final int readTimeoutMs;
+    private volatile int connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS;
+    private volatile int readTimeoutMs = DEFAULT_READ_TIMEOUT_MS;
+    private volatile int maxRetries = DEFAULT_MAX_RETRIES;
+    private volatile long retryDelayMs = DEFAULT_RETRY_DELAY_MS;
 
     public static class ObjectInfo {
         public final String key;
@@ -157,8 +170,30 @@ public class ArkosClient {
         this.region = (region == null || region.isEmpty()) ? DEFAULT_REGION : region;
         this.partSize = partSize > 0 ? partSize : DEFAULT_PART_SIZE;
         this.multipartThreshold = multipartThreshold > 0 ? multipartThreshold : DEFAULT_MULTIPART_THRESHOLD;
-        this.connectTimeoutMs = 15_000;
-        this.readTimeoutMs = 0;
+    }
+
+    /** 连接服务端的最长等待时间（毫秒），默认 15000。 */
+    public ArkosClient setConnectTimeoutMs(int ms) {
+        if (ms > 0) connectTimeoutMs = ms;
+        return this;
+    }
+
+    /** 等一次服务端数据的最长时间（毫秒），每次读重新计时，默认 60000。 */
+    public ArkosClient setReadTimeoutMs(int ms) {
+        if (ms > 0) readTimeoutMs = ms;
+        return this;
+    }
+
+    /** 服务端回「暂时不可用」、或者读取时连接被断开，最多重试这么多次，默认 3；-1 表示不重试。 */
+    public ArkosClient setMaxRetries(int n) {
+        maxRetries = n;
+        return this;
+    }
+
+    /** 第一次重试之前等的时间（毫秒），之后逐次加倍，默认 200。 */
+    public ArkosClient setRetryDelayMs(long ms) {
+        retryDelayMs = Math.max(ms, 0);
+        return this;
     }
 
     public void createBucket(String bucket) throws IOException {
@@ -246,20 +281,39 @@ public class ArkosClient {
      * 用完必须调用 close()，否则连接不会归还。
      */
     public StreamedObject open(String bucket, String key) throws IOException {
-        HttpURLConnection conn = openConnection("GET", objectPath(bucket, key), Collections.<String, String>emptyMap(), Collections.<String, String>emptyMap(), new byte[0]);
-        try {
-            int status = conn.getResponseCode();
-            if (status < 200 || status >= 300) {
-                // 不是成功状态就在这里抛出 IOException
-                ensureOk(readResponse(conn, status));
+        int attempt = 0;
+        long delay = retryDelayMs;
+        while (true) {
+            long waitMs = 0;
+            HttpURLConnection conn = null;
+            try {
+                conn = openConnection("GET", objectPath(bucket, key), Collections.<String, String>emptyMap(), Collections.<String, String>emptyMap(), new byte[0]);
+                int status = conn.getResponseCode();
+                if (status != 503 || attempt >= maxRetries) {
+                    if (status < 200 || status >= 300) {
+                        // 不是成功状态就在这里抛出 IOException
+                        ensureOk(readResponse(conn, status));
+                    }
+                    ObjectInfo info = new ObjectInfo(key, parseLongOrZero(conn.getHeaderField("Content-Length")),
+                            stripQuotes(conn.getHeaderField("ETag")), nullToEmpty(conn.getHeaderField("Content-Type")),
+                            httpDateToIso(conn.getHeaderField("Last-Modified")));
+                    StreamedObject obj = new StreamedObject(conn, info, conn.getInputStream());
+                    conn = null; // 连接交给 StreamedObject，由它负责关闭
+                    return obj;
+                }
+                waitMs = retryAfterMs(conn.getHeaderField("Retry-After"));
+            } catch (IOException e) {
+                if (attempt >= maxRetries || !canRetry("GET", e)) {
+                    throw e;
+                }
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
             }
-            ObjectInfo info = new ObjectInfo(key, parseLongOrZero(conn.getHeaderField("Content-Length")),
-                    stripQuotes(conn.getHeaderField("ETag")), nullToEmpty(conn.getHeaderField("Content-Type")),
-                    httpDateToIso(conn.getHeaderField("Last-Modified")));
-            return new StreamedObject(conn, info, conn.getInputStream());
-        } catch (IOException | RuntimeException e) {
-            conn.disconnect();
-            throw e;
+            attempt++;
+            pause(Math.max(waitMs, delay));
+            delay *= 2;
         }
     }
 
@@ -358,11 +412,57 @@ public class ArkosClient {
     }
 
     private HttpResp send(String method, String rawPath, Map<String, String> query, Map<String, String> extraHeaders, byte[] body) throws IOException {
-        HttpURLConnection conn = openConnection(method, rawPath, query, extraHeaders, body);
+        int attempt = 0;
+        long delay = retryDelayMs;
+        while (true) {
+            long waitMs = 0;
+            HttpURLConnection conn = null;
+            try {
+                conn = openConnection(method, rawPath, query, extraHeaders, body);
+                HttpResp resp = readResponse(conn);
+                // 服务端回「暂时不可用」：等一等再试，Retry-After 说了等多久就按它说的等。
+                if (resp.status != 503 || attempt >= maxRetries) {
+                    return resp;
+                }
+                waitMs = retryAfterMs(conn.getHeaderField("Retry-After"));
+            } catch (IOException e) {
+                if (attempt >= maxRetries || !canRetry(method, e)) {
+                    throw e;
+                }
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+            attempt++;
+            pause(Math.max(waitMs, delay));
+            delay *= 2;
+        }
+    }
+
+    /** 读取（GET、HEAD、DELETE）遇到连接被断开可以再试一次。带请求体的写入不知道服务端执行了没有，不重试；
+     * 超时也不重试：服务端只是慢，再发一次只会更慢。 */
+    private boolean canRetry(String method, IOException e) {
+        boolean readOnly = "GET".equals(method) || "HEAD".equals(method) || "DELETE".equals(method);
+        return readOnly && !(e instanceof SocketTimeoutException);
+    }
+
+    private static void pause(long ms) throws IOException {
+        if (ms <= 0) return;
         try {
-            return readResponse(conn);
-        } finally {
-            conn.disconnect();
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("arkos: 等待重试时被中断", e);
+        }
+    }
+
+    private static long retryAfterMs(String value) {
+        if (value == null) return 0;
+        try {
+            return Math.min(Long.parseLong(value.trim()) * 1000, MAX_RETRY_AFTER_MS);
+        } catch (NumberFormatException e) {
+            return 0;
         }
     }
 

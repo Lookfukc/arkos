@@ -9,6 +9,14 @@ export type { StartupBucketClients, StartupBucketLog, StartupBucketOptions } fro
 export const DEFAULT_REGION = "us-east-1";
 export const DEFAULT_PART_SIZE = 8 * 1024 * 1024; // 8 MB
 export const DEFAULT_MULTIPART_THRESHOLD = 16 * 1024 * 1024; // 16 MB
+/** 等服务器开始应答的最长时间（毫秒），默认 60 秒 */
+export const DEFAULT_RESPONSE_HEADER_TIMEOUT_MS = 60_000;
+/** 服务端回「暂时不可用」、或者读取时连接被断开，最多重试这么多次 */
+export const DEFAULT_MAX_RETRIES = 3;
+/** 第一次重试之前等的时间（毫秒），之后逐次加倍 */
+export const DEFAULT_RETRY_DELAY_MS = 200;
+/** 服务端在 Retry-After 里要求等的时间超过这个数（毫秒）时不照办，按自己的节奏重试 */
+const MAX_RETRY_AFTER_MS = 3_000;
 
 export interface ArkosOptions {
   endpoint: string;
@@ -17,6 +25,12 @@ export interface ArkosOptions {
   region?: string;
   partSize?: number;
   multipartThreshold?: number;
+  /** 等服务器开始应答的最长时间（毫秒），默认 60000；应答开始之后读数据不受它限制 */
+  responseHeaderTimeoutMs?: number;
+  /** 服务端回「暂时不可用」、或者读取时连接被断开，最多重试这么多次，默认 3；-1 表示不重试 */
+  maxRetries?: number;
+  /** 第一次重试之前等的时间（毫秒），之后逐次加倍，默认 200 */
+  retryDelayMs?: number;
 }
 
 export interface ObjectInfo {
@@ -45,6 +59,9 @@ export class ArkosClient {
   private readonly region: string;
   private readonly partSize: number;
   private readonly multipartThreshold: number;
+  private readonly responseHeaderTimeoutMs: number;
+  private readonly maxRetries: number;
+  private readonly retryDelayMs: number;
 
   constructor(opts: ArkosOptions) {
     const raw = opts.endpoint.includes("://") ? opts.endpoint : `http://${opts.endpoint}`;
@@ -55,6 +72,13 @@ export class ArkosClient {
     this.partSize = opts.partSize && opts.partSize > 0 ? opts.partSize : DEFAULT_PART_SIZE;
     this.multipartThreshold =
       opts.multipartThreshold && opts.multipartThreshold > 0 ? opts.multipartThreshold : DEFAULT_MULTIPART_THRESHOLD;
+    this.responseHeaderTimeoutMs =
+      opts.responseHeaderTimeoutMs && opts.responseHeaderTimeoutMs > 0
+        ? opts.responseHeaderTimeoutMs
+        : DEFAULT_RESPONSE_HEADER_TIMEOUT_MS;
+    this.maxRetries =
+      opts.maxRetries === undefined || opts.maxRetries === null ? DEFAULT_MAX_RETRIES : opts.maxRetries;
+    this.retryDelayMs = opts.retryDelayMs && opts.retryDelayMs > 0 ? opts.retryDelayMs : DEFAULT_RETRY_DELAY_MS;
   }
 
   async createBucket(bucket: string): Promise<void> {
@@ -297,6 +321,34 @@ export class ArkosClient {
     extraHeaders?: Record<string, string>,
     body?: Buffer,
   ): Promise<Response> {
+    let attempt = 0;
+    let delay = this.retryDelayMs;
+    for (;;) {
+      let waitMs = 0;
+      try {
+        const res = await this.attempt(method, rawPath, query, extraHeaders, body);
+        // 服务端回「暂时不可用」：等一等再试，Retry-After 说了等多久就按它说的等。
+        if (res.status !== 503 || attempt >= this.maxRetries) return res;
+        waitMs = retryAfterMs(res.headers.get("Retry-After"));
+        await res.arrayBuffer().catch(() => undefined); // 读完这一份应答，连接才能留给下一次
+      } catch (err) {
+        // 读取遇到连接被断开可以再试一次；带请求体的写入不知道服务器执行了没有，不重试；超时也不重试。
+        if (attempt >= this.maxRetries || !canRetry(method, err)) throw err;
+      }
+      attempt++;
+      await sleep(Math.max(waitMs, delay));
+      delay *= 2;
+    }
+  }
+
+  /** 发一次请求。没有请求体的请求等服务器开始应答有时间限制，应答开始之后读数据不再受它限制。 */
+  private async attempt(
+    method: string,
+    rawPath: string,
+    query?: Record<string, string>,
+    extraHeaders?: Record<string, string>,
+    body?: Buffer,
+  ): Promise<Response> {
     const payloadHash = sha256Hex(body ?? Buffer.alloc(0));
     const { amzDate, dateStamp } = utcTimestamps();
     const scope = `${dateStamp}/${this.region}/s3/aws4_request`;
@@ -314,8 +366,47 @@ export class ArkosClient {
       Authorization: `AWS4-HMAC-SHA256 Credential=${this.accessKey}/${scope}, SignedHeaders=${signedHeaders}, Signature=${sig}`,
     };
     const url = `${this.endpoint.origin}${rawPath}${canonQuery ? `?${canonQuery}` : ""}`;
-    return fetch(url, { method, headers, body: body ? new Uint8Array(body) : undefined });
+    const controller = new AbortController();
+    const timer =
+      body === undefined
+        ? setTimeout(
+            () => controller.abort(timeoutError(`${method} ${rawPath}`, this.responseHeaderTimeoutMs)),
+            this.responseHeaderTimeoutMs,
+          )
+        : undefined;
+    try {
+      return await fetch(url, {
+        method,
+        headers,
+        body: body ? new Uint8Array(body) : undefined,
+        signal: controller.signal,
+      });
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
+}
+
+function timeoutError(what: string, ms: number): Error {
+  const err = new Error(`arkos: ${what}: ${ms} 毫秒内没有等到服务器的应答`);
+  err.name = "AbortError";
+  return err;
+}
+
+/** 读取（GET、HEAD、DELETE）遇到连接被断开可以再试一次；写入不重试，超时也不重试。 */
+function canRetry(method: string, err: unknown): boolean {
+  const readOnly = method === "GET" || method === "HEAD" || method === "DELETE";
+  const aborted = err instanceof Error && err.name === "AbortError";
+  return readOnly && !aborted;
+}
+
+function retryAfterMs(value: string | null | undefined): number {
+  const seconds = Number((value ?? "").trim());
+  return Number.isFinite(seconds) ? Math.min(seconds * 1000, MAX_RETRY_AFTER_MS) : 0;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 async function ensureOk(res: Response): Promise<void> {

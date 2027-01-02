@@ -24,7 +24,19 @@ export interface ArkosAdminOptions {
   endpoint: string;
   username: string;
   password: string;
+  /** 一次管理口请求从发出到读完应答的最长时间（毫秒），默认 15000 */
+  timeoutMs?: number;
+  /** 管理口回「暂时不可用」时最多重试这么多次，默认 3；-1 表示不重试 */
+  maxRetries?: number;
+  /** 第一次重试之前等的时间（毫秒），之后逐次加倍，默认 200 */
+  retryDelayMs?: number;
 }
+
+/** 一次管理口请求的默认时限（毫秒） */
+export const DEFAULT_ADMIN_TIMEOUT_MS = 15_000;
+const DEFAULT_MAX_RETRIES = 3;
+const DEFAULT_RETRY_DELAY_MS = 200;
+const MAX_RETRY_AFTER_MS = 3_000;
 
 interface Session {
   accessToken?: string;
@@ -54,12 +66,18 @@ export class ArkosAdminClient {
   private refreshToken = "";
   /** 正在进行中的登录或续期；别的请求等它，不各自再发一次 */
   private pending: Promise<string> | null = null;
+  private readonly timeoutMs: number;
+  private readonly maxRetries: number;
+  private readonly retryDelayMs: number;
 
   constructor(opts: ArkosAdminOptions) {
     const raw = opts.endpoint.includes("://") ? opts.endpoint : `http://${opts.endpoint}`;
     this.endpoint = raw.replace(/\/+$/, "");
     this.username = opts.username;
     this.password = opts.password;
+    this.timeoutMs = opts.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_ADMIN_TIMEOUT_MS;
+    this.maxRetries = opts.maxRetries === undefined || opts.maxRetries === null ? DEFAULT_MAX_RETRIES : opts.maxRetries;
+    this.retryDelayMs = opts.retryDelayMs && opts.retryDelayMs > 0 ? opts.retryDelayMs : DEFAULT_RETRY_DELAY_MS;
   }
 
   /**
@@ -186,15 +204,39 @@ export class ArkosAdminClient {
   }
 
   private async send<T>(method: string, path: string, body?: unknown, token?: string): Promise<AdminResponse<T>> {
+    let attempt = 0;
+    let delay = this.retryDelayMs;
+    for (;;) {
+      const sent = await this.sendOnce<T>(method, path, body, token);
+      // 管理口回「暂时不可用」：等一等再试，Retry-After 说了等多久就按它说的等。
+      if (sent.res.status !== 503 || attempt >= this.maxRetries) return sent.res;
+      attempt++;
+      await sleep(Math.max(sent.retryAfterMs, delay));
+      delay *= 2;
+    }
+  }
+
+  /** 发一次请求并读完应答；从发出到读完受 timeoutMs 限制。 */
+  private async sendOnce<T>(method: string, path: string, body?: unknown, token?: string): Promise<{ res: AdminResponse<T>; retryAfterMs: number }> {
     const headers: Record<string, string> = {};
     if (body !== undefined) headers["Content-Type"] = "application/json";
     if (token) headers["Authorization"] = `Bearer ${token}`;
-    const res = await fetch(`${this.endpoint}${path}`, {
-      method,
-      headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
-    const text = await res.text().catch(() => "");
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(timeoutError(`${method} ${path}`, this.timeoutMs)), this.timeoutMs);
+    let res: Response;
+    let text: string;
+    try {
+      res = await fetch(`${this.endpoint}${path}`, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal: controller.signal,
+      });
+      text = await res.text().catch(() => "");
+      if (controller.signal.aborted) throw controller.signal.reason;
+    } finally {
+      clearTimeout(timer);
+    }
     let env: { code?: number; msg?: string; data?: T } | null = null;
     try {
       env = text ? (JSON.parse(text) as { code?: number; msg?: string; data?: T }) : null;
@@ -202,11 +244,25 @@ export class ArkosAdminClient {
       env = null;
     }
     const msg = typeof env?.msg === "string" && env.msg ? env.msg : text.trim() || res.statusText || "admin call failed";
+    const retryAfterSeconds = Number((res.headers.get("Retry-After") ?? "").trim());
     return {
-      status: res.status,
-      code: typeof env?.code === "number" ? env.code : null,
-      msg,
-      data: (env?.data as T) ?? (undefined as T),
+      res: {
+        status: res.status,
+        code: typeof env?.code === "number" ? env.code : null,
+        msg,
+        data: (env?.data as T) ?? (undefined as T),
+      },
+      retryAfterMs: Number.isFinite(retryAfterSeconds) ? Math.min(retryAfterSeconds * 1000, MAX_RETRY_AFTER_MS) : 0,
     };
   }
+}
+
+function timeoutError(what: string, ms: number): Error {
+  const err = new Error(`arkos admin: ${what}: 超过了 ${ms} 毫秒`);
+  err.name = "AbortError";
+  return err;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }

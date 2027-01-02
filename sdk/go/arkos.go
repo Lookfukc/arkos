@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -44,7 +45,27 @@ type Options struct {
 	AdminEndpoint      string
 	AdminUser          string
 	AdminPassword      string
+	// ResponseHeaderTimeout 是等服务器开始应答的时间，只管不带请求体的请求（读取、查询、删除、列出），
+	// 默认 60 秒。上传时服务器要读完请求体才应答，下载时读多久取决于数据多大，都不受它限制；
+	// 要限制一次上传或下载的总时间，给各方法的 ctx 设上截止时间。
+	ResponseHeaderTimeout time.Duration
+	// MaxRetries 是遇到「暂时不可用」（HTTP 503）或连接断了时自动重试的次数：0 表示默认的 3 次，-1 表示不重试。
+	MaxRetries int
+	// RetryDelay 是第一次重试之前等待的时间，之后每重试一次加倍，默认 200 毫秒。
+	RetryDelay time.Duration
+	// AdminTimeout 是一次管理口请求（建桶、签发密钥等）的总时间上限，默认 15 秒。
+	AdminTimeout time.Duration
 }
+
+// 默认的网络设置：连接 5 秒内要建起来，不带请求体的请求 60 秒内要等到应答。
+const (
+	defaultDialTimeout   = 5 * time.Second
+	defaultHeaderTimeout = 60 * time.Second
+	defaultMaxRetries    = 3
+	defaultRetryDelay    = 200 * time.Millisecond
+	defaultAdminTimeout  = 15 * time.Second
+	maxRetryAfter        = 3 * time.Second
+)
 
 // Client 是 arkos 对象存储客户端。并发安全，可全局复用。
 type Client struct {
@@ -58,6 +79,10 @@ type Client struct {
 	adminEndpoint      string
 	adminUser          string
 	adminPassword      string
+	headerTimeout      time.Duration
+	maxRetries         int
+	retryDelay         time.Duration
+	adminTimeout       time.Duration
 
 	// 管理口的登录状态。adminMu 保护这两个字段，并保证同一时刻只有一个协程在登录或换令牌。
 	adminMu      sync.Mutex
@@ -110,7 +135,25 @@ func New(endpoint, accessKey, secretKey string, opts ...Options) (*Client, error
 	}
 	hc := opt.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: 0}
+		hc = &http.Client{Transport: defaultTransport()}
+	}
+	headerTimeout := opt.ResponseHeaderTimeout
+	if headerTimeout <= 0 {
+		headerTimeout = defaultHeaderTimeout
+	}
+	maxRetries := opt.MaxRetries
+	if maxRetries == 0 {
+		maxRetries = defaultMaxRetries
+	} else if maxRetries < 0 {
+		maxRetries = 0
+	}
+	retryDelay := opt.RetryDelay
+	if retryDelay <= 0 {
+		retryDelay = defaultRetryDelay
+	}
+	adminTimeout := opt.AdminTimeout
+	if adminTimeout <= 0 {
+		adminTimeout = defaultAdminTimeout
 	}
 	partSize := opt.PartSize
 	if partSize <= 0 {
@@ -135,7 +178,26 @@ func New(endpoint, accessKey, secretKey string, opts ...Options) (*Client, error
 		adminEndpoint:      adminEP,
 		adminUser:          opt.AdminUser,
 		adminPassword:      opt.AdminPassword,
+		headerTimeout:      headerTimeout,
+		maxRetries:         maxRetries,
+		retryDelay:         retryDelay,
+		adminTimeout:       adminTimeout,
 	}, nil
+}
+
+// defaultTransport 给出默认的网络设置：建连接、TLS 握手各限 5 秒，连接空闲 60 秒后关闭。
+// 不设整个请求的总时限：上传和下载的数据可以很大，要限总时间由调用方通过 ctx 来限。
+func defaultTransport() *http.Transport {
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: defaultDialTimeout, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   defaultDialTimeout,
+		ExpectContinueTimeout: time.Second,
+	}
 }
 
 // CreateBucket 创建存储桶。
@@ -551,6 +613,7 @@ func (c *Client) presign(method, bucket, key string, expires time.Duration) stri
 
 // ---- SigV4 请求签名与底层 HTTP ----
 
+// do 发一次数据口请求，必要时重试。返回的响应由调用方关闭。
 func (c *Client) do(ctx context.Context, method, rawPath string, query url.Values, headers http.Header, body io.Reader, payloadHash string) (*http.Response, error) {
 	if c.endpoint == nil {
 		return nil, errors.New("arkos: 没有数据口地址，创建客户端时要给 endpoint")
@@ -558,6 +621,35 @@ func (c *Client) do(ctx context.Context, method, rawPath string, query url.Value
 	if payloadHash == "" {
 		payloadHash = sha256Hex(nil)
 	}
+	// 记下请求体的起点：重试时从这儿把请求体重新发一遍。
+	start := int64(0)
+	if s, ok := body.(io.Seeker); ok {
+		start, _ = s.Seek(0, io.SeekCurrent)
+	}
+	for attempt := 0; ; attempt++ {
+		if attempt > 0 {
+			if s, ok := body.(io.Seeker); ok {
+				if _, err := s.Seek(start, io.SeekStart); err != nil {
+					return nil, err
+				}
+			}
+		}
+		resp, err := c.send(ctx, method, rawPath, query, headers, body, payloadHash)
+		wait, again := c.retryAfter(ctx, method, body, resp, err, attempt)
+		if !again {
+			return resp, err
+		}
+		if resp != nil {
+			discard(resp)
+		}
+		if err := pause(ctx, wait); err != nil {
+			return nil, err
+		}
+	}
+}
+
+// send 发一次请求：每次都重新签名（签名里有当前时间）。不带请求体的请求等待应答的时间有上限。
+func (c *Client) send(ctx context.Context, method, rawPath string, query url.Values, headers http.Header, body io.Reader, payloadHash string) (*http.Response, error) {
 	u := c.endpoint.String() + rawPath
 	if len(query) > 0 {
 		u += "?" + canonicalQuery(query)
@@ -592,7 +684,117 @@ func (c *Client) do(ctx context.Context, method, rawPath string, query url.Value
 		"AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
 		c.accessKey, scope, signedHeaders, sig,
 	))
-	return c.http.Do(req)
+	return c.awaitHeaders(req, body == nil)
+}
+
+// awaitHeaders 发出请求。timed 为 true 时，服务器超过 c.headerTimeout 还没有开始应答就放弃；
+// 应答的头一到，这个时限就不再起作用，之后读响应体要多久都不受限。
+// 上传和下载的响应体不能靠取消 ctx 来计时限：应答已经开始之后再取消，读到的数据会被截断。
+func (c *Client) awaitHeaders(req *http.Request, timed bool) (*http.Response, error) {
+	if !timed || c.headerTimeout <= 0 {
+		return c.http.Do(req)
+	}
+	parent := req.Context()
+	wait, cancel := context.WithCancel(parent)
+	req = req.WithContext(wait)
+	timer := time.AfterFunc(c.headerTimeout, cancel)
+	resp, err := c.http.Do(req)
+	if !timer.Stop() {
+		// 时限到了：即使应答正好赶到，它的响应体也会被切断，按超时算。
+		if resp != nil {
+			resp.Body.Close()
+		}
+		if parent.Err() != nil {
+			return nil, parent.Err()
+		}
+		return nil, fmt.Errorf("arkos: %s %s: %s 内没有等到服务器的应答", req.Method, req.URL.Path, c.headerTimeout)
+	}
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	// 响应体关掉的时候再释放等待用的 ctx：它不取消，响应体才能一直读到完。
+	resp.Body = &releaseOnClose{ReadCloser: resp.Body, release: cancel}
+	return resp, nil
+}
+
+type releaseOnClose struct {
+	io.ReadCloser
+	release context.CancelFunc
+	once    sync.Once
+}
+
+func (b *releaseOnClose) Close() error {
+	b.once.Do(b.release)
+	return b.ReadCloser.Close()
+}
+
+// retryAfter 决定这一次没成功之后要不要再试、等多久再试。
+// 服务器回「暂时不可用」（503）说明这次请求没有被执行，原样再发一遍是安全的；
+// 连接没建立起来、或者应答没读完就断了，只有不带请求体的读取才敢再发（带请求体的那一次可能已经被执行了）。
+// 带请求体的请求只有能倒带（实现了 io.Seeker）的才重试。
+func (c *Client) retryAfter(ctx context.Context, method string, body io.Reader, resp *http.Response, err error, attempt int) (time.Duration, bool) {
+	if attempt >= c.maxRetries || ctx.Err() != nil {
+		return 0, false
+	}
+	wait := c.retryDelay * time.Duration(1<<uint(attempt))
+	switch {
+	case err != nil:
+		if body != nil || (method != http.MethodGet && method != http.MethodHead) || !isConnTrouble(err) {
+			return 0, false
+		}
+	case resp.StatusCode == http.StatusServiceUnavailable:
+		if !rewindable(body) {
+			return 0, false
+		}
+		// 服务器说了等多久就等多久，最多 3 秒。
+		if n, perr := strconv.Atoi(resp.Header.Get("Retry-After")); perr == nil && n > 0 {
+			wait = min(time.Duration(n)*time.Second, maxRetryAfter)
+		}
+	default:
+		return 0, false
+	}
+	return wait, true
+}
+
+// rewindable 报告这个请求体能不能从头再发一遍（没有请求体，或者能倒带）。
+func rewindable(body io.Reader) bool {
+	if body == nil {
+		return true
+	}
+	_, ok := body.(io.Seeker)
+	return ok
+}
+
+// isConnTrouble 报告这个错误是不是连不上、连接被断开这类马上就失败的事。
+// 超时不算：服务端只是慢，再发一次只会更慢，所以超时不重试。
+func isConnTrouble(err error) bool {
+	var ne net.Error
+	if errors.As(err, &ne) {
+		return !ne.Timeout()
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// discard 把一次还要重试的响应读完关掉，连接可以留给下一次用。
+func discard(resp *http.Response) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	resp.Body.Close()
+}
+
+// pause 等待 d，ctx 先结束就返回它的错误。
+func pause(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 func checkResp(resp *http.Response) error {

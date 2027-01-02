@@ -204,11 +204,17 @@ arkos:
   bucket-name: assets          # 可选：默认存储桶
   auto-create-bucket: true     # 可选，默认 false：启动时存储桶不存在就创建
   bucket-public-read: false    # 可选，默认 false：新建的存储桶是否公开读
+  connect-timeout-ms: 15000    # 可选：建立连接的最长时间，不写用默认的 15 秒
+  read-timeout-ms: 60000       # 可选：每次读数据等待的最长时间，不写用默认的 60 秒
+  max-retries: 3               # 可选，默认 3：遇到「暂时不可用」最多重试几次，-1 表示不重试
+  retry-delay-ms: 200          # 可选，默认 200：第一次重试之前等的时间
   # 可选：需要通过管理口建桶或签发密钥时再配置
   admin:
     endpoint: http://127.0.0.1:9001
     username: admin
     password: your-password
+    connect-timeout-ms: 15000  # 可选：建立连接的最长时间，不写用默认的 15 秒
+    read-timeout-ms: 30000     # 可选：每次读数据等待的最长时间，不写用默认的 30 秒
 ```
 ```java
 @Service
@@ -275,3 +281,47 @@ ArkosAdminClient.CreatedKey key = admin.createBucketWithKey("app-uploads", "app-
 - 续期不了（刷新令牌过期，或者这个会话已经在别处退出）：用配置的管理员账号重新登录，再重试原来的请求；
 - 用户名或密码不对：直接报错，不重试；
 - 同一时刻有多个请求撞上失效：只续期或重新登录一次，其余请求等它完成后用新的令牌重试。
+
+---
+
+## 四、超时和重试
+
+### 1. 等服务端应答
+
+| SDK | 设置 | 默认 |
+| --- | --- | --- |
+| Go | `arkos.Options` 的 `ResponseHeaderTimeout` | 60 秒 |
+| TypeScript / JavaScript、NestJS | `responseHeaderTimeoutMs` | 60000 |
+| Python | `timeout` | 60 |
+| Java | `setConnectTimeoutMs`、`setReadTimeoutMs` | 15000、60000 |
+| Spring Boot | `arkos.connect-timeout-ms`、`arkos.read-timeout-ms` | 15000、60000 |
+
+Go 和 TypeScript / JavaScript 的这一项只管不带请求体的请求（读取、查询、删除、列举）从发出到收到应答的时间；上传时服务器要读完请求体才应答，下载时读多久取决于文件多大，都不受它限制。Python 和 Java 的 `timeout` / `read-timeout-ms` 是每一次收发数据等待的上限，下载中途超过这么久没有收到新数据也会报错。要限制一次上传或下载的总时间，由调用方自己控制，例如 Go 里给 `ctx` 设截止时间。
+
+超时直接报错，不重试。
+
+### 2. 自动重试
+
+- 服务端回「暂时不可用」（HTTP 503）：等一等再试，应答里 `Retry-After` 说等多久就等多久（最长 3 秒），最多重试 3 次，之后把最后一次的应答作为错误抛出。
+- 连接断了：读取、查询、删除、列举会再试一次；带请求体的写入（上传、分片上传、合并分片）不重试。
+- 重试的间隔：第一次重试之前等 200 毫秒，之后每重试一次加倍。
+
+| SDK | 重试次数 | 间隔 |
+| --- | --- | --- |
+| Go | `MaxRetries`（0 表示 3，-1 表示不重试） | `RetryDelay` |
+| TypeScript / JavaScript、NestJS | `maxRetries`（默认 3，-1 表示不重试） | `retryDelayMs` |
+| Python | `max_retries`（默认 3，-1 表示不重试） | `retry_delay` |
+| Java | `setMaxRetries`（默认 3，-1 表示不重试） | `setRetryDelayMs` |
+| Spring Boot | `arkos.max-retries` | `arkos.retry-delay-ms` |
+
+### 3. 管理口
+
+一次管理口请求（建桶、签发密钥等）从发出到读完应答有总的时间上限，默认 15 秒；管理口回「暂时不可用」时同样重试，重试的次数和间隔跟数据口共用同一组设置。
+
+| SDK | 设置 |
+| --- | --- |
+| Go | `arkos.Options` 的 `AdminTimeout` |
+| TypeScript / JavaScript、NestJS | `ArkosAdminOptions` 的 `timeoutMs` |
+| Python | `ArkosAdminClient` 的 `timeout` |
+| Java | `ArkosAdminClient` 的 `setConnectTimeoutMs`、`setReadTimeoutMs`（默认 15 秒、30 秒） |
+| Spring Boot | `arkos.admin.connect-timeout-ms`、`arkos.admin.read-timeout-ms` |

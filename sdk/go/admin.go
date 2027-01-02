@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -191,31 +192,35 @@ func (c *Client) adminRefreshTokens(ctx context.Context) error {
 
 // adminSend 发一次管理口请求：token 非空时带上 Bearer 令牌。
 // 服务端回答成功时把 data 解析进 dest（dest 为 nil 时忽略）并返回 nil，否则返回 adminError。
+// 管理口回「暂时不可用」（503）时等一会儿再发；其余失败不重试，重发登录、建桶这类请求可能做出重复的东西。
 func (c *Client) adminSend(ctx context.Context, method, apiPath string, body any, token string, dest any) error {
-	var r io.Reader
+	var b []byte
 	if body != nil {
-		b, err := json.Marshal(body)
-		if err != nil {
+		var err error
+		if b, err = json.Marshal(body); err != nil {
 			return err
 		}
-		r = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.adminEndpoint+apiPath, r)
-	if err != nil {
-		return err
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return err
+	var resp *http.Response
+	for attempt := 0; ; attempt++ {
+		var err error
+		if resp, err = c.adminOnce(ctx, method, apiPath, b, token); err != nil {
+			return err
+		}
+		wait, again := c.retryAfter(ctx, method, nil, resp, err, attempt)
+		if !again {
+			break
+		}
+		discard(resp)
+		if perr := pause(ctx, wait); perr != nil {
+			return perr
+		}
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
 	var env struct {
 		Code int             `json:"code"`
 		Msg  string          `json:"msg"`
@@ -231,4 +236,56 @@ func (c *Client) adminSend(ctx context.Context, method, apiPath string, body any
 		return json.Unmarshal(env.Data, dest)
 	}
 	return nil
+}
+
+// adminOnce 发出一次管理口请求，整个请求（连同读完应答）最多用 c.adminTimeout。
+func (c *Client) adminOnce(ctx context.Context, method, apiPath string, body []byte, token string) (*http.Response, error) {
+	return awaitBody(ctx, c.adminTimeout, func(ctx context.Context) (*http.Response, error) {
+		var r io.Reader
+		if body != nil {
+			r = bytes.NewReader(body)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, c.adminEndpoint+apiPath, r)
+		if err != nil {
+			return nil, err
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		return c.http.Do(req)
+	})
+}
+
+// awaitBody 发出一个要把应答整个读完的请求，整个过程（发出、等应答、读完）最多用 d。
+// 应答读完或关掉时才停表：提前取消 ctx 会把读到一半的应答切断。
+func awaitBody(parent context.Context, d time.Duration, send func(context.Context) (*http.Response, error)) (*http.Response, error) {
+	ctx, cancel := context.WithCancel(parent)
+	timer := time.AfterFunc(d, cancel)
+	resp, err := send(ctx)
+	if err != nil {
+		timer.Stop()
+		if parent.Err() != nil {
+			return nil, parent.Err()
+		}
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("arkos: 管理口请求超过了 %s", d)
+		}
+		return nil, err
+	}
+	resp.Body = &stopOnClose{ReadCloser: resp.Body, stop: func() { timer.Stop(); cancel() }}
+	return resp, nil
+}
+
+type stopOnClose struct {
+	io.ReadCloser
+	stop func()
+	once sync.Once
+}
+
+func (b *stopOnClose) Close() error {
+	b.once.Do(b.stop)
+	return b.ReadCloser.Close()
 }
