@@ -11,6 +11,11 @@ on:
 permissions:
   contents: read
 
+# 所有步骤用 bash 执行：带 -e 和 pipefail，管道里任何一段失败，这一步都算失败
+defaults:
+  run:
+    shell: bash
+
 jobs:
   server:
     name: 服务端

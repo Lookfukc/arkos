@@ -309,10 +309,7 @@ func (m *Manager) Ensure(rng Range, keep bool) error {
 		if g, err = m.openGroup(rng); err == nil {
 			w.group = g
 		}
-		if d := time.Since(started); d >= slowOpen {
-			m.log.Warn("打开一个分区很慢", "shard", rng.ID, "took", d.Round(time.Millisecond).String(),
-				"logs", g.openLogs, "inRaft", g.openRaft.Round(time.Millisecond).String(), "err", err)
-		}
+		m.noteSlowOpen(rng, g, time.Since(started), err)
 	}
 
 	m.mu.Lock()
@@ -324,6 +321,20 @@ func (m *Manager) Ensure(rng Range, keep bool) error {
 	m.mu.Unlock()
 	close(w.done)
 	return err
+}
+
+// noteSlowOpen 在打开一个分区用得久时记一条日志，带上 Raft 要从头读的日志条数和起 Raft 花的时间。
+// 打开失败时 g 是 nil。
+func (m *Manager) noteSlowOpen(rng Range, g *Group, took time.Duration, err error) {
+	if took < slowOpen {
+		return
+	}
+	logs, inRaft := 0, time.Duration(0)
+	if g != nil {
+		logs, inRaft = g.openLogs, g.openRaft
+	}
+	m.log.Warn("打开一个分区很慢", "shard", rng.ID, "took", took.Round(time.Millisecond).String(),
+		"logs", logs, "inRaft", inRaft.Round(time.Millisecond).String(), "err", err)
 }
 
 // Drop 让本机不再当一个分区的副本：停掉它的组，删掉它的日志、快照和引擎里的数据。
