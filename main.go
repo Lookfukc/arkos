@@ -28,6 +28,7 @@ import (
 	"github.com/Lookfukc/arkos/internal/config"
 	"github.com/Lookfukc/arkos/internal/console"
 	"github.com/Lookfukc/arkos/internal/logging"
+	"github.com/Lookfukc/arkos/internal/metrics"
 	"github.com/Lookfukc/arkos/internal/model"
 	"github.com/Lookfukc/arkos/internal/s3"
 	"github.com/Lookfukc/arkos/internal/store"
@@ -108,6 +109,7 @@ type app struct {
 	consoleReady bool            // 控制台页面是否构建进了二进制
 	evicted      <-chan struct{} // 关上表示本机已经被移出集群，数据都在别的节点上了
 	listening    func()          // 两个口都开始监听之后调用一次；后台任务从这时才起步
+	metrics      http.Handler    // 运行指标接口（/metrics）；设了 ARKOS_METRICS_ADDRESS 才对外监听
 	stop         func()          // 停掉后台清理并关库
 	// housekeepingStarted 只给测试看：后台任务起步了没有。
 	housekeepingStarted func() bool
@@ -160,6 +162,13 @@ func newApp(ctx context.Context, cfg *config.Config, version string, log *slog.L
 	// 分片上传完成后要把对象的完整地址告诉客户端：数据口在反向代理后面时，按对外地址给。
 	data.SetPublicURL(cfg.PublicURL, cfg.TrustProxy)
 
+	// 两个口的请求都记进同一个注册表；设了监听地址才对外提供 /metrics。
+	reg := &metrics.Registry{}
+	meter := metrics.NewHTTP(reg)
+	data.SetMeter(meter)
+	adm.SetMeter(meter)
+	metrics.RegisterEngine(reg, e, version)
+
 	// 后台任务（心跳、补副本、清垃圾、过期的会话和旧日志）跟着 ctx 走；退出时先等它停下，再关库。
 	// 不在这儿起步：两个口都开始监听了才起步（见 listening）。
 	hctx, stopHousekeeping := context.WithCancel(ctx)
@@ -205,6 +214,7 @@ func newApp(ctx context.Context, cfg *config.Config, version string, log *slog.L
 		// 心跳一发出去，别的节点就把这台当成在线、把请求转过来；口还没监听的话它们只会连不上。
 		// 所以后台任务等两个口都监听了才起步。
 		listening: startHousekeeping,
+		metrics:   reg.Handler(),
 		housekeepingStarted: func() bool {
 			select {
 			case <-launched:
@@ -268,6 +278,9 @@ func run() int {
 	// 性能分析接口默认不开：它能看到进程内部，只在排查性能问题时临时打开，而且不要对外暴露。
 	if cfg.PprofAddr != "" {
 		ls = append(ls, listener{name: "性能分析口", addr: cfg.PprofAddr, handler: http.DefaultServeMux})
+	}
+	if cfg.MetricsAddr != "" {
+		ls = append(ls, listener{name: "指标口", addr: cfg.MetricsAddr, handler: a.metrics})
 	}
 	if err := serve(log, a.evicted, a.listening, ls...); err != nil {
 		log.Error("arkos 异常退出", "err", err)

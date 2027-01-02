@@ -19,6 +19,7 @@ func TestStoreErrorsAreTranslatedWhereverTheyComeFrom(t *testing.T) {
 		wantCode   string
 	}{
 		{"集群暂时不可用", fmt.Errorf("根分区: %w", store.ErrUnavailable), http.StatusServiceUnavailable, "ServiceUnavailable"},
+		{"桶正在换分区", fmt.Errorf("写元数据: %w", store.ErrSplitting), http.StatusServiceUnavailable, "SlowDown"},
 		{"没有这个对象", fmt.Errorf("读元数据: %w", store.ErrNoSuchKey), http.StatusNotFound, "NoSuchKey"},
 		{"存储引擎没给状态码的错误", errors.New("disk on fire"), http.StatusInternalServerError, "InternalError"},
 	}

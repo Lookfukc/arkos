@@ -55,6 +55,7 @@ var (
 	ErrMoved           = model.ErrMoved
 	ErrNotReady        = model.ErrNotReady
 	ErrUnavailable     = model.ErrUnavailable
+	ErrSplitting       = model.ErrSplitting
 
 	ErrInvalidBucketName     = model.ErrInvalidBucketName
 	ErrInvalidArgument       = model.ErrInvalidArgument

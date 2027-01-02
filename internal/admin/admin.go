@@ -26,6 +26,7 @@ import (
 
 	"github.com/Lookfukc/arkos/internal/config"
 	"github.com/Lookfukc/arkos/internal/httpx"
+	"github.com/Lookfukc/arkos/internal/metrics"
 	"github.com/Lookfukc/arkos/internal/s3"
 	"github.com/Lookfukc/arkos/internal/store"
 )
@@ -56,6 +57,9 @@ type Server struct {
 
 	// adminMu 把管理员的增删改、停用串行化：「至少留一个启用的管理员」这条规矩要靠它才守得住。
 	adminMu sync.Mutex
+
+	// meter 非空时记每个请求的个数、耗时和收发字节（/metrics）。
+	meter *metrics.HTTP
 }
 
 // New 建管理口。version 是版本号，给概览页显示。
@@ -98,7 +102,7 @@ func (s *Server) Routes(console http.Handler) http.Handler {
 		// 默认不信任 X-Forwarded-For：否则谁都能伪造来源 IP，登录限速和日志里的 IP 都不可信。
 		_ = r.SetTrustedProxies(nil)
 	}
-	r.Use(s.recoverer, secureHeaders, s.requestLog)
+	r.Use(s.requestID, s.recoverer, secureHeaders, s.requestLog)
 	r.GET("/healthz", func(c *gin.Context) { c.String(http.StatusOK, "ok\n") })
 	// 就绪检查：集群能对外服务了才返回 200（进程在不在看 /healthz）。
 	r.GET("/readyz", func(c *gin.Context) {
@@ -330,9 +334,9 @@ func (s *Server) requestLog(c *gin.Context) {
 	status := c.Writer.Status()
 	fields := []any{"method", c.Request.Method, "path", c.Request.URL.Path, "ip", clientIP(c), "status", status, "latency", time.Since(start)}
 	if status >= http.StatusInternalServerError {
-		s.log.Error("管理接口请求失败", fields...)
+		s.log.ErrorContext(c.Request.Context(), "管理接口请求失败", fields...)
 	} else if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
-		s.log.Info("管理接口请求", fields...)
+		s.log.InfoContext(c.Request.Context(), "管理接口请求", fields...)
 	}
 }
 

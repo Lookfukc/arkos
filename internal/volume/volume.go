@@ -15,6 +15,7 @@ package volume
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -80,6 +81,8 @@ type Store struct {
 	behind map[string]bool
 
 	client *http.Client
+	// scheme 是访问别的节点内部端口用的协议：UseTLS 之后是 https，之前是 http（测试里挂在普通的 HTTP 服务上）。
+	scheme string
 
 	// unreachable 记着最近连不上的节点地址和时间：读数据时把它们排到最后，一台刚掉的节点不会拖慢每一次读。
 	umu         sync.Mutex
@@ -90,6 +93,15 @@ type Store struct {
 
 // SetSelf 记下本机内部端口的地址。
 func (s *Store) SetSelf(addr string) { s.self = addr }
+
+// UseTLS 让发往别的节点的请求走 TLS：内部端口只收 TLS 连接。要在开始对外发请求之前调。
+func (s *Store) UseTLS(cfg *tls.Config) {
+	if cfg == nil {
+		return
+	}
+	s.scheme = "https"
+	s.client.Transport.(*http.Transport).TLSClientConfig = cfg
+}
 
 // Behind 说明本机这一份卷是不是缺了一段、在等整卷重新拷。
 func (s *Store) Behind(id string) bool {
@@ -179,7 +191,7 @@ func Open(dir, node string, log *slog.Logger, sign func(*http.Request), bad func
 		return nil, err
 	}
 	s := &Store{
-		dir: dir, node: node, log: log.With("component", "volume"), sign: sign, bad: bad,
+		dir: dir, node: node, log: log.With("component", "volume"), sign: sign, bad: bad, scheme: "http",
 		vols: map[string]*Vol{}, behind: map[string]bool{}, unreachable: map[string]time.Time{},
 		client: &http.Client{
 			Transport: &http.Transport{

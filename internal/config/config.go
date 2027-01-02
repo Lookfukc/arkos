@@ -44,6 +44,9 @@ type Config struct {
 	MinFreePercent int
 
 	PprofAddr string // 性能分析接口（Go pprof）的监听地址，排查性能问题时临时打开；空则不开
+
+	// MetricsAddr 是运行指标接口（/metrics，Prometheus 文本格式）的监听地址；空则不开。
+	MetricsAddr string
 }
 
 // defaultMinFreePercent 是磁盘剩余空间下限的默认值（百分比）。
@@ -82,6 +85,7 @@ func Load() (*Config, error) {
 		ClusterSecret: os.Getenv("ARKOS_CLUSTER_SECRET"),
 		Replicas:      0,
 		PprofAddr:     env("ARKOS_PPROF_ADDR", ""),
+		MetricsAddr:   env("ARKOS_METRICS_ADDRESS", ""),
 	}
 
 	var err error

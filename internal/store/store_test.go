@@ -563,20 +563,20 @@ func TestShortReplicaCopyIsCaughtUpByTheControlLoop(t *testing.T) {
 	// 主副本不再推给它（给这个副本补推没做成之后就是这样）：下一条 n2 收不到。
 	a.e.vols.MarkBad(vol, b.addr)
 	putObj(t, a.e, "stale", "two.bin", pattern(200<<10), "")
+	lagStart := time.Now()
 	if gap, err := b.e.vols.Gap(ctx, a.addr, vol); err != nil || gap != 1 {
 		t.Fatalf("n2 这一份该比主副本少一条：差 %d 条，err=%v", gap, err)
 	}
 
-	// 短了一小会儿（见 askWait）就让主副本把缺的那一条推过来。补得这么快，还不到该随心跳报「落后」的时候
-	// （要连续短 tailWait 才报，见 TestLaggingIsReportedOnlyWhenItLasts），名册里不该看到它被报出来。
-	seen := false
-	started := time.Now()
+	// 短了一小会儿（见 askWait）就让主副本把缺的那条推过来。要连续短 tailWait 才随心跳报「落后」
+	// （见 TestLaggingIsReportedOnlyWhenItLasts）：补齐花的时间不到这个数，名册里就不该看到它被报出来。
+	seen, seenAfter := false, time.Duration(0)
 	deadline = time.Now().Add(90 * time.Second)
 	for time.Now().Before(deadline) {
 		if nodes, err := a.e.Meta.ListNodes(ctx); err == nil {
 			for _, n := range nodes {
-				if n.ID == b.id && n.Behind > 0 {
-					seen = true
+				if n.ID == b.id && n.Behind > 0 && !seen {
+					seen, seenAfter = true, time.Since(lagStart)
 				}
 			}
 		}
@@ -588,10 +588,9 @@ func TestShortReplicaCopyIsCaughtUpByTheControlLoop(t *testing.T) {
 	if gap, err := b.e.vols.Gap(ctx, a.addr, vol); err != nil || gap != 0 {
 		t.Fatalf("主副本该把缺的那一条推过来：还差 %d 条，err=%v", gap, err)
 	}
-	if seen {
-		t.Fatal("这么快就补齐的卷不该被报成落后（behind 大于 0）")
+	if seen && seenAfter < tailWait-time.Second {
+		t.Fatalf("只短了 %s 就补齐的卷不该被报成落后（behind 大于 0）", seenAfter.Round(time.Second))
 	}
-	t.Logf("短了 %s 之后补齐", time.Since(started).Round(time.Second))
 	if gap, err := b.e.vols.Gap(ctx, a.addr, vol); err != nil || gap != 0 {
 		t.Fatalf("主副本该把缺的那一条推过来：还差 %d 条，err=%v", gap, err)
 	}

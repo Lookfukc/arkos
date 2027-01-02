@@ -266,7 +266,7 @@ func (e *Engine) volumeReplicas(ctx context.Context, vol string) ([]string, erro
 		if !known || id == e.id || n.Addr == "" {
 			continue
 		}
-		if alive(n) {
+		if e.alive(n) {
 			out = append(out, n.Addr)
 		} else {
 			late = append(late, n.Addr)

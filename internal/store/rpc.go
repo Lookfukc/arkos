@@ -367,13 +367,15 @@ func proposeRoot(ctx context.Context, e *Engine, op uint32, head any, ret any) e
 }
 
 // objectOp 提交一条对象分区的命令。命令落在哪个分区由桶决定。刚分裂过、手里的分区表还是旧的，
-// 状态机会回 ErrMoved：让缓存作废，等新的那一段转为可用，重新找分区再提交。
+// 状态机会回 ErrMoved：让缓存作废，等一小会儿重新找分区再提交；等了 movedWait 还是这样，
+// 就回 ErrSplitting（503），客户端稍后重试即可。
 func (e *Engine) objectOp(ctx context.Context, bid uint64, fn func(sid uint64) (model.Command, error)) (*model.Outcome, error) {
 	var (
-		out *model.Outcome
-		err error
+		out      *model.Outcome
+		err      error
+		deadline = time.Now().Add(e.movedWait)
 	)
-	for range 4 {
+	for {
 		var s model.Shard
 		if s, err = e.bucketShardWait(ctx, bid); err != nil {
 			return nil, err
@@ -385,12 +387,33 @@ func (e *Engine) objectOp(ctx context.Context, bid uint64, fn func(sid uint64) (
 		if e.withoutQuorum(ctx, shardID(s)) {
 			return nil, errNoQuorum
 		}
-		if out, err = e.m.Propose(ctx, shardID(s), cmd); !errors.Is(err, model.ErrMoved) {
+		if out, err = e.m.Propose(ctx, shardID(s), cmd); !movedResult(out, err) {
 			return out, err
 		}
 		e.forgetShards()
+		if err = e.waitForMove(ctx, deadline); err != nil {
+			return nil, err
+		}
 	}
-	return out, err
+}
+
+// movedResult 判断这一次提交是不是因为「归别的分区管了」没做成。状态机把它记在命令的结果里
+// （命令本身提交上了，只是什么都没改），转交和等主节点的过程里也可能直接回这个错误。
+func movedResult(out *model.Outcome, err error) bool {
+	return errors.Is(err, model.ErrMoved) || (out != nil && errors.Is(out.ToError(), model.ErrMoved))
+}
+
+// waitForMove 是状态机回「归别的分区管了」之后、重试之前的那一等：隔一小会儿，过了 deadline 还没轮到就回 ErrSplitting。
+func (e *Engine) waitForMove(ctx context.Context, deadline time.Time) error {
+	if time.Now().After(deadline) {
+		return model.ErrSplitting
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(50 * time.Millisecond):
+	}
+	return nil
 }
 
 // 常用的读参数。

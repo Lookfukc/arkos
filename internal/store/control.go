@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/Lookfukc/arkos/internal/model"
@@ -40,6 +42,10 @@ const (
 	maxVoters    = 3                // 一个分区最多几个有投票权的副本
 	// assembleWait 是刚起群时「等根分区的成员都上线再建第一个对象分区」最多等多久。
 	assembleWait = time.Minute
+	// 起来之后探别的节点：最多探多久（见 probePeers），每次连多久、连不上隔多久再连。
+	probeWindow  = 3 * time.Second
+	probeTimeout = time.Second
+	probeRetry   = 300 * time.Millisecond
 	// trafficKeepDays 是流量记录留多少天（见 tidyRoot）。
 	trafficKeepDays = 400
 	// shardRepairBudget 是一轮里补分区副本这件事总共最多花的时间，shardChangeBudget 是其中给一个分区的。
@@ -94,6 +100,7 @@ func (e *Engine) pass(ctx context.Context) {
 	if e.leaving.Load() && e.every("leaving-note", time.Hour) {
 		e.log.Warn("本机正在被移出集群：手上的数据挪到别的节点之后进程会退出")
 	}
+	e.probePeersOnce(ctx)
 	e.noteNodeChanges()
 	// 目标副本数：在别的节点上改过设置的、或者节点加减之后按节点数定的，都要在补副本之前对一遍（见 loadReplicas）。
 	e.loadReplicas(ctx)
@@ -152,6 +159,13 @@ func (e *Engine) beat(parent context.Context) {
 			}
 			return
 		}
+		if errors.Is(err, shard.ErrPeerKeyMismatch) {
+			// 对面节点的口令和本机不一样：TLS 握手就过不去。重试多少次结果都一样，第一回记、之后每十分钟记一次。
+			if e.every("join-secret", 10*time.Minute) {
+				e.log.Error("入群没连上：本机和要加入的集群口令（ARKOS_CLUSTER_SECRET）不一致，所有节点要写成同一个值", "err", err)
+			}
+			return
+		}
 		e.log.Debug("还没入群，下一拍再试", "err", err)
 		return
 	}
@@ -164,12 +178,74 @@ func (e *Engine) beat(parent context.Context) {
 	if err := e.heartbeat(ctx); err != nil {
 		e.log.Debug("心跳没记上", "err", err)
 	}
+	e.probePeersOnce(ctx)
+}
+
+// probePeersOnce 在本机这一次启动之后探一遍名册里的其它节点，只探一回。
+func (e *Engine) probePeersOnce(ctx context.Context) {
+	if time.Since(e.started) >= offlineAfter || !e.probeStarted.Swap(true) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, probeWindow)
+	defer cancel()
+	e.probePeers(ctx)
+}
+
+// probePeers 挨个探名册里心跳已经旧了的节点：连得上它的内部口就算在。各节点是陆续启动的，连不上就隔一会儿
+// 再连，探了一阵还是连不上才算不在。结果记进 reach，给 alive 用；之后的在线与否看心跳。
+func (e *Engine) probePeers(ctx context.Context) {
+	nodes, err := e.nodeTable(ctx)
+	if err != nil {
+		return
+	}
+	targets := make(map[string]string)
+	for _, n := range nodes {
+		if n.ID != e.id && n.Status == model.NodeOnline && time.Since(n.LastSeen) > offlineAfter {
+			targets[n.ID] = n.Addr
+		}
+	}
+	reach := probeAddrs(ctx, targets)
+	e.lmu.Lock()
+	e.reach = reach
+	e.probed = true
+	e.lmu.Unlock()
+}
+
+// probeAddrs 挨个连这些地址（节点名 → 内部地址），连得上的才算在。同时探；连不上就隔一会儿再连，
+// 到 ctx 结束还连不上才算不在。
+func probeAddrs(ctx context.Context, targets map[string]string) map[string]bool {
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	reach := make(map[string]bool, len(targets))
+	for id, addr := range targets {
+		wg.Add(1)
+		go func(addr, id string) {
+			defer wg.Done()
+			for {
+				if c, err := net.DialTimeout("tcp", addr, probeTimeout); err == nil {
+					c.Close()
+					mu.Lock()
+					reach[id] = true
+					mu.Unlock()
+					return
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(probeRetry):
+				}
+			}
+		}(addr, id)
+	}
+	wg.Wait()
+	return reach
 }
 
 // every 说明叫 name 的那件费事的事这一轮要不要做（每隔 interval 做一次）。
+// 心跳循环里也会问，所以它用自己的锁，不等控制循环。
 func (e *Engine) every(name string, interval time.Duration) bool {
-	e.cmu.Lock()
-	defer e.cmu.Unlock()
+	e.tickmu.Lock()
+	defer e.tickmu.Unlock()
 	if t, ok := e.tick[name]; ok && time.Since(t) < interval {
 		return false
 	}
@@ -734,7 +810,8 @@ func (e *Engine) replicaAddr(ctx context.Context, v model.Volume) string {
 	nodes, _ := e.nodeTable(ctx)
 	pick := func(id string) string {
 		// 正在被移出的节点也算：它手上的卷正是要拷走的那些。
-		if n := nodes[id]; id != e.id && (n.Status == model.NodeOnline || n.Status == model.NodeRemoving) && time.Since(n.LastSeen) <= offlineAfter {
+		if n := nodes[id]; id != e.id && ((n.Status == model.NodeOnline && e.alive(n)) ||
+			(n.Status == model.NodeRemoving && time.Since(n.LastSeen) <= offlineAfter)) {
 			return n.Addr
 		}
 		return ""
@@ -790,9 +867,15 @@ func (e *Engine) expireUploads(ctx context.Context) {
 
 func (e *Engine) leaderDuties(ctx context.Context) {
 	nodes, _ := e.nodeTable(ctx)
+	e.step("ensureFirstShard", func() { e.ensureFirstShard(ctx) })
+	e.step("tidyRoot", func() { e.tidyRoot(ctx) })
+	// 判离线、搬副本要看别的节点在不在线。本机刚起来、还没探过一遍的时候先不动（见 peersKnown）。
+	if !e.peersKnown() {
+		return
+	}
 	e.step("offline-sweep", func() {
 		for _, n := range nodes {
-			if n.Status == model.NodeOnline && time.Since(n.LastSeen) > offlineAfter {
+			if !e.alive(n) && n.Status == model.NodeOnline {
 				_ = proposeRoot(ctx, e, root.OpSetNodeStatus, root.NodeStatusHead{ID: n.ID, Status: model.NodeOffline}, nil)
 			}
 		}
@@ -1024,8 +1107,32 @@ func gone(n model.Node) bool {
 }
 
 // alive 说明一个节点此刻算不算在线：状态是在线，而且刚发过心跳。正在被移出集群的不算。
-func alive(n model.Node) bool {
-	return n.Status == model.NodeOnline && time.Since(n.LastSeen) <= offlineAfter
+//
+// 心跳是旧的（超过 offlineAfter）有两种情况：它真的停了；或者本机刚起来——名册里记的是停机之前的时间，
+// 各节点又是陆续启动的，它的第一拍心跳还没到。后一种情况下把它当离线，刚起来的集群会被当成坏了一半：
+// 根分区的主节点判它离线、封掉它的卷，几秒之后它「回来了」再改回去。所以本机起来之后先挨个探一遍
+// （见 probePeers），起来不满 offlineAfter、又探得到的，算在线。
+func (e *Engine) alive(n model.Node) bool {
+	if n.Status != model.NodeOnline {
+		return false
+	}
+	fresh := time.Since(n.LastSeen) <= offlineAfter
+	if fresh || time.Since(e.started) >= offlineAfter {
+		return fresh
+	}
+	e.lmu.Lock()
+	defer e.lmu.Unlock()
+	return e.reach[n.ID]
+}
+
+// peersKnown 说明本机对名册里的节点在不在线有没有把握：起来之后探过一遍，或者已经运行了 offlineAfter。
+func (e *Engine) peersKnown() bool {
+	if time.Since(e.started) >= offlineAfter {
+		return true
+	}
+	e.lmu.Lock()
+	defer e.lmu.Unlock()
+	return e.probed
 }
 
 func countOn(ids []string, on map[string]bool) int {
@@ -1190,7 +1297,7 @@ func (e *Engine) sealOrphanVolumes(ctx context.Context) {
 	}
 	nodes, _ := e.nodeTable(ctx)
 	for _, v := range vols {
-		if v.State != model.VolOpen || alive(nodes[v.Primary]) {
+		if v.State != model.VolOpen || e.alive(nodes[v.Primary]) {
 			continue
 		}
 		v.State, v.SealedAt = model.VolSealed, now()
@@ -1228,7 +1335,7 @@ func (e *Engine) repairVolumes(ctx context.Context, mineOnly bool) {
 		// 还在写、可主副本不在线的卷另有去处：上面已经把它封掉了，下一轮按封了口的卷处理。
 		switch v.State {
 		case model.VolOpen:
-			if !alive(nodes[v.Primary]) {
+			if !e.alive(nodes[v.Primary]) {
 				continue
 			}
 		case model.VolSealed:
@@ -1242,7 +1349,7 @@ func (e *Engine) repairVolumes(ctx context.Context, mineOnly bool) {
 		keep := make([]string, 0, len(v.Replicas))
 		for _, id := range v.Replicas {
 			broken := v.Primary == e.id && bad[v.ID] && slices.Contains(e.vols.BadReps(v.ID), nodes[id].Addr)
-			if alive(nodes[id]) && !broken {
+			if e.alive(nodes[id]) && !broken {
 				keep = append(keep, id)
 			}
 		}

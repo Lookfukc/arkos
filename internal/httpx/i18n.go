@@ -126,6 +126,7 @@ var enMessages = map[string]string{
 	"处理超时，请重试": "Timed out. Try again",
 	"集群现在选不出主节点，读写都暂时不可用：等停掉的节点回来后重试": "The cluster can't elect a leader right now, so reads and writes are unavailable until the stopped node comes back. Try again after that",
 	"集群还在启动，稍后重试":                "The cluster is still starting. Try again shortly",
+	"这个桶的数据正在换分区，稍后重试":           "This bucket is being moved to another shard. Try again shortly",
 	"本机磁盘剩余空间不足，暂停接收上传：清理出空间后重试": "The node is running out of disk space and refuses uploads: free some space and retry",
 }
 

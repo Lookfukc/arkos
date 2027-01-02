@@ -177,7 +177,9 @@ func Open(o Options) (m *Manager, err error) {
 	if m.inner == "" {
 		m.inner = net.JoinHostPort("127.0.0.1", port)
 	}
-	m.mux = newMuxStream(ln, o.Token)
+	if m.mux, err = newMuxStream(ln, o.Token); err != nil {
+		return nil, fmt.Errorf("内部端口 %s 生成不了证书: %w", o.Listen, err)
+	}
 	m.mux.unknown = o.UnknownShard
 	m.mux.start()
 	// Raft 库自己的日志接到本程序的日志上，级别按本程序的规矩换算（见 raftLogLevel）：
@@ -204,6 +206,7 @@ func Open(o Options) (m *Manager, err error) {
 		// 每个写请求都要转发一次，连接留少了就是不停地断开重连。
 		Transport: &http.Transport{
 			Proxy:                 nil,
+			TLSClientConfig:       m.mux.cli,
 			MaxIdleConns:          256,
 			MaxIdleConnsPerHost:   128,
 			IdleConnTimeout:       90 * time.Second,
@@ -213,6 +216,7 @@ func Open(o Options) (m *Manager, err error) {
 	// 卷读写用的客户端：请求体可能是边收边转发的流、响应可能是几百兆的数据，所以不能有总超时。
 	m.peer = &http.Client{Transport: &http.Transport{
 		Proxy:                 nil,
+		TLSClientConfig:       m.mux.cli,
 		MaxIdleConns:          64,
 		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       90 * time.Second,
@@ -908,7 +912,7 @@ func statusFor(err error) int {
 }
 
 func (m *Manager) post(ctx context.Context, addr, path string, body []byte, hops int, out any) (int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+path, bytes.NewReader(body))
 	if err != nil {
 		return 0, err
 	}
@@ -922,7 +926,7 @@ func (m *Manager) post(ctx context.Context, addr, path string, body []byte, hops
 }
 
 func (m *Manager) get(ctx context.Context, addr, path string, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+path, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+addr+path, nil)
 	if err != nil {
 		return err
 	}

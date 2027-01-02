@@ -110,12 +110,31 @@ func (e *Engine) mayReference(ctx context.Context, runs []model.Run) error {
 		return err
 	}
 	for _, r := range runs {
-		v, ok := vols[r.Vol]
+		v, ok, err := e.volumeNow(ctx, r.Vol, vols)
+		if err != nil {
+			return err
+		}
 		if !ok || (v.State != model.VolOpen && v.State != model.VolSealed) {
+			e.log.Warn("数据所在的卷不能登记新的引用", "vol", r.Vol, "state", v.State, "known", ok)
 			return fmt.Errorf("%w: 数据所在的卷正在清理", ErrUnavailable)
 		}
 	}
 	return nil
+}
+
+// volumeNow 查一个卷此刻的状态。手里的卷表里没有它的时候先重新读一遍再下结论：别的节点刚建的卷
+// （比如最后一片刚传完就来合并，这一片落在别的节点新建的卷里）还没进本机缓存的那一份。
+func (e *Engine) volumeNow(ctx context.Context, id string, cached map[string]model.Volume) (model.Volume, bool, error) {
+	if v, ok := cached[id]; ok {
+		return v, true, nil
+	}
+	e.forgetVolumes()
+	fresh, err := e.fencedVolumes(ctx)
+	if err != nil {
+		return model.Volume{}, false, err
+	}
+	v, ok := fresh[id]
+	return v, ok, nil
 }
 
 // settle 等 d 这么久，已经等够了就不等。等到头返回 true，ctx 先结束了返回 false。

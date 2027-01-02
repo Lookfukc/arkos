@@ -99,7 +99,7 @@ func (c *countingReader) Read(p []byte) (int, error) {
 // pushStream 把一串记录（记录头 + 数据，一条接一条）整个推给一个副本，一次请求。
 // body 读出来正好 length 个字节。副本回 409 说明它比这一串的头一条少了几条。
 func (s *Store) pushStream(ctx context.Context, addr, vol string, body io.Reader, length int64) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/v1/vol/"+vol+"/append", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.scheme+"://"+addr+"/v1/vol/"+vol+"/append", nil)
 	if err != nil {
 		return err
 	}
@@ -226,7 +226,7 @@ func (s *Store) Read(ctx context.Context, run model.Run, others []string) ([]byt
 		}
 	}
 	for _, addr := range s.readOrder(others) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/v1/vol/"+run.Vol+"/read?off="+strconv.FormatInt(run.Off, 10)+"&len="+strconv.FormatInt(run.Len, 10), nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.scheme+"://"+addr+"/v1/vol/"+run.Vol+"/read?off="+strconv.FormatInt(run.Off, 10)+"&len="+strconv.FormatInt(run.Len, 10), nil)
 		if err != nil {
 			return nil, err
 		}
@@ -341,7 +341,7 @@ func (s *Store) Void(vol string, runs []model.Run) error {
 // SendVoid 让别的节点把它们那份里的这些数据作废。对方收不到就算了（它那边核对存活时会发现）。
 func (s *Store) SendVoid(ctx context.Context, addr, vol string, runs []model.Run) error {
 	body, _ := json.Marshal(runs)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/v1/vol/"+vol+"/void", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.scheme+"://"+addr+"/v1/vol/"+vol+"/void", bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -750,7 +750,7 @@ func (s *Store) CatchUp(ctx context.Context, addr, vol string) error {
 
 // stat 问 addr 上这个卷已经有了几条。
 func (s *Store) stat(ctx context.Context, addr, vol string) (uint64, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/v1/vol/"+vol+"/stat", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.scheme+"://"+addr+"/v1/vol/"+vol+"/stat", nil)
 	if err != nil {
 		return 0, err
 	}
@@ -799,7 +799,7 @@ func (s *Store) copyWhole(ctx context.Context, addr, vol string) error {
 			}
 		}()
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/v1/vol/"+vol+"/copy", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.scheme+"://"+addr+"/v1/vol/"+vol+"/copy", nil)
 	if err != nil {
 		return err
 	}
@@ -863,7 +863,7 @@ func (s *Store) copyWhole(ctx context.Context, addr, vol string) error {
 // caught 告诉 addr：本机的卷 vol 已经跟到第 n 条了。
 func (s *Store) caught(ctx context.Context, addr, vol string, n uint64) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		"http://"+addr+"/v1/vol/"+vol+"/caught?n="+strconv.FormatUint(n, 10)+"&who="+s.self, nil)
+		s.scheme+"://"+addr+"/v1/vol/"+vol+"/caught?n="+strconv.FormatUint(n, 10)+"&who="+s.self, nil)
 	if err != nil {
 		return err
 	}

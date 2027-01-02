@@ -183,3 +183,55 @@ func TestCompactionSettlesBeforeTheLastCount(t *testing.T) {
 	_, got := readObj(t, n.e, "trash", "keep.bin")
 	same(t, "留下来的对象", got, keep)
 }
+
+// 别的节点刚建了卷、马上有写入要引用这个卷里的数据（合并分片）：本机手里缓存的卷表里还没有它。
+// 这时要重新读一遍卷表再下结论，不能直接回「卷正在清理」。
+func TestAPartInAVolumeAnotherNodeJustCreatedCanBeCompleted(t *testing.T) {
+	n1 := startNode(t, "n1", "", 2)
+	n2 := startNode(t, "n2", n1.addr, 2)
+	waitCluster(t, n1, 2)
+	objectShardReady(t, n1.e)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	mkBucket(t, n1.e, "books")
+	const size = 200 << 10
+
+	// 本机先读过一份卷表：这时 n2 还没有建任何卷。
+	if _, err := n1.e.fencedVolumes(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// n2 开始一次分片上传、传一片：这一片落在 n2 新建的卷里。
+	id, err := n2.e.NewMultipartUpload(ctx, "books", "movie.bin", "video/x-test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := pattern(size)
+	if _, err := n2.e.PutPart(ctx, id, 1, bytes.NewReader(data), size, nil); err != nil {
+		t.Fatal(err)
+	}
+	u, err := n1.e.Meta.GetUpload(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, runs, err := n1.e.Meta.ListParts(ctx, u)
+	if err != nil || len(runs) == 0 {
+		t.Fatalf("读 n2 传的分片：数据段=%v，错误=%v", runs, err)
+	}
+	// 本机手里的卷表是 n2 建卷之前读的，而且按时间看还很新（还在缓存有效期内）：
+	// 别的节点建卷的同一刻，本机刚好读完一遍。正常读到的一份里不会有 n2 新建的那个卷，这里手工摆出这个状态。
+	n1.e.tabmu.Lock()
+	if _, cached := n1.e.tab[runs[0].Vol]; cached {
+		n1.e.tabmu.Unlock()
+		t.Fatal("测试的前提不成立：本机缓存的卷表里已经有这个卷了")
+	}
+	n1.e.tabAt = time.Now()
+	n1.e.tabmu.Unlock()
+
+	// 在本机合并：合并出来的对象要引用那个卷里的数据段。
+	if _, err := n1.e.CompleteMultipartUpload(ctx, id, []int{1}); err != nil {
+		t.Fatalf("引用别的节点刚建的卷里的数据被拒了：%v", err)
+	}
+	_, got := readObj(t, n1.e, "books", "movie.bin")
+	same(t, "合并出来的对象", got, data)
+}

@@ -69,6 +69,8 @@ func storeError(err error) *httpx.Error {
 		return httpx.NewError(http.StatusServiceUnavailable, "集群现在选不出主节点，读写都暂时不可用：等停掉的节点回来后重试")
 	case errors.Is(err, store.ErrNotReady):
 		return httpx.NewError(http.StatusServiceUnavailable, "集群还在启动，稍后重试")
+	case errors.Is(err, store.ErrSplitting):
+		return httpx.NewError(http.StatusServiceUnavailable, "这个桶的数据正在换分区，稍后重试")
 	}
 	return httpx.NewError(http.StatusInternalServerError, "服务内部错误")
 }

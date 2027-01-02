@@ -3,6 +3,7 @@ package shard
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -59,13 +60,16 @@ func (m *Manager) Bootstrap(id uint64, servers []Peer) error {
 // Sign 给一个发往别的节点（或本机内部端口）的请求带上内部鉴权。
 func (m *Manager) Sign(req *http.Request) { req.Header.Set("Authorization", "Bearer "+m.token) }
 
-// PeerClient 给出和别的节点通信用的 HTTP 客户端：不走系统代理、没有总超时。
+// PeerClient 给出和别的节点通信用的 HTTP 客户端：走内部端口的 TLS，不走系统代理、没有总超时。
 // 卷的大块读写要用它：m.client 带 15 秒总超时，是给元数据的小请求用的。
 func (m *Manager) PeerClient() *http.Client { return m.peer }
 
+// TLSClientConfig 给出往别的节点的内部端口拨号时用的 TLS 配置（地址一律写 https://host:port）。
+func (m *Manager) TLSClientConfig() *tls.Config { return m.mux.cli }
+
 // Request 往一个节点的内部端口发一次请求，把响应整个读回来。不是 200 时把对方给的原因放进错误里。
 func (m *Manager) Request(ctx context.Context, addr, method, path string, body []byte) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, method, "http://"+addr+path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, "https://"+addr+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -88,7 +92,7 @@ func (m *Manager) Request(ctx context.Context, addr, method, path string, body [
 // Open 往一个节点的内部端口发一次请求，响应体由调用方自己读、自己关。
 // 上传数据时请求体可以是一个流（边收边转发），所以不用带缓冲的客户端，也没有总超时。
 func (m *Manager) Open(ctx context.Context, addr, path string, body io.Reader, contentType string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+path, body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+path, body)
 	if err != nil {
 		return nil, err
 	}

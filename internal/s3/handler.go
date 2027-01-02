@@ -18,6 +18,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Lookfukc/arkos/internal/logging"
+	"github.com/Lookfukc/arkos/internal/metrics"
 	"github.com/Lookfukc/arkos/internal/store"
 )
 
@@ -41,7 +43,13 @@ type Handler struct {
 	// 没配时按请求推断协议，trustProxy 为真才相信反向代理传来的 X-Forwarded-Proto。
 	publicURL  string
 	trustProxy bool
+
+	// meter 非空时记每个请求的个数、耗时和收发字节（/metrics）。
+	meter *metrics.HTTP
 }
+
+// SetMeter 登记请求指标的记录器。要在开始提供服务前调用。
+func (h *Handler) SetMeter(m *metrics.HTTP) { h.meter = m }
 
 // New 建一个 S3 数据口。corsOrigins 为空时不发任何跨域许可头。
 func New(e *store.Engine, region string, corsOrigins []string, log *slog.Logger) *Handler {
@@ -141,13 +149,28 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.preflight(rw, r)
 		return
 	}
+	// 请求号记进 ctx：这个请求里用 ctx 记的日志都带上它。
+	r = r.WithContext(logging.WithRequestID(r.Context(), id))
 	c := &s3Req{id: id, q: url.Values{}, op: "unknown"}
+	if h.meter != nil {
+		defer func() {
+			status := rw.status
+			if status == 0 {
+				status = http.StatusOK
+			}
+			var ingress int64
+			if r.ContentLength > 0 {
+				ingress = r.ContentLength
+			}
+			h.meter.Observe("s3", c.op, status, time.Since(t0), ingress, rw.bytes)
+		}()
+	}
 	defer func() {
 		if rec := recover(); rec != nil {
 			if rec == http.ErrAbortHandler {
 				panic(rec) // 响应写到一半主动掐断，交给 net/http 处理
 			}
-			h.log.Error("S3 请求处理时出错", "op", c.op, "bucket", c.bucket, "key", c.key, "panic", fmt.Sprint(rec), "stack", string(debug.Stack()))
+			h.log.ErrorContext(r.Context(), "S3 请求处理时出错", "op", c.op, "bucket", c.bucket, "key", c.key, "panic", fmt.Sprint(rec), "stack", string(debug.Stack()))
 			if !rw.sent {
 				h.writeError(rw, r, c, errors.New("panic"))
 			}
@@ -155,7 +178,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// 平时一个请求几毫秒到几十毫秒。超过 limit 的一定要留下记录，带上「对齐元数据」和「处理」两段各用了多久——
 		// 排查卡顿先看它落在哪一段。下载大文件花多久取决于对方收得多快，不在这里管。
 		if d := time.Since(t0); d > limit && !(r.Method == http.MethodGet && c.op == "GetObject") {
-			h.log.Warn("S3 请求很慢", "op", c.op, "method", r.Method, "bucket", c.bucket, "key", c.key,
+			h.log.WarnContext(r.Context(), "S3 请求很慢", "op", c.op, "method", r.Method, "bucket", c.bucket, "key", c.key,
 				"ms", d.Milliseconds(), "barrierMs", barrierMs, "handlerMs", handlerMs)
 		}
 	}()
@@ -463,7 +486,7 @@ func (h *Handler) writeError(w *respWriter, r *http.Request, c *s3Req, err error
 			// 压测收工那一刻客户端会掐断所有在途请求，按错误记的话每次都有几百条。
 			h.log.Debug("S3 请求没做完，客户端已断开", "op", c.op, "bucket", c.bucket, "key", c.key, "err", err)
 		} else {
-			h.log.Error("S3 请求失败", "op", c.op, "bucket", c.bucket, "key", c.key, "err", err)
+			h.log.ErrorContext(r.Context(), "S3 请求失败", "op", c.op, "bucket", c.bucket, "key", c.key, "err", err)
 		}
 	}
 	if w.sent {

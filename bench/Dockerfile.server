@@ -1,5 +1,6 @@
 # 压测用的服务端镜像：不重新编译，直接装进 build.ps1 交叉编译好的 Linux 二进制。
-# 运行布局和仓库根目录的 Dockerfile 保持一致（运行账号、数据目录、临时目录）。
+# 运行布局和仓库根目录的 Dockerfile 保持一致（运行账号、数据目录、临时目录、管理口监听地址、健康检查）。
+# bench\restore-drill.ps1 用这个镜像演练备份恢复，镜像要和发布出去的行为一样。
 FROM scratch
 COPY --chmod=0755 arkos /arkos
 COPY --chown=1000:1000 data /data
@@ -7,6 +8,10 @@ COPY --chown=1000:1000 tmp /tmp
 USER 1000:1000
 ENV ARKOS_DATA_DIR=/data
 ENV SQLITE_TMPDIR=/tmp
+# 管理口在二进制里默认只监听回环地址，容器里回环地址外面映射不到，所以改成监听容器的所有网卡。
+ENV ARKOS_CONSOLE_ADDRESS=:9001
 VOLUME /data
-EXPOSE 9000 9001
+EXPOSE 9000 9001 9002
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["/arkos", "healthcheck"]
 ENTRYPOINT ["/arkos"]

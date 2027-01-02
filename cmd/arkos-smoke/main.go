@@ -49,6 +49,7 @@ func main() {
 		label     = flag.String("label", "phase", "这个阶段的名字")
 		report    = flag.String("report", "", "把输出另存一份到这个文件")
 		verify    = flag.Bool("verify-only", false, "只按清单核对，不写新数据")
+		gone      = flag.Bool("expect-missing", false, "和 -verify-only 一起用：清单里的对象应当已经不在了，不在算对，还在的内容要完好")
 		cleanup   = flag.Bool("cleanup", false, "核对完把清单里的存储桶和密钥删掉")
 		limit     = flag.Int("limit", 0, "核对清单里的前 N 个对象就停（0 表示全部）")
 		probe     = flag.Bool("probe", false, "只量每个节点上列存储桶、HEAD、GET 各要多久，不做功能检查")
@@ -73,7 +74,8 @@ func main() {
 	s := &smoke{
 		out: out, data: split(*endpoints), admin: split(*admin), user: *user, pass: *password,
 		region: *region, label: *label, verifyOnly: *verify, limit: *limit, probe: *probe, quick: *quick, burst: *burst, known: map[string][]byte{},
-		rng: mrand.New(mrand.NewSource(time.Now().UnixNano())),
+		expectMissing: *gone,
+		rng:           mrand.New(mrand.NewSource(time.Now().UnixNano())),
 		// 不走系统代理：集群就在本机。
 		client: &http.Client{Timeout: 2 * time.Minute, Transport: &http.Transport{Proxy: nil, MaxIdleConnsPerHost: 32}},
 	}
@@ -178,29 +180,30 @@ func (m *manifest) save() {
 // ---- 主流程 ----
 
 type smoke struct {
-	out          io.Writer
-	data         []string
-	admin        []string
-	user, pass   string
-	region       string
-	token        string
-	adminBase    string
-	ak, sk       string
-	bucket       string
-	m            *manifest
-	label        string
-	verifyOnly   bool
-	limit        int
-	probe        bool
-	quick        bool // 只做并发检查
-	burst        int  // 并发检查里每个线程写多少个
-	client       *http.Client
-	seq          atomic.Int64
-	rng          *mrand.Rand
-	rngMu        sync.Mutex
-	mu           sync.Mutex
-	npass, nfail int
-	known        map[string][]byte // 这个阶段写进去的内容：核对和复制时拿它比
+	out           io.Writer
+	data          []string
+	admin         []string
+	user, pass    string
+	region        string
+	token         string
+	adminBase     string
+	ak, sk        string
+	bucket        string
+	m             *manifest
+	label         string
+	verifyOnly    bool
+	expectMissing bool // 清单里的对象应当已经不在了（从备份恢复之后核对备份之后写的那一批）
+	limit         int
+	probe         bool
+	quick         bool // 只做并发检查
+	burst         int  // 并发检查里每个线程写多少个
+	client        *http.Client
+	seq           atomic.Int64
+	rng           *mrand.Rand
+	rngMu         sync.Mutex
+	mu            sync.Mutex
+	npass, nfail  int
+	known         map[string][]byte // 这个阶段写进去的内容：核对和复制时拿它比
 }
 
 func (s *smoke) run() error {
@@ -512,6 +515,7 @@ func (s *smoke) verifyManifest() {
 	for i := range s.data {
 		var bad, slow []string
 		var total time.Duration
+		gone := 0
 		for _, o := range list {
 			t0 := time.Now()
 			st, h, body, err := s.call(i, http.MethodHead, o.Bucket, o.Key, nil, nil, nil)
@@ -523,12 +527,21 @@ func (s *smoke) verifyManifest() {
 			if head > time.Second || get > time.Second {
 				slow = append(slow, fmt.Sprintf("%s/%s: HEAD %s, GET %s", o.Bucket, o.Key, head.Round(time.Millisecond), get.Round(time.Millisecond)))
 			}
+			if s.expectMissing && err == nil && st == http.StatusNotFound {
+				gone++
+				continue
+			}
 			if err != nil || st != 200 || sha256Hex(body) != o.SHA256 {
 				bad = append(bad, fmt.Sprintf("%s/%s: GET %v %s", o.Bucket, o.Key, err, brief(st, h, body)))
 			}
 		}
-		s.check("manifest."+host(s.data[i]), len(bad) == 0, "checked %d objects in %s, mismatched %d, requests over 1s %d",
-			len(list), total.Round(time.Millisecond), len(bad), len(slow))
+		if s.expectMissing {
+			s.check("manifest."+host(s.data[i]), len(bad) == 0, "checked %d objects in %s, gone %d, still present %d, unreadable %d, requests over 1s %d",
+				len(list), total.Round(time.Millisecond), gone, len(list)-gone-len(bad), len(bad), len(slow))
+		} else {
+			s.check("manifest."+host(s.data[i]), len(bad) == 0, "checked %d objects in %s, mismatched %d, requests over 1s %d",
+				len(list), total.Round(time.Millisecond), len(bad), len(slow))
+		}
 		for n, b := range bad {
 			if n == 5 {
 				fmt.Fprintln(s.out, "INFO   ...")

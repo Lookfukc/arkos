@@ -83,6 +83,8 @@ type Engine struct {
 	// diskLow 记着本机此刻是不是正处在「空间不足、拒写」的状态，只在状态变化的那一刻记日志。
 	minFree int
 	diskLow atomic.Bool
+	// movedWait 是状态机回「归别的分区管了」之后最多重试多久；超过就回 ErrSplitting。打开之后不再变。
+	movedWait time.Duration
 	// diskStat 取数据目录所在盘的容量和剩余空间；打开之后不再变。
 	diskStat func(path string) (total, free int64, err error)
 
@@ -134,8 +136,9 @@ type Engine struct {
 	// started 是本机这一次启动的时刻。
 	started time.Time
 	// tick 记着几件不用每轮做的事（放弃过期的上传、压实、分裂……）上一次是什么时候做的。
-	cmu  sync.Mutex
-	tick map[string]time.Time
+	// 归 tickmu 管：心跳循环里也会问它（见 beat），不能去等控制循环的锁。
+	tickmu sync.Mutex
+	tick   map[string]time.Time
 	// lag 记着哪些卷本机这一份比主副本短、是从什么时候看到的（见 checkTail）。归 lmu 管：
 	// 心跳要读它，不能跟着控制循环的其它状态一起被锁住。
 	lmu      sync.Mutex
@@ -153,6 +156,14 @@ type Engine struct {
 	fresh map[string]bool
 	// seen 是上一轮名册里各节点的状态（离线、回来要记日志，见 noteNodeChanges）。归 cmu 管。
 	seen map[string]string
+	// reach 记着本机起来的时候挨个探名册里的节点，哪些连得上（见 probePeers）；probed 说明探完了。
+	// 归 lmu 管：是心跳循环写的。probeStarted 保证只探一回，它自己是原子的。
+	reach        map[string]bool
+	probed       bool
+	probeStarted atomic.Bool
+	// cmu 管控制循环自己的那几样（measured、fresh、seen、left、copying）。心跳循环不去拿它：
+	// 控制循环被一件慢事卡住的时候，心跳还要照常发出去。
+	cmu sync.Mutex
 	// left 记着哪些卷的名单里已经没有本机、是从什么时候看到的（留一会儿再删本机那一份，见 localDuties）。
 	// copying 是此刻正在后台拷的卷（一个卷同时只拷一份）。都归 cmu 管。
 	left    map[string]time.Time
@@ -248,7 +259,7 @@ func Open(dir string, o Options, log *slog.Logger) (*Engine, error) {
 		peerAddrs: map[string]string{},
 		voidq:     make(chan []model.Run, 1024), seals: map[string]bool{}, idx: map[string]*os.File{},
 		inflight: map[string]int{}, badv: map[string]bool{}, started: time.Now(),
-		removed: make(chan struct{}), diskStat: diskStats,
+		removed: make(chan struct{}), diskStat: diskStats, movedWait: waitShard,
 	}
 	if o.DiskStats != nil {
 		e.diskStat = o.DiskStats
@@ -291,6 +302,8 @@ func Open(dir string, o Options, log *slog.Logger) (*Engine, error) {
 		ResolveNode:  e.resolveNode,
 		UnknownShard: func() { e.poke() }, // 别的节点给本机还没打开的分区发来了连接：马上去看名单
 		Routes: func(m *shard.Manager) {
+			// 内部端口只收 TLS 连接：卷发给别的节点的请求也要走 TLS。这时还没有对外发过请求。
+			e.vols.UseTLS(m.TLSClientConfig())
 			e.vols.Register(m.Handle)
 			m.Handle("POST /v1/store/read", e.handleRead)
 			m.Handle("POST /v1/store/join", e.handleJoin)

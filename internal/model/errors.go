@@ -42,6 +42,8 @@ var (
 	ErrQuotaExceeded         = s3Error(http.StatusForbidden, "QuotaExceeded", "Bucket storage quota exceeded")
 	// ErrDiskLow：这台节点的磁盘剩余空间低于下限，新写入被拒绝，清理出空间后恢复。
 	ErrDiskLow = s3Error(http.StatusInsufficientStorage, "InsufficientStorage", "The node is running out of disk space; uploads are refused until space is freed")
+	// ErrSplitting：这个桶的数据正在换分区（分区正在分裂），这一下没有做成，稍后重试即可。
+	ErrSplitting = s3Error(http.StatusServiceUnavailable, "SlowDown", "The bucket is being moved to another shard; retry shortly")
 )
 
 // S3Error 是带 HTTP 状态的接口错误。

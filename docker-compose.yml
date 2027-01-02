@@ -18,6 +18,8 @@ services:
       - "9000:9000"
       # 管理口（控制台），只绑本机。要开放给局域网或公网时改成 "9001:9001"，前面加 HTTPS
       - "127.0.0.1:9001:9001"
+      # 运行指标口，设了 ARKOS_METRICS_ADDRESS 才有用；只让监控系统连
+      # - "127.0.0.1:9099:9099"
     environment:
       TZ: Asia/Shanghai
       # 数据口的对外地址，预签名链接以它开头；留空时按请求里的地址推断。
@@ -28,6 +30,8 @@ services:
       # 首个管理员的登录名和密码。密码留空则随机生成，打在启动日志里（docker logs arkos）
       ARKOS_ADMIN_USER: admin
       ARKOS_ADMIN_PASSWORD: ""
+      # 运行指标的监听地址（Prometheus 文本格式），不设则不开。开了要同时放开下面的端口映射，只让监控系统连
+      # ARKOS_METRICS_ADDRESS: ":9099"
     volumes:
       # 数据目录。要放到指定目录就换成绑定挂载，目录对 UID 1000 可写：
       #   - ./data:/data

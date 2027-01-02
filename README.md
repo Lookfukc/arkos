@@ -81,6 +81,8 @@ services:
       - "9000:9000"
       # 管理口（控制台），只绑本机。要开放给局域网或公网时改成 "9001:9001"，前面加 HTTPS
       - "127.0.0.1:9001:9001"
+      # 运行指标口，设了 ARKOS_METRICS_ADDRESS 才有用；只让监控系统连
+      # - "127.0.0.1:9099:9099"
     environment:
       TZ: Asia/Shanghai
       # 数据口的对外地址，预签名链接以它开头；留空时按请求里的地址推断。
@@ -91,6 +93,8 @@ services:
       # 首个管理员的登录名和密码。密码留空则随机生成，打在启动日志里（docker logs arkos）
       ARKOS_ADMIN_USER: admin
       ARKOS_ADMIN_PASSWORD: ""
+      # 运行指标的监听地址（Prometheus 文本格式），不设则不开。开了要同时放开下面的端口映射，只让监控系统连
+      # ARKOS_METRICS_ADDRESS: ":9099"
     volumes:
       # 数据目录。要放到指定目录就换成绑定挂载，目录对 UID 1000 可写：
       #   - ./data:/data
@@ -202,6 +206,34 @@ S3Client s3 = S3Client.builder()
 - **数字只算看得到的。** 普通用户看到的只统计他有权限查看的桶；超级管理员看全站。
 - **数字从哪里来。** 上传流量、下载流量和请求数按小时累计；按存储桶、按操作的明细是每个请求记一笔，再按时间段汇总出来的。
 
+## 运行指标
+
+设了 `ARKOS_METRICS_ADDRESS` 之后，arkos 在这个地址上多开一个口，`/metrics` 给出 Prometheus 文本格式的运行指标，给监控系统抓取用；别的路径都是 404。
+
+```yaml
+# prometheus.yml
+scrape_configs:
+  - job_name: arkos
+    static_configs:
+      - targets: ["10.0.0.11:9099"]
+```
+
+| 指标 | 含义 |
+|---|---|
+| `arkos_http_requests_total{port,op,code}` | 处理过的请求数：`port` 是 `s3`（数据口）或 `admin`（管理口），`op` 是操作名（数据口如 `GetObject`、`PutObject`；管理口是 `api` 或 `console`），`code` 是状态码 |
+| `arkos_s3_request_duration_seconds`、`arkos_admin_request_duration_seconds` | 请求耗时的分布（秒） |
+| `arkos_s3_request_bytes_total`、`arkos_s3_response_bytes_total`、`arkos_admin_request_bytes_total`、`arkos_admin_response_bytes_total` | 两个口收到的和发出的字节数 |
+| `arkos_cluster_ready` | 1 表示本节点此刻能接请求（根分区有主节点、本机追上了日志），0 表示不能 |
+| `arkos_cluster_nodes`、`arkos_cluster_nodes_online` | 名册里的节点数、其中在线的节点数 |
+| `arkos_cluster_shards`、`arkos_cluster_shards_under_replicated`、`arkos_cluster_shards_unavailable` | 元数据分区数、副本不够的分区数、没有主节点的分区数 |
+| `arkos_cluster_volumes`、`arkos_cluster_volumes_under_replicated`、`arkos_cluster_volumes_unavailable`、`arkos_cluster_volumes_behind` | 数据卷数、副本不够的卷数、没有主副本的卷数、本机这一份落后的卷数 |
+| `arkos_node_disk_capacity_bytes`、`arkos_node_disk_free_bytes` | 本节点数据目录所在磁盘的总容量和剩余空间 |
+| `arkos_node_disk_low` | 1 表示本节点因为磁盘剩余空间低于 `ARKOS_MIN_FREE_PERCENT` 正在拒绝写入 |
+| `arkos_uptime_seconds`、`arkos_build_info{version}` | 启动了多少秒；`version` 是 arkos 的版本号 |
+| `go_goroutines`、`go_memstats_alloc_bytes`、`go_memstats_sys_bytes`、`go_gc_runs_total` | 进程自己的情况：协程数、内存占用、垃圾回收次数 |
+
+日志里每个请求都可以带一个请求号，文本格式里是 `req=…`，JSON 格式里是 `"req"`：数据口和管理口的响应头 `x-amz-request-id` / `X-Request-Id` 里是同一个号，管理口的请求可以在 `X-Request-Id` 里自己带一个（8–64 位字母、数字、`.`、`_`、`-`），日志和响应头沿用这个号，排查问题时按它把一次请求在网关、应用和 arkos 三处的日志串起来。
+
 ## 配置
 
 全部通过环境变量配置，没有配置文件。用 Docker 时写在 `docker run -e` 或 compose 的 `environment` 里。
@@ -220,6 +252,7 @@ S3Client s3 = S3Client.builder()
 | `ARKOS_REFRESH_TOKEN_TTL` | `168h` | 会话的有效期，不能短于访问令牌 |
 | `ARKOS_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
 | `ARKOS_LOG_FORMAT` | `text` | `text` / `json` |
+| `ARKOS_METRICS_ADDRESS` | 空（不开） | 运行指标的监听地址，Prometheus 文本格式，如 `127.0.0.1:9099`。这个口不带登录，只让监控系统连 |
 | `ARKOS_CORS_ORIGINS` | `*` | 数据口允许跨域的来源，逗号分隔 |
 | `ARKOS_TRUST_PROXY` | `false` | 放在反向代理后面时设为 `true`：日志和登录记录里才能拿到真实的客户端地址，没填 `ARKOS_PUBLIC_URL` 时也靠它认出 HTTPS。打开后要保证外部无法绕过代理直连 arkos |
 | `ARKOS_ENGINE_MEMTABLE_MB` | `64` | 元数据引擎在内存里攒写入的缓冲区大小（MB），可设 8–2048。数据量和并发都很大、写入偏慢时可以调大，代价是占用更多内存 |
@@ -230,7 +263,7 @@ S3Client s3 = S3Client.builder()
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `ARKOS_NODE_ID` | 主机名 | 节点名。多节点时每个节点都要设，并且互不相同 |
-| `ARKOS_INTERNAL_ADDR` | `127.0.0.1:9002` | 节点之间通信的内部端口（Raft、数据卷复制、心跳）。多节点时设成 `:9002`，只让节点之间互通，不要对外暴露 |
+| `ARKOS_INTERNAL_ADDR` | `127.0.0.1:9002` | 节点之间通信的内部端口（Raft、数据卷复制、心跳），连接走 TLS。多节点时设成 `:9002`，只让节点之间互通，不要对外暴露 |
 | `ARKOS_ADVERTISE_ADDR` | 自动探测 | 告诉其它节点「我的内部地址」。容器里填容器名，如 `arkos2:9002` |
 | `ARKOS_PEERS` | 空 | 第一次同时启动多台时用，写成 `n1=host1:9002,n2=host2:9002,n3=host3:9002`，每个节点写同一份列表 |
 | `ARKOS_JOIN` | 空 | 往已经有数据的集群里加一台时用，填任意一个现有节点的内部地址。和 `ARKOS_PEERS` 只能设一个 |
@@ -256,7 +289,7 @@ S3Client s3 = S3Client.builder()
 
 单机时这一个目录就是全部数据。多节点时每个节点各有一个自己的数据目录：元数据按「桶 + 对象名」分成若干分区，每个分区在几个节点上各有一份；数据卷也按副本数（见 `ARKOS_REPLICAS`）存在不同的节点上。
 
-备份时先停掉容器，把整个目录拷走，再启动；多节点时所有节点一起停、一起拷、一起恢复。不要在运行时拷贝。单机的数据目录可以整个拷到别的机器上，指定 `ARKOS_DATA_DIR` 启动。
+备份和恢复的做法见[操作介绍 12.6「备份」](docs/guide.md#126-备份)：单机拷走整个数据目录；多节点时各台一起停掉再备份，恢复时把备份放到一台、其余的清空后一起启动。不要在运行时拷贝。单机的数据目录可以整个拷到别的机器上，指定 `ARKOS_DATA_DIR` 启动。
 
 被移出集群的节点留下的数据目录不能再用来启动 arkos，启动时会报错退出。里面的数据已经清掉，目录里留有一个名为 `removed` 的标记文件。
 
@@ -271,9 +304,10 @@ S3Client s3 = S3Client.builder()
 - **按 1 台或 3 台起步，不要停在 2 台。** 前 3 个节点有投票权，之后加的节点没有投票权（照样存数据、照样服务请求）。两台没有容错：任何一台停了（或者两台之间断了），剩下的那一台读写都不可用，控制台也打不开，请求返回 503，要等它回来；已经写进去的数据不会丢。加上第二台之后尽快加第三台。
 - **副本数可以调。** 存几份在控制台「集群节点」页改（1–3），改完后台逐步补齐或删掉多余的；不要超过节点数。
 - **加一台**：新节点用空的数据目录，设 `ARKOS_JOIN`（任意一个现有节点的内部地址）、自己的 `ARKOS_NODE_ID` 和同一个 `ARKOS_CLUSTER_SECRET`，启动后自己找主节点加入，元数据复制过来之后开始接请求。
-- **所有节点运行同一个大版本。** 节点入群时会核对存储格式版本，和集群不一样的不让进，新节点的日志里记「入群被拒，本机和要加入的集群存储格式不一样」。
+- **所有节点运行同一个版本。** 节点入群时会核对存储格式版本，和集群不一样的不让进，新节点的日志里记「入群被拒，本机和要加入的集群存储格式不一样」。节点之间的连接方式也随版本走，新旧版本的节点连不上。
+- **升级时整群一起重启。** 把所有节点一起停掉、一起更新、再一起启动，这期间不对外服务。不要一台一台滚动升级。
 - **减一台**：先把它停掉，等它在控制台里显示离线、缺的副本补齐，再到「集群节点」页移除。在线的节点不能直接移除，也不能移除当前登录的这一台。
-- **节点之间的内部端口（9002）没有加密**，靠共享口令互相认证，只能放在可信的内网里。
+- **节点之间的内部端口（9002）走 TLS。** 证书由 `ARKOS_CLUSTER_SECRET` 算出来，连接两头互相核对，口令不一样的节点连不上，它的日志里记「入群没连上：本机和要加入的集群口令不一致」。私钥只在内存里，不用保管证书。内部端口仍然只让节点之间互通，不要对外暴露。
 
 集群怎么保持一致、分区怎么分裂、副本怎么修复、成员怎么变更，写在 [architecture.md](docs/architecture.md)。
 
@@ -286,6 +320,7 @@ S3Client s3 = S3Client.builder()
 - **登录有防护。** 密码用 bcrypt 保存；同一个账号加来源 IP 在 15 分钟内失败 5 次，就会被锁到这 15 分钟结束；账号不存在和密码错误返回同样的结果，耗时也一样。
 - **会话可以随时作废。** 每个请求都会回库核对会话，登出、停用账号、改密码、踢下线都是立即生效。刷新令牌只用一次，被重放时整个会话作废。
 - **预览和下载有隔离。** Markdown、Word 在控制台的沙箱里渲染；下载时网页、SVG 这类能带脚本的文件一律按附件保存，其余文件带 `Content-Security-Policy: sandbox`。上传的内容不会在管理口的来源下执行脚本。
+- **节点之间的通信是加密的。** 多节点时，内部端口上的全部连接（Raft、数据卷复制、心跳）走 TLS 1.3，证书由集群口令派生，连接两头互相核对。
 - **审计。** 登录日志和操作日志保留 180 天，流量记录保留 400 天（报表一次最多查 366 天），都可以在控制台里查看。
 - **探活和就绪检查。** 两个口的 `/healthz` 只返回 `ok`，不带任何版本或配置信息，说明进程还在；`/readyz` 要等集群能对外服务（根分区选出了主节点、本机追上了日志）才返回 `200`，否则返回 `503`。镜像的健康检查用的是 `/readyz`。
 
@@ -408,7 +443,7 @@ curl -i https://files.example.com/healthz
 ## 已知限制
 
 - **写入速度不随节点数涨。** 加机器增加的是容量和容错。每个数据卷最多存 3 份，没有纠删码。
-- **节点之间不加密。** 内部端口是明文 HTTP 加共享口令，集群只能放在可信的内网里。
+- **升级要整群重启。** 节点之间的连接方式随版本走，新旧版本的节点连不上；多节点升级时要把所有节点一起停掉、更新后再启动，这期间不对外服务。
 - **授权只到「桶 + 前缀」。** 没有 STS 临时凭证和策略 JSON；「全部桶」只能整桶授权，不能带前缀。配额只能按桶设，不能按用户或用户组设。
 - **角色只有两种。** 超级管理员和普通用户，不能自定义角色。
 - **CORS 是全局的。** 不能按桶配置。

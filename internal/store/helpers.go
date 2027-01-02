@@ -120,7 +120,7 @@ func (e *Engine) onlineNodes(ctx context.Context) ([]model.Node, error) {
 	}
 	out := make([]model.Node, 0, len(nodes))
 	for _, n := range nodes {
-		if alive(n) {
+		if e.alive(n) {
 			out = append(out, n)
 		}
 	}

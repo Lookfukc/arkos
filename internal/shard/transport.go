@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/binary"
 	"io"
 	"net"
@@ -18,8 +19,9 @@ import (
 
 // ---- 一个端口，两种流量 ----
 //
-// 内部端口上同时跑 Raft（RPC）和 HTTP。Raft 连接的头 16 个字节是固定的口令，后面跟 8 个字节的分区编号；
-// HTTP 请求的头一个词是方法名，据此分流。口令同时起了认证的作用：不知道口令的连接既进不了 Raft，也进不了 HTTP。
+// 内部端口上同时跑 Raft（RPC）和 HTTP。整条连接先是 TLS（见 tls.go），握手通过之后才看内容：
+// Raft 连接的头 16 个字节是固定的标记，后面跟 8 个字节的分区编号；HTTP 请求的头一个词是方法名。据此分流。
+// 认不认人是 TLS 握手决定的，这个标记只用来分流。
 
 const magicLen = 16
 
@@ -29,6 +31,8 @@ type muxStream struct {
 	httpC chan net.Conn
 	done  chan struct{}
 	once  sync.Once
+	// srv 是收连接用的 TLS 配置，cli 是往别的节点拨号用的。
+	srv, cli *tls.Config
 
 	// unknown：来了一个本机没有入口的分区的 Raft 连接时调一下（上层据此赶紧去看名单）。可以为空。
 	unknown func()
@@ -50,13 +54,21 @@ type raftTap struct {
 	closed bool
 }
 
-func newMuxStream(ln net.Listener, token string) *muxStream {
+func newMuxStream(ln net.Listener, token string) (*muxStream, error) {
 	sum := sha256.Sum256([]byte("arkos-raft:" + token))
+	srv, err := peerTLS(token, true)
+	if err != nil {
+		return nil, err
+	}
+	cli, err := peerTLS(token, false)
+	if err != nil {
+		return nil, err
+	}
 	return &muxStream{
-		ln: ln, magic: sum[:magicLen],
+		ln: ln, magic: sum[:magicLen], srv: srv, cli: cli,
 		httpC: make(chan net.Conn), done: make(chan struct{}),
 		taps: make(map[uint64]*raftTap),
-	}
+	}, nil
 }
 
 func (s *muxStream) start() {
@@ -67,8 +79,8 @@ func (s *muxStream) start() {
 				s.Close()
 				return
 			}
-			// 每个连接单独等它的头几个字节，一个不发包的连接不会卡住后面的
-			go s.route(c)
+			// 每个连接单独握手、单独等它的头几个字节，一个不发包的连接不会卡住后面的
+			go s.route(tls.Server(c, s.srv))
 		}
 	}()
 }
@@ -232,12 +244,14 @@ func (s *groupStream) Close() error {
 
 func (s *groupStream) Addr() net.Addr { return s.m.mux.Addr() }
 
-// Dial 先发口令和分区编号，再交给 Raft 用。
+// Dial 连上之后先做 TLS 握手（限时和拨号共用 timeout），再发标记和分区编号，交给 Raft 用。
 func (s *groupStream) Dial(address raft.ServerAddress, timeout time.Duration) (net.Conn, error) {
-	c, err := net.DialTimeout("tcp", string(address), timeout)
+	raw, err := net.DialTimeout("tcp", string(address), timeout)
 	if err != nil {
 		return nil, err
 	}
+	c := tls.Client(raw, s.m.mux.cli)
+	_ = c.SetDeadline(time.Now().Add(timeout))
 	hdr := make([]byte, 0, magicLen+8)
 	hdr = append(hdr, s.m.mux.magic...)
 	hdr = model.PutId(hdr, s.id)
@@ -245,6 +259,7 @@ func (s *groupStream) Dial(address raft.ServerAddress, timeout time.Duration) (n
 		_ = c.Close()
 		return nil, err
 	}
+	_ = c.SetDeadline(time.Time{})
 	return c, nil
 }
 
