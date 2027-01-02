@@ -44,6 +44,10 @@ var (
 	ErrDiskLow = s3Error(http.StatusInsufficientStorage, "InsufficientStorage", "The node is running out of disk space; uploads are refused until space is freed")
 	// ErrSplitting：这个桶的数据正在换分区（分区正在分裂），这一下没有做成，稍后重试即可。
 	ErrSplitting = s3Error(http.StatusServiceUnavailable, "SlowDown", "The bucket is being moved to another shard; retry shortly")
+	// ErrPreconditionFailed：请求带的条件（If-Match、If-None-Match）不成立，这次什么都没写。
+	ErrPreconditionFailed = s3Error(http.StatusPreconditionFailed, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold")
+	// ErrConditionalRequestConflict：If-None-Match: * 要求这个位置上没有对象，可它已经有了，这次什么都没写。
+	ErrConditionalRequestConflict = s3Error(http.StatusConflict, "ConditionalRequestConflict", "The conditional request cannot succeed due to a conflicting operation against this resource")
 )
 
 // S3Error 是带 HTTP 状态的接口错误。

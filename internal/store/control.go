@@ -839,7 +839,8 @@ func (e *Engine) retireVolume(ctx context.Context, v model.Volume) {
 		return
 	}
 	v.Replicas = left
-	if err := proposeRoot(ctx, e, root.OpPutVolume, root.VolumeHead{V: v}, nil); err != nil {
+	// 没记上（或者这一行刚被别人改过）都不用管：本机的文件已经删了，下一轮巡检接着把它从名单里去掉。
+	if err := e.putVolumeRow(ctx, &v); err != nil && !rowChanged(err) {
 		e.log.Warn("改卷的名单没办成，下一轮再试", "vol", v.ID, "err", err)
 	}
 }
@@ -1302,7 +1303,7 @@ func (e *Engine) sealOrphanVolumes(ctx context.Context) {
 			continue
 		}
 		v.State, v.SealedAt = model.VolSealed, now()
-		if err := proposeRoot(ctx, e, root.OpPutVolume, root.VolumeHead{V: v}, nil); err != nil {
+		if err := e.putVolumeRow(ctx, &v); err != nil && !rowChanged(err) {
 			e.log.Warn("封口没记上", "vol", v.ID, "err", err)
 		}
 	}
@@ -1377,7 +1378,7 @@ func (e *Engine) repairVolumes(ctx context.Context, mineOnly bool) {
 		if v.Primary == e.id && v.State == model.VolOpen {
 			e.setWriterReplicas(v.ID, keep, nodes)
 		}
-		if err := proposeRoot(ctx, e, root.OpPutVolume, root.VolumeHead{V: v}, nil); err != nil {
+		if err := e.putVolumeRow(ctx, &v); err != nil && !rowChanged(err) {
 			e.log.Warn("改卷的名单没记上", "vol", v.ID, "err", err)
 		}
 	}

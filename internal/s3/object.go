@@ -6,6 +6,7 @@ import (
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/xml"
+	"errors"
 	"hash"
 	"io"
 	"net/http"
@@ -136,22 +137,35 @@ func putObject(h *Handler, w http.ResponseWriter, r *http.Request, c *s3Req) err
 	if _, err := h.requireBucket(r.Context(), c.bucket); err != nil {
 		return err
 	}
-	body, size, chk, after, err := h.requestBody(r, c)
+	body, size, chk, err := h.requestBody(r, c)
 	if err != nil {
 		return err
 	}
-	obj, err := h.e.PutObject(r.Context(), c.bucket, c.key, body, size, store.Object{ContentType: contentType(r), Meta: storedMetadata(r)}, chk)
+	cond, err := putCondition(r)
+	if err != nil {
+		return err
+	}
+	// 校验和在登记之前核对，对不上就不会登记：新对象读不到，同名的旧对象原样留着。
+	obj, err := h.e.PutObjectIf(r.Context(), c.bucket, c.key, body, size, store.Object{ContentType: contentType(r), Meta: storedMetadata(r)}, chk, cond)
 	if err != nil {
 		return fromStore(err)
-	}
-	if err := after(); err != nil {
-		// 校验和对不上：这份内容不能留。它已经顶替了旧版本，旧版本也找不回来。
-		_ = h.e.DeleteObject(r.Context(), c.bucket, c.key)
-		return err
 	}
 	w.Header().Set("ETag", quoteETag(obj.ETag))
 	w.WriteHeader(http.StatusOK)
 	return nil
+}
+
+// putCondition 取出写入请求上的条件请求头。If-Match 和 If-None-Match 交给存储引擎，在提交的那一步判断，
+// 条件不成立时什么都不会写；按时间的两个条件头在写入上不支持。
+func putCondition(r *http.Request) (*store.WriteCond, error) {
+	if r.Header.Get("If-Modified-Since") != "" || r.Header.Get("If-Unmodified-Since") != "" {
+		return nil, errNotImplemented
+	}
+	cond := store.WriteCond{IfMatch: r.Header.Get("If-Match"), IfNoneMatch: r.Header.Get("If-None-Match")}
+	if cond.IfMatch == "" && cond.IfNoneMatch == "" {
+		return nil, nil
+	}
+	return &cond, nil
 }
 
 func getObject(h *Handler, w http.ResponseWriter, r *http.Request, c *s3Req) error {
@@ -286,12 +300,21 @@ func copyObject(h *Handler, w http.ResponseWriter, r *http.Request, c *s3Req) er
 	if c.bucket == srcBucket && c.key == srcKey && !replace {
 		return errCopyOntoItself
 	}
+	// 目标位置上的条件（If-Match、If-None-Match）：和源对象上的条件一样，不成立时什么都不写。
+	cond, err := putCondition(r)
+	if err != nil {
+		return err
+	}
 	var fresh *store.Object
 	if replace {
 		fresh = &store.Object{ContentType: contentType(r), Meta: storedMetadata(r)}
 	}
-	obj, err := h.e.CopyObject(r.Context(), srcBucket, srcKey, c.bucket, c.key, fresh)
+	obj, err := h.e.CopyObjectIf(r.Context(), srcBucket, srcKey, c.bucket, c.key, fresh, cond)
 	if err != nil {
+		// 复制时目标位置上的条件不成立一律 412（直接上传时 If-None-Match: * 撞上已有的对象是 409）。
+		if errors.Is(err, store.ErrConditionalRequestConflict) {
+			return errPreconditionFailed
+		}
 		return fromStore(err)
 	}
 	return writeXML(w, http.StatusOK, &CopyObjectResult{Xmlns: s3Namespace, LastModified: xmlTime(obj.LastModified), ETag: quoteETag(obj.ETag)})
@@ -345,7 +368,13 @@ func deleteObjects(h *Handler, w http.ResponseWriter, r *http.Request, c *s3Req)
 	// 有权限删的那些合成一次提交（引擎内部再按 200 个一组拆成命令）。逐个删的话每个对象都要等一轮
 	// 「提交、多数派落盘、应用」，两百个对象就是两百轮。
 	var allowed []string
+	seen := map[string]bool{}
 	for _, o := range doc.Objects {
+		// 同一个对象名在清单里写了两遍，只算一次：结果里只列一次，也只删一次。
+		if seen[o.Key] {
+			continue
+		}
+		seen[o.Key] = true
 		// 进门时只查到「这个桶上有写权限」为止，这里要对每个对象名再查一次授权前缀：
 		// 批量删除是整批一个请求，不逐个查的话，只被授权 imgs/ 的密钥能把整桶删光。
 		if !authorize(c.ak, actDeleteObject, c.bucket, o.Key, "") {

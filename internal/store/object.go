@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Lookfukc/arkos/internal/model"
+	"github.com/Lookfukc/arkos/internal/objmeta"
 	"github.com/Lookfukc/arkos/internal/root"
 	"github.com/Lookfukc/arkos/internal/volume"
 )
@@ -90,6 +91,13 @@ func (e *Engine) settled(runs []model.Run) {
 // PutObject 写入一个对象并登记元数据（同名的旧对象被覆盖）。size 是声明的内容长度，未知传 -1；
 // o 里的 ContentType 与 Meta 会原样保存，读取时回传。
 func (e *Engine) PutObject(ctx context.Context, bucket, key string, r io.Reader, size int64, o Object, chk *Checksum) (Object, error) {
+	return e.PutObjectIf(ctx, bucket, key, r, size, o, chk, nil)
+}
+
+// PutObjectIf 写入一个对象，cond 是写入条件（If-Match、If-None-Match 的原样内容），nil 表示不设条件。
+// 条件在提交元数据的时候判断：条件不成立什么都不写，回 ErrPreconditionFailed 或 ErrConditionalRequestConflict；
+// 同名的旧对象原样留着。
+func (e *Engine) PutObjectIf(ctx context.Context, bucket, key string, r io.Reader, size int64, o Object, chk *Checksum, cond *WriteCond) (Object, error) {
 	if err := e.refuseLeaving(); err != nil {
 		return Object{}, err
 	}
@@ -100,6 +108,16 @@ func (e *Engine) PutObject(ctx context.Context, bucket, key string, r io.Reader,
 	}
 	if err := ValidateObjectKey(key); err != nil {
 		return o, err
+	}
+	if cond != nil {
+		// 先按现在读到的对象看一眼，条件明显不成立就不用白收一遍数据；提交的时候还会再判断一次。
+		cur, _, _, _, err := e.Meta.GetObject(ctx, bucket, key)
+		if err != nil && !errors.Is(err, ErrNoSuchKey) {
+			return o, err
+		}
+		if err := objmeta.CheckWriteCond(*cond, cur); err != nil {
+			return o, err
+		}
 	}
 	if size > MaxObjectSize {
 		return o, ErrIncompleteBody
@@ -129,7 +147,7 @@ func (e *Engine) PutObject(ctx context.Context, bucket, key string, r io.Reader,
 		e.release(res.runs)
 		return o, err
 	}
-	freed, err := e.Meta.PutObject(ctx, bucket, key, o, res.runs, res.inline)
+	freed, err := e.Meta.PutObject(ctx, bucket, key, o, res.runs, res.inline, cond)
 	if err != nil {
 		e.release(res.runs) // 没提交上：刚写的这几段没人引用了
 		return o, err
@@ -419,6 +437,9 @@ func verifyDigest(dg *digest, chk *Checksum) error {
 	}
 	if chk.SHA256 != "" && dg.sha != nil && !strings.EqualFold(hex.EncodeToString(dg.sha.Sum(nil)), chk.SHA256) {
 		return ErrContentSHA256Mismatch
+	}
+	if chk.Verify != nil {
+		return chk.Verify()
 	}
 	return nil
 }

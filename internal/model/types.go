@@ -143,6 +143,8 @@ type Volume struct {
 	State    string    `json:"state"`
 	Created  time.Time `json:"createTime"`
 	SealedAt time.Time `json:"sealedAt,omitempty"` // 封口的时刻：压实要等一等，让当时还在传的对象先把元数据提交上去
+	// Rev 是这一行的版本号：整行提交的时候要带上读到它时的值，对不上说明别人已经改过这一行，根分区不接受。
+	Rev int64 `json:"rev"`
 }
 
 // Release 是一条「这些数据段没人要了」的通知：由分区的领头节点发给卷的每个副本，各删各的那一份。

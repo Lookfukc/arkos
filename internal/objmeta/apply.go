@@ -55,6 +55,8 @@ type PutHead struct {
 	B    uint64       `json:"b"`
 	Obj  model.Object `json:"o"`
 	Runs []model.Run  `json:"r,omitempty"`
+	// Cond 是写入条件；不设条件时不带。
+	Cond *WriteCond `json:"c,omitempty"`
 }
 
 type NewUploadHead struct {
@@ -277,7 +279,13 @@ func (a *Applier) Apply(tx *shard.Tx, _ uint64, cmd model.Command) (any, error) 
 		}
 		d := &deleter{tx: tx}
 		n := 0
+		// 同一个对象名在一批里出现两次只算一次：每个对象名在这一次提交里都还在，不记着的话用量会扣两遍。
+		seen := make(map[string]struct{}, len(h.Keys))
 		for _, key := range h.Keys {
+			if _, again := seen[key]; again {
+				continue
+			}
+			seen[key] = struct{}{}
 			found, err := d.drop(h.B, key)
 			if err != nil {
 				return nil, err
@@ -528,6 +536,11 @@ func putObject(tx *shard.Tx, cmd model.Command) (any, error) {
 	old, _, err := loadObject(tx, h.B, h.Obj.Key)
 	if err != nil {
 		return nil, err
+	}
+	if h.Cond != nil {
+		if err := CheckWriteCond(*h.Cond, old.Obj); err != nil {
+			return nil, err
+		}
 	}
 	replaced := old.Obj.Key != ""
 	growth := h.Obj.Size

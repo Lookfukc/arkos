@@ -40,16 +40,14 @@ func uploadPart(h *Handler, w http.ResponseWriter, r *http.Request, c *s3Req) er
 	if err != nil {
 		return err
 	}
-	body, size, chk, after, err := h.requestBody(r, c)
+	body, size, chk, err := h.requestBody(r, c)
 	if err != nil {
 		return err
 	}
+	// 校验和在登记这一片之前核对，对不上这一片就不存。
 	part, err := h.e.PutPart(r.Context(), c.uploadID, n, body, size, chk)
 	if err != nil {
 		return fromStore(err)
-	}
-	if err := after(); err != nil {
-		return err
 	}
 	w.Header().Set("ETag", quoteETag(part.ETag))
 	w.WriteHeader(http.StatusOK)
@@ -71,6 +69,12 @@ func partNumber(q url.Values) (int, error) {
 
 // completeMultipartUpload 处理 POST /桶/对象?uploadId=…：按客户给的清单拼装。
 func completeMultipartUpload(h *Handler, w http.ResponseWriter, r *http.Request, c *s3Req) error {
+	// 合并分片时不认条件请求头：收下了条件却照常写，比直接说「不支持」糟得多。
+	for _, name := range []string{"If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since"} {
+		if r.Header.Get(name) != "" {
+			return errNotImplemented
+		}
+	}
 	if _, err := h.requireUpload(r.Context(), c.uploadID, c.bucket, c.key); err != nil {
 		return err
 	}

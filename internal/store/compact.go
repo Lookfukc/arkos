@@ -139,8 +139,10 @@ func (e *Engine) releaseStuckCompactions(ctx context.Context) {
 			// 没记封口时间的卷挑不出来（要等封口满一段时间才压）：当作已经等够了。
 			v.SealedAt = now().Add(-compactWait)
 		}
-		if err := proposeRoot(ctx, e, root.OpPutVolume, root.VolumeHead{V: v}, nil); err != nil {
-			e.log.Warn("把停在一半的压实改回「封口」没记上", "vol", v.ID, "err", err)
+		if err := e.putVolumeRow(ctx, &v); err != nil {
+			if !rowChanged(err) {
+				e.log.Warn("把停在一半的压实改回「封口」没记上", "vol", v.ID, "err", err)
+			}
 			continue
 		}
 		e.log.Warn("压实停在一半：卷改回「封口」，稍后再压一遍", "vol", v.ID, "node", v.Primary, "reason", reason)
@@ -197,8 +199,10 @@ func (e *Engine) sealIdleVolumes(ctx context.Context, vols []model.Volume) {
 			continue
 		}
 		v.Size, v.Live, v.State, v.SealedAt = length, live, model.VolSealed, now()
-		if err := proposeRoot(ctx, e, root.OpPutVolume, root.VolumeHead{V: v}, nil); err != nil {
-			e.log.Warn("闲置的卷封口没记上", "vol", v.ID, "err", err)
+		if err := e.putVolumeRow(ctx, &v); err != nil {
+			if !rowChanged(err) {
+				e.log.Warn("闲置的卷封口没记上", "vol", v.ID, "err", err)
+			}
 			continue
 		}
 		e.log.Info("卷很久没人写、作废的占了三成以上：封口，让压实把地方腾出来", "vol", v.ID, "live", live, "total", total)
@@ -228,20 +232,24 @@ func (e *Engine) compactVolume(ctx context.Context, v model.Volume) {
 	v = cur
 	lead := v.Primary
 	v.State, v.Primary = model.VolCompacting, e.id
-	if err := proposeRoot(ctx, e, root.OpPutVolume, root.VolumeHead{V: v}, nil); err != nil {
-		e.log.Warn("卷改成压实中没记上", "vol", v.ID, "err", err)
+	if err := e.putVolumeRow(ctx, &v); err != nil {
+		if !rowChanged(err) {
+			e.log.Warn("卷改成压实中没记上", "vol", v.ID, "err", err)
+		}
 		return
 	}
 	since := time.Now() // 「压实中」从这一条提交了算起
 	// 这个卷要是本机手上还拿着当写的卷，放下，卷表也重新读：搬出来的数据要落到别的卷里，不能又写回这一个。
 	e.dropWriter(v.ID)
 	e.forgetVolumes()
+	// 之后改这一行带的都是本机上次记上的版本号。中间被别的节点改过（比如本机被当成离线、卷被改回「封口」
+	// 又被别人压完退场删掉了），这里就记不上：那一行不会被本机拿旧行写回来。
 	put := func() error {
-		return proposeRoot(ctx, e, root.OpPutVolume, root.VolumeHead{V: v}, nil)
+		return e.putVolumeRow(ctx, &v)
 	}
 	giveUp := func(state string, why string, err error) {
 		v.State, v.Primary = state, lead
-		if perr := put(); perr != nil {
+		if perr := put(); perr != nil && !rowChanged(perr) {
 			e.log.Warn("把卷的状态改回去没记上", "vol", v.ID, "state", state, "err", perr)
 		}
 		if err != nil {
@@ -283,7 +291,9 @@ func (e *Engine) compactVolume(ctx context.Context, v model.Volume) {
 	}
 	v.State, v.Live = model.VolRetiring, 0
 	if err := put(); err != nil {
-		e.log.Warn("卷改成可以删了没记上", "vol", v.ID, "err", err)
+		if !rowChanged(err) {
+			e.log.Warn("卷改成可以删了没记上", "vol", v.ID, "err", err)
+		}
 		return
 	}
 	e.log.Info("卷压实完成，可以删了", "vol", v.ID, "moved", moved, "bytes", total)

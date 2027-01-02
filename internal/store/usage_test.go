@@ -59,3 +59,38 @@ func TestBucketUsageCountsObjects(t *testing.T) {
 		t.Errorf("删除之后应当是 2 个共 10 字节，得到 %+v", u)
 	}
 }
+
+// 批量删除的清单里同一个对象名写了两遍：只删一次，用量也只扣一次（每个对象名在这一次提交里都还在）。
+func TestDeletingTheSameKeyTwiceInOneBatchCountsOnce(t *testing.T) {
+	n := startNode(t, "n1", "", 1)
+	e := n.e
+	waitReady(t, n)
+	ctx := context.Background()
+	if err := e.Meta.InsertBucket(ctx, Bucket{Name: "books", CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	putObj(t, e, "books", "a", []byte("aaaa"), "text/plain")
+	putObj(t, e, "books", "b", []byte("bbbb"), "text/plain")
+	putObj(t, e, "books", "c", []byte("cccc"), "text/plain")
+
+	deleted, err := e.DeleteObjects(ctx, "books", []string{"a", "a", "b", "b", "a", "missing", "missing"})
+	if err != nil || deleted != 2 {
+		t.Fatalf("a、b 各删一次，应当删掉 2 个，实际 %d %v", deleted, err)
+	}
+	usage, err := e.Meta.BucketUsage(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u := usage["books"]; u.Objects != 1 || u.Size != 4 {
+		t.Errorf("删完应当剩 1 个共 4 字节，得到 %+v", u)
+	}
+	if err := e.DeleteObject(ctx, "books", "c"); err != nil {
+		t.Fatal(err)
+	}
+	if usage, err = e.Meta.BucketUsage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if u := usage["books"]; u.Objects != 0 || u.Size != 0 {
+		t.Errorf("最后一个删完应当是 0 个 0 字节，得到 %+v", u)
+	}
+}

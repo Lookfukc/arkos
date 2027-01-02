@@ -109,6 +109,11 @@ func (e *Engine) DeleteBucketForce(ctx context.Context, bucket string) error {
 
 // CopyObject 复制一个对象：数据真的再写一份。replace 非空时用它给的内容类型和元数据，否则照抄源对象。
 func (e *Engine) CopyObject(ctx context.Context, srcBucket, srcKey, dstBucket, dstKey string, replace *Object) (Object, error) {
+	return e.CopyObjectIf(ctx, srcBucket, srcKey, dstBucket, dstKey, replace, nil)
+}
+
+// CopyObjectIf 复制一个对象，cond 是目标位置上的写入条件，含义同 PutObjectIf。
+func (e *Engine) CopyObjectIf(ctx context.Context, srcBucket, srcKey, dstBucket, dstKey string, replace *Object, cond *WriteCond) (Object, error) {
 	ctx = e.Barrier(ctx)
 	src, data, err := e.GetObject(ctx, srcBucket, srcKey)
 	if err != nil {
@@ -122,7 +127,7 @@ func (e *Engine) CopyObject(ctx context.Context, srcBucket, srcKey, dstBucket, d
 	if o.Meta == nil {
 		o.Meta = map[string]string{}
 	}
-	return e.PutObject(ctx, dstBucket, dstKey, data, src.Size, o, nil)
+	return e.PutObjectIf(ctx, dstBucket, dstKey, data, src.Size, o, nil, cond)
 }
 
 // ---- 分片上传 ----

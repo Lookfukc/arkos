@@ -802,6 +802,19 @@ func (*Applier) Apply(tx *shard.Tx, _ uint64, cmd model.Command) (any, error) {
 		if err != nil {
 			return nil, badHead(err)
 		}
+		// 整行提交要带上读到它的时候的版本号。改状态的、换副本的、封口的、退场的都会改这一行：
+		// 拿着旧行整行写回来，就把别人刚写的盖掉了（比如把已经退场删掉的行写回来）。对不上就拒绝，让提交的人重读再提交。
+		cur, found, lerr := load[model.Volume](tx, volumeKey(h.V.ID))
+		if lerr != nil {
+			return nil, lerr
+		}
+		if found && cur.Rev != h.V.Rev {
+			return nil, model.ErrStale
+		}
+		if !found && h.V.Rev != 0 {
+			return nil, model.ErrNotFound // 这一行已经不在了
+		}
+		h.V.Rev++
 		return nil, save(tx, volumeKey(h.V.ID), h.V)
 
 	case OpCreateBucket:

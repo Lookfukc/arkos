@@ -32,6 +32,7 @@ type (
 	QuotaError    = model.QuotaError
 	Shard         = model.Shard
 	Volume        = model.Volume
+	WriteCond     = objmeta.WriteCond // 条件写入的条件（If-Match、If-None-Match）
 )
 
 const (
@@ -72,6 +73,9 @@ var (
 	ErrContentSHA256Mismatch = model.ErrContentSHA256Mismatch
 	ErrQuotaExceeded         = model.ErrQuotaExceeded
 	ErrDiskLow               = model.ErrDiskLow
+	// ErrPreconditionFailed、ErrConditionalRequestConflict：条件写入的条件不成立，这次什么都没写。
+	ErrPreconditionFailed         = model.ErrPreconditionFailed
+	ErrConditionalRequestConflict = model.ErrConditionalRequestConflict
 )
 
 func ValidateBucketName(name string) error { return model.ValidateBucketName(name) }
@@ -80,10 +84,13 @@ func ValidateObjectKey(key string) error   { return model.ValidateObjectKey(key)
 // BootstrapPasswordKey 是「系统自动生成的初始密码还没改」这条设置的键。
 const BootstrapPasswordKey = "bootstrap_password"
 
-// Checksum 是一次写入要核对的校验值：任一项非空就核对该项。
+// Checksum 是一次写入要核对的校验值：任一项非空就核对该项。都在内容读完之后、登记之前核对，
+// 对不上就不登记，同名的旧对象保持原样。
 type Checksum struct {
 	MD5    []byte // Content-MD5 头 base64 解码后的 16 字节
 	SHA256 string // x-amz-content-sha256 头的明文十六进制（不是 UNSIGNED-PAYLOAD / STREAMING-*）
+	// Verify 在内容读完之后调用，核对请求方用 x-amz-checksum-* 指定的校验和。
+	Verify func() error
 }
 
 // ClusterHealth 是集群概况。UnderReplicated / Unavailable 是分区里「副本少于目标数」和「一个在线副本都没有」的个数，
@@ -141,7 +148,7 @@ type Meta interface {
 	SetBucketPublic(ctx context.Context, name string, public bool) error
 	SetBucketQuota(ctx context.Context, name string, quotaBytes int64) error
 	CountObjects(ctx context.Context, bucket, prefix string) (int64, error)
-	PutObject(ctx context.Context, bucket, key string, o Object, runs []model.Run, inline []byte) (freed []model.Run, err error)
+	PutObject(ctx context.Context, bucket, key string, o Object, runs []model.Run, inline []byte, cond *WriteCond) (freed []model.Run, err error)
 	GetObject(ctx context.Context, bucket, key string) (o Object, runs []model.Run, inline []byte, ok bool, err error)
 	DeleteObject(ctx context.Context, bucket, key string) (freed []model.Run, ok bool, err error)
 	DeleteObjects(ctx context.Context, bucket string, keys []string) (n int, freed []model.Run, err error)

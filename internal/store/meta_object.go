@@ -296,14 +296,15 @@ func split0(s string) []string {
 // ---- 对象 ----
 
 // PutObject 提交一个对象。内联的数据跟在命令里，其余的按数据段的位置（已经写进卷了）。
+// cond 不为 nil 时先按它核对同一个位置上现在的对象，条件不成立回 ErrPreconditionFailed 或 ErrConditionalRequestConflict。
 // 返回被替换掉的旧对象的数据段：它们没人要了，调用方去作废。
-func (m *meta) PutObject(ctx context.Context, bucket, key string, o Object, runs []model.Run, inline []byte) ([]model.Run, error) {
+func (m *meta) PutObject(ctx context.Context, bucket, key string, o Object, runs []model.Run, inline []byte, cond *WriteCond) ([]model.Run, error) {
 	ref, err := m.bucket(ctx, bucket)
 	if err != nil {
 		return nil, err
 	}
 	o.Bucket, o.Key = bucket, key
-	out, err := m.write(ctx, ref, objmeta.OpPutObject, objmeta.PutHead{B: ref.b.ID, Obj: o, Runs: runs}, inline)
+	out, err := m.write(ctx, ref, objmeta.OpPutObject, objmeta.PutHead{B: ref.b.ID, Obj: o, Runs: runs, Cond: cond}, inline)
 	if err != nil {
 		return nil, err
 	}

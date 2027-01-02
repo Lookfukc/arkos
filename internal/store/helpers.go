@@ -356,10 +356,28 @@ func (e *Engine) sealVolume(ctx context.Context, id string) {
 		v.Size = local.Length()
 	}
 	v.State, v.SealedAt = model.VolSealed, now()
-	if err := proposeRoot(ctx, e, root.OpPutVolume, root.VolumeHead{V: v}, nil); err != nil {
-		e.log.Warn("封口没记上，下一轮再试", "vol", id, "err", err)
+	if err := e.putVolumeRow(ctx, &v); err != nil {
+		if !rowChanged(err) {
+			e.log.Warn("封口没记上，下一轮再试", "vol", id, "err", err)
+		}
 		e.markSeal(id)
 	}
+}
+
+// putVolumeRow 把卷表里的一行提交回去，带着读到它时的版本号：被别人改过回 model.ErrStale，这一行已经删掉了回 model.ErrNotFound。
+// 记上了就把 v 的版本号往上加，之后接着改这一行的时候带的才是新的版本号。
+func (e *Engine) putVolumeRow(ctx context.Context, v *model.Volume) error {
+	err := proposeRoot(ctx, e, root.OpPutVolume, root.VolumeHead{V: *v}, nil)
+	if err == nil {
+		v.Rev++
+	}
+	return err
+}
+
+// rowChanged 说明提交卷表的一行被拒，是不是因为这一行已经被别人改过或者删掉了。
+// 是的话不算故障：巡检的每一轮都是重新读卷表再动手，下一轮按新的一行来。
+func rowChanged(err error) bool {
+	return errors.Is(err, model.ErrStale) || errors.Is(err, model.ErrNotFound)
 }
 
 // onBadReplica 是卷这一层的回调：有副本跟不上了。记下来，请控制循环给这个卷换一个副本。

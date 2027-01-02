@@ -436,8 +436,8 @@ func (h *Handler) requireUpload(ctx context.Context, id, bucket, key string) (st
 }
 
 // requestBody 准备要写进引擎的请求体：换上 aws-chunked 解码器、挂上校验和计算、取 Content-MD5 与 x-amz-content-sha256。
-// 返回的 after 在内容落盘后调用，核对 x-amz-checksum-* 指定的校验和。
-func (h *Handler) requestBody(r *http.Request, c *s3Req) (body io.Reader, size int64, chk *store.Checksum, after func() error, err error) {
+// x-amz-checksum-* 指定的校验和挂在返回的 chk 上，内容读完之后、登记之前核对。
+func (h *Handler) requestBody(r *http.Request, c *s3Req) (body io.Reader, size int64, chk *store.Checksum, err error) {
 	body, size = r.Body, r.ContentLength
 	cs := parseChecksums(r)
 	if c.chunked != nil {
@@ -450,19 +450,18 @@ func (h *Handler) requestBody(r *http.Request, c *s3Req) (body io.Reader, size i
 	if v := r.Header.Get("Content-MD5"); v != "" {
 		raw, e := base64.StdEncoding.DecodeString(v)
 		if e != nil || len(raw) != md5.Size {
-			return nil, 0, nil, nil, errInvalidDigest
+			return nil, 0, nil, errInvalidDigest
 		}
 		chk.MD5 = raw
 	}
 	if len(c.payload) == 64 && !isChunked(c.payload) && c.payload != unsignedPayload {
 		chk.SHA256 = c.payload
 	}
-	after = func() error { return nil }
 	if cs != nil {
 		body = cs.wrap(body)
-		after = cs.verify
+		chk.Verify = cs.verify
 	}
-	return body, size, chk, after, nil
+	return body, size, chk, nil
 }
 
 // checkKey 校验对象名（S3 对象名最长 1024 字节）。

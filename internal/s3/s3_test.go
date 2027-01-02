@@ -901,6 +901,25 @@ func md5HeaderOf(body string) map[string]string {
 	return map[string]string{"Content-MD5": base64.StdEncoding.EncodeToString(sum[:])}
 }
 
+// 批量删除的清单里同一个对象名写了两遍：只删一次，结果里也只列一次。
+func TestDeleteObjectsListsADuplicatedKeyOnce(t *testing.T) {
+	h := newTestHandler(t)
+	mustDo(t, h, http.MethodPut, "/bkt", "", adminAK, adminSK, nil)
+	mustDo(t, h, http.MethodPut, "/bkt/dup", "x", rwAK, rwSK, nil)
+	body := "<Delete><Object><Key>dup</Key></Object><Object><Key>gone</Key></Object><Object><Key>dup</Key></Object><Object><Key>gone</Key></Object></Delete>"
+	w := mustDo(t, h, http.MethodPost, "/bkt?delete", body, rwAK, rwSK, md5HeaderOf(body))
+	if n := strings.Count(w.Body.String(), "<Key>dup</Key>"); n != 1 {
+		t.Errorf("dup 在结果里应当只列一次，实际 %d 次：%s", n, w.Body.String())
+	}
+	if n := strings.Count(w.Body.String(), "<Key>gone</Key>"); n != 1 {
+		t.Errorf("本来就不在的 gone 在结果里应当只列一次，实际 %d 次：%s", n, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "<Error>") {
+		t.Errorf("不该有出错的对象：%s", w.Body.String())
+	}
+	wantError(t, do(t, h, http.MethodGet, "/bkt/dup", "", rwAK, rwSK, nil), 404, "NoSuchKey")
+}
+
 // 只被授权某个前缀的密钥走批量删除时，前缀外的对象要逐个被拒，前缀内的照常删。
 func TestDeleteObjectsRespectsPrefix(t *testing.T) {
 	h := newTestHandler(t)
@@ -1163,12 +1182,107 @@ func TestChunkedUpload(t *testing.T) {
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	wantError(t, w, 400, "BadDigest")
+	// 校验和不对的那一份不登记：新对象读不到。
+	if w = do(t, h, http.MethodGet, "/bkt/badcrc2", "", rwAK, rwSK, nil); w.Code != 404 {
+		t.Errorf("校验和不对的那一份不该留下：GET 回 %d", w.Code)
+	}
+	// 覆盖上传时校验和不对：旧的那一份原样留着。
+	over := []byte("overwritten with a wrong checksum")
+	osum := sha256.Sum256(over)
+	r = httptest.NewRequest(http.MethodPut, "http://s3.test/bkt/crc", bytes.NewReader(over))
+	r.Header.Set("x-amz-checksum-crc32", base64.StdEncoding.EncodeToString([]byte{1, 2, 3, 4}))
+	Sign(r, rwAK, rwSK, testRegion, hex.EncodeToString(osum[:]), time.Now())
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	wantError(t, w, 400, "BadDigest")
+	w = do(t, h, http.MethodGet, "/bkt/crc", "", rwAK, rwSK, nil)
+	if w.Code != 200 || !bytes.Equal(w.Body.Bytes(), data) {
+		t.Errorf("覆盖上传的校验和不对时旧的那一份要原样留着：GET 回 %d、%d 字节，原来是 %d 字节", w.Code, w.Body.Len(), len(data))
+	}
 	r = httptest.NewRequest(http.MethodPut, "http://s3.test/bkt/badcrc3", bytes.NewReader(data))
 	r.Header.Set("x-amz-checksum-crc32", "not base64!")
 	Sign(r, rwAK, rwSK, testRegion, hex.EncodeToString(sum[:]), time.Now())
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	wantError(t, w, 400, "InvalidArgument")
+
+	// 分片上传同理：校验和不对的那一片不存。
+	w = mustDo(t, h, http.MethodPost, "/bkt/part?uploads", "", rwAK, rwSK, nil)
+	started := w.Body.String()
+	a, z := strings.Index(started, "<UploadId>"), strings.Index(started, "</UploadId>")
+	if a < 0 || z < a {
+		t.Fatalf("拿不到上传号：%s", started)
+	}
+	upload := started[a+len("<UploadId>") : z]
+	w = do(t, h, http.MethodPut, "/bkt/part?uploadId="+upload+"&partNumber=1", "a part whose checksum is wrong", rwAK, rwSK,
+		map[string]string{"x-amz-checksum-crc32": base64.StdEncoding.EncodeToString([]byte{1, 2, 3, 4})})
+	wantError(t, w, 400, "BadDigest")
+	w = do(t, h, http.MethodGet, "/bkt/part?uploadId="+upload, "", rwAK, rwSK, nil)
+	if w.Code != 200 || strings.Contains(w.Body.String(), "<PartNumber>") {
+		t.Errorf("校验和不对的那一片不该存下来：列分片回 %d %s", w.Code, w.Body.String())
+	}
+}
+
+// 写入上的条件请求头。条件不成立时什么都不写、回 S3 规定的状态码，同名的旧对象原样留着；
+// 条件在提交的那一步判断，所以带着条件的 PUT 不会悄悄盖掉别人刚写的东西。
+func TestWritesHonorIfMatchAndIfNoneMatch(t *testing.T) {
+	h := newTestHandler(t)
+	mustDo(t, h, http.MethodPut, "/bkt", "", adminAK, adminSK, nil)
+	const one, two, three = "version one", "version two", "version three"
+	at := func(key string) (string, string) {
+		t.Helper()
+		w := mustDo(t, h, http.MethodGet, "/bkt/"+key, "", rwAK, rwSK, nil)
+		return w.Body.String(), w.Header().Get("ETag")
+	}
+	w := mustDo(t, h, http.MethodPut, "/bkt/doc", one, rwAK, rwSK, nil)
+	e1 := w.Header().Get("ETag")
+
+	// 位置上没有对象时，要求「有对象」的条件不成立。
+	wantError(t, do(t, h, http.MethodPut, "/bkt/fresh", two, rwAK, rwSK, map[string]string{"If-Match": "*"}), 412, "PreconditionFailed")
+	wantError(t, do(t, h, http.MethodGet, "/bkt/fresh", "", rwAK, rwSK, nil), 404, "NoSuchKey")
+	mustDo(t, h, http.MethodPut, "/bkt/fresh", two, rwAK, rwSK, map[string]string{"If-None-Match": "*"})
+
+	// 位置上有对象时，要求「没有对象」、或者 ETag 对不上的条件不成立；旧的那一份原样留着。
+	wantError(t, do(t, h, http.MethodPut, "/bkt/doc", two, rwAK, rwSK, map[string]string{"If-None-Match": "*"}), 409, "ConditionalRequestConflict")
+	wantError(t, do(t, h, http.MethodPut, "/bkt/doc", two, rwAK, rwSK, map[string]string{"If-None-Match": e1}), 412, "PreconditionFailed")
+	wantError(t, do(t, h, http.MethodPut, "/bkt/doc", two, rwAK, rwSK, map[string]string{"If-Match": `"00000000000000000000000000000000"`}), 412, "PreconditionFailed")
+	if body, etag := at("doc"); body != one || etag != e1 {
+		t.Fatalf("条件不成立的写入之后旧的那一份要原样留着：%q %s", body, etag)
+	}
+
+	// 条件成立才写。
+	w = mustDo(t, h, http.MethodPut, "/bkt/doc", two, rwAK, rwSK, map[string]string{"If-Match": e1, "If-None-Match": `"ffffffffffffffffffffffffffffffff"`})
+	e2 := w.Header().Get("ETag")
+	if body, _ := at("doc"); body != two || e2 == e1 {
+		t.Fatalf("条件成立时要写进去：%q，ETag %s → %s", body, e1, e2)
+	}
+	w = mustDo(t, h, http.MethodPut, "/bkt/doc", three, rwAK, rwSK, map[string]string{"If-None-Match": e1})
+	if body, _ := at("doc"); body != three {
+		t.Fatalf("If-None-Match 是旧的 ETag 时新的一份不算命中，应当写进去：%q", body)
+	}
+
+	// 复制到目标位置上的条件：不成立一律 412，目标位置上什么都没有。
+	wantError(t, do(t, h, http.MethodPut, "/bkt/copy", "", rwAK, rwSK,
+		map[string]string{"X-Amz-Copy-Source": "/bkt/doc", "If-Match": `"00000000000000000000000000000000"`}), 412, "PreconditionFailed")
+	wantError(t, do(t, h, http.MethodGet, "/bkt/copy", "", rwAK, rwSK, nil), 404, "NoSuchKey")
+	mustDo(t, h, http.MethodPut, "/bkt/copy", "", rwAK, rwSK, map[string]string{"X-Amz-Copy-Source": "/bkt/doc", "If-None-Match": "*"})
+	if body, _ := at("copy"); body != three {
+		t.Fatalf("目标位置上没有对象时条件成立，复制要做成：%q", body)
+	}
+	// 目标位置上已经有对象：If-None-Match: * 不成立，原来那一份原样留着。
+	wantError(t, do(t, h, http.MethodPut, "/bkt/copy", "", rwAK, rwSK,
+		map[string]string{"X-Amz-Copy-Source": "/bkt/fresh", "If-None-Match": "*"}), 412, "PreconditionFailed")
+	if body, _ := at("copy"); body != three {
+		t.Fatalf("条件不成立的复制之后目标位置上原来那一份要原样留着：%q", body)
+	}
+
+	// 按时间的两个条件头在写入上不支持：明说，不悄悄照常写。
+	wantError(t, do(t, h, http.MethodPut, "/bkt/doc", one, rwAK, rwSK,
+		map[string]string{"If-Unmodified-Since": time.Now().UTC().Format(http.TimeFormat)}), 501, "NotImplemented")
+	wantError(t, do(t, h, http.MethodPut, "/bkt/doc", one, rwAK, rwSK, map[string]string{"If-Modified-Since": "Wed, 21 Oct 2015 07:28:00 GMT"}), 501, "NotImplemented")
+	if body, _ := at("doc"); body != three {
+		t.Fatalf("说了不支持的条件头时不该写：%q", body)
+	}
 }
 
 func crc32sum(b []byte) []byte {
