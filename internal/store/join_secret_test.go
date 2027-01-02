@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,7 +18,8 @@ func TestANodeWithADifferentSecretCannotJoin(t *testing.T) {
 	n1 := startNode(t, "n1", "", 1)
 	waitReady(t, n1)
 
-	var logs bytes.Buffer
+	// 日志是节点的各个协程往里写的，读的时候要和它们错开。
+	var logs lockedBuffer
 	stranger, err := Open(t.TempDir(), Options{
 		NodeID: "n9", Listen: freeAddr(t), Advertise: "127.0.0.1:1", Secret: "not-the-cluster-secret",
 		Join: n1.addr, Replicas: 1, Version: "test",
@@ -44,4 +46,22 @@ func TestANodeWithADifferentSecretCannotJoin(t *testing.T) {
 	if known {
 		t.Fatal("口令不一样的节点不该被登记进名册")
 	}
+}
+
+// lockedBuffer 是带锁的日志缓冲：节点在自己的协程里写，测试在另一个协程里读。
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
