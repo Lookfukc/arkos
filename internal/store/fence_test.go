@@ -114,7 +114,11 @@ func TestMergingPartsIsRefusedWhileTheirVolumeIsBeingCompacted(t *testing.T) {
 	}
 	vol := vols[0].ID
 
+	// 当作这个卷正在被压实：卷表里写「压实中」，本机也记上「正在压它」（巡检会把没人压的「压实中」改回去）。
 	markVolume(t, n.e, vol, model.VolCompacting)
+	if !n.e.beginCompact(vol) {
+		t.Fatal("本机已经在压别的卷了")
+	}
 	time.Sleep(4 * fenceRefresh)
 	if _, err := n.e.CompleteMultipartUpload(ctx, upload, []int{1, 2}); !errors.Is(err, model.ErrUnavailable) {
 		t.Fatalf("分片所在的卷在压实，合并要回「暂时不可用」，实际是 %v", err)
@@ -123,6 +127,7 @@ func TestMergingPartsIsRefusedWhileTheirVolumeIsBeingCompacted(t *testing.T) {
 		t.Fatalf("被拒绝的合并不该留下对象，读它得到 %v", err)
 	}
 
+	n.e.endCompact(vol)
 	markVolume(t, n.e, vol, model.VolSealed)
 	time.Sleep(4 * fenceRefresh)
 	if _, err := n.e.CompleteMultipartUpload(ctx, upload, []int{1, 2}); err != nil {

@@ -99,6 +99,54 @@ func (e *Engine) endCompact(vol string) {
 	e.compmu.Unlock()
 }
 
+// isCompacting 说明本机此刻是不是正在压这个卷。
+func (e *Engine) isCompacting(vol string) bool {
+	e.compmu.Lock()
+	defer e.compmu.Unlock()
+	return e.compacting[vol]
+}
+
+// releaseStuckCompactions 把没有人正在压、卷表里却写着「压实中」的卷改回「封口」。
+//
+// 卷写成「压实中」之后，只有压它的那台会把它改回去。压实做到一半那台重启了，或者收尾时改状态的那条命令
+// 没记上，卷就一直停在「压实中」：挑卷的时候不看它，作废的数据占着地方永远不回收。
+// 本机是主副本、本机却没有在压它，由本机改回去；主副本已经不在线的，由根分区的主节点改回去。
+// 改回去之后重新压一遍：已经搬走的数据算数，这一遍只搬剩下的。
+func (e *Engine) releaseStuckCompactions(ctx context.Context) {
+	vols, err := localRoot(e, root.ListVolumes)
+	if err != nil {
+		return
+	}
+	nodes, _ := e.nodeTable(ctx)
+	for _, v := range vols {
+		if v.State != model.VolCompacting {
+			continue
+		}
+		var reason string
+		if v.Primary == e.id {
+			if e.isCompacting(v.ID) {
+				continue
+			}
+			reason = "本机重启过，或者收尾的命令没记上"
+		} else {
+			if e.rootLeader() != e.id || !e.peersKnown() || e.alive(nodes[v.Primary]) {
+				continue
+			}
+			reason = "压它的节点已经不在线"
+		}
+		v.State = model.VolSealed
+		if v.SealedAt.IsZero() {
+			// 没记封口时间的卷挑不出来（要等封口满一段时间才压）：当作已经等够了。
+			v.SealedAt = now().Add(-compactWait)
+		}
+		if err := proposeRoot(ctx, e, root.OpPutVolume, root.VolumeHead{V: v}, nil); err != nil {
+			e.log.Warn("把停在一半的压实改回「封口」没记上", "vol", v.ID, "err", err)
+			continue
+		}
+		e.log.Warn("压实停在一半：卷改回「封口」，稍后再压一遍", "vol", v.ID, "node", v.Primary, "reason", reason)
+	}
+}
+
 // ---- 闲置封口 ----
 //
 // 写满的卷自己会封口，可一个卷不到 4 GiB 就一直开着，压实只管封了口的。一批对象传完又全删了、卷还开着，

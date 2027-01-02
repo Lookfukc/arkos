@@ -106,6 +106,7 @@ func (e *Engine) pass(ctx context.Context) {
 	e.loadReplicas(ctx)
 	e.step("reconcileShards", func() { e.reconcileShards(ctx) })
 	e.step("localDuties", func() { e.localDuties(ctx) })
+	e.step("releaseStuckCompactions", func() { e.releaseStuckCompactions(ctx) })
 	if e.rootLeader() == e.id {
 		e.step("leaderDuties", func() { e.leaderDuties(ctx) })
 	}
